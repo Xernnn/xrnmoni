@@ -244,6 +244,7 @@ class Sender(threading.Thread):
         self.timeout = 10
         self.wake = threading.Event()
         self.stopping = False
+        self._send_lock = threading.Lock()   # one batch in flight: the thread's, or flush()'s
         # How the hub last answered: "ok", "refused" (the token: 401, 403, 429),
         # "unreachable" (no answer, a 5xx, or an answer that isn't the hub's), or None before
         # the first post. The bridge passes it to the extension's options page.
@@ -262,12 +263,12 @@ class Sender(threading.Thread):
     def next_delay(self, failures):
         return min(self.cfg.flush_interval * 2 ** (failures - 1), self.MAX_DELAY)
 
-    def _post(self, events):
+    def _post(self, events, timeout=None):
         """POST events; returns "ok", "keep" or "refused"."""
         body = {"device": self.cfg.device, "os": OS_NAME, "version": VERSION, "events": events}
         try:
             r = self.session.post(self.url, json=body, headers=self.headers,
-                                  timeout=self.timeout)
+                                  timeout=timeout or self.timeout)
         except requests.RequestException as e:
             self.hub = "unreachable"
             log(f"[sender] server unreachable, {len(self.spool)} events kept ({e})")
@@ -297,10 +298,28 @@ class Sender(threading.Thread):
 
     def send_once(self):
         """Send one batch. Returns "empty", "sent" or "retry" (back off)."""
+        with self._send_lock:
+            return self._send_once()
+
+    def flush(self, timeout):
+        """Post what waits now, from the calling thread, within about `timeout` seconds:
+        the agent's last word before the machine suspends (Windows gives about 2 s after
+        its notice). True if the hub took it; False if a post was already in flight, the
+        hub didn't answer in time, or nothing waited. What isn't sent stays in the spool."""
+        deadline = time.monotonic() + timeout
+        if not self._send_lock.acquire(timeout=timeout / 2):
+            return False
+        try:
+            left = deadline - time.monotonic()
+            return left > 0.1 and self._send_once(timeout=left) == "sent"
+        finally:
+            self._send_lock.release()
+
+    def _send_once(self, timeout=None):
         batch = self.spool.peek(self.BATCH)
         if not batch:
             return "empty"
-        result = self._post([e for _, e in batch])
+        result = self._post([e for _, e in batch], timeout)
         if result == "ok":
             self.spool.remove([seq for seq, _ in batch])
             return "sent"
@@ -956,6 +975,28 @@ def describe_backend(platform):
     return describe() if describe else platform.NAME
 
 
+SUSPEND_FLUSH_S = 1.5   # Windows suspends about 2 s after its notice; logind waits for us
+
+
+def on_suspend(sender, tracker, now=time.time):
+    """The machine is about to suspend: say so to the hub now. A `sleep` point (no length)
+    goes out at once, so the hub sees a machine asleep, not one gone silent: before, nothing
+    was posted until the wake (Windows noticed the gap only then; on Linux the open sleep
+    interval wasn't sent until it closed), and the dashboard said "Not heard from" all night.
+    The sleep interval itself is still sent on the wake, over this point."""
+    at = now()
+    sender.put({"type": "sleep", "ts_start": at, "ts_end": at, "duration": 0.0})
+    tracker.wake.set()
+    return sender.flush(SUSPEND_FLUSH_S)
+
+
+def on_resume(sender, tracker):
+    """Back from a suspend: look at once (the gap becomes sleep) and post without waiting
+    out a back-off left from the network being down."""
+    tracker.wake.set()
+    sender.wake.set()
+
+
 def stop_reason(platform, signum):
     """Why the agent is stopping, for its shutdown event and the next start: "system" when
     the session or the machine is ending, else "stopped" (by hand: the stop script, a
@@ -1032,6 +1073,10 @@ def main():
     configure = getattr(backend, "configure", None)
     if configure:  # Linux: idle threshold for the Wayland notification, wake-ups on changes
         configure(afk_threshold=cfg.afk_threshold, on_change=tracker.wake.set)
+    watch_power = getattr(backend, "watch_power", None)
+    if watch_power:  # the notices before a suspend and after the wake
+        watch_power(on_suspend=lambda: on_suspend(sender, tracker),
+                    on_resume=lambda: on_resume(sender, tracker))
 
     signals = []
 
