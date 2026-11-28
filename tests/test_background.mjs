@@ -14,10 +14,12 @@ function listener() {
 }
 
 // Loads background.js with [tab] in front; returns the posts it makes and a way to move the clock.
-async function load(tab) {
+// `session` is what session storage already holds (a service worker woken again); `woken` runs
+// right after the script, before anything it started has settled (the event that woke it).
+async function load(tab, { session: saved = {}, woken = null } = {}) {
   const posts = [];
   let clock = Date.parse("2027-01-15T12:00:00Z");
-  const session = {};
+  const session = typeof saved === "function" ? saved(clock) : { ...saved };
   const local = { bridgePort: 8129, bridgeSecret: "test-secret" };
   const events = {
     onActivated: listener(), onUpdated: listener(), onFocusChanged: listener(),
@@ -46,13 +48,14 @@ async function load(tab) {
     Date: { now: () => clock },
     fetch: async (url, init) => {
       posts.push({ url, headers: init.headers, body: JSON.parse(init.body) });
-      return { status: 200 };
+      return { status: 200, json: async () => ({ ok: true, accepted: 1, hub: state.hub }) };
     },
   };
   vm.runInNewContext(SOURCE, context);
+  if (woken) woken(events);
   await settle();
   return {
-    posts, events, state, opened,
+    posts, events, state, opened, local,
     advance(seconds) { clock += seconds * 1000; },
   };
 }
@@ -99,6 +102,72 @@ test("moving from an ordinary tab to a private one ends the ordinary page there"
   await ext.events.onStateChanged.fire("idle");
   assert.deepEqual(ext.posts.map((p) => [p.body.title, p.body.url, p.body.duration]),
     [["Today", "https://news.example.com/today", 10], ["Private", null, 5]]);
+});
+
+test("a tab playing sound is kept while the machine is idle, and says so", async () => {
+  const ext = await load({ url: "https://www.youtube.com/watch", title: "Cat videos", incognito: false, audible: true });
+  await settle();
+  const first = ext.posts.length;            // starting on an audible tab tells the agent at once
+  assert.equal(first, 1);
+  assert.equal(ext.posts[0].body.audible, true);
+  ext.advance(30);
+  await ext.events.onAlarm.fire({ name: "heartbeat" });
+  await settle();
+  ext.advance(30);
+  await ext.events.onStateChanged.fire("idle");   // no input for a minute: still watching
+  ext.advance(30);
+  await ext.events.onAlarm.fire({ name: "heartbeat" });
+  await settle();
+  const later = ext.posts.slice(first);
+  assert.deepEqual(later.map((p) => [p.body.duration, p.body.audible]), [[30, true], [60, true]]);
+});
+
+test("a silent tab stops at idle as before, and when the sound ends while idle", async () => {
+  const ext = await load({ url: "https://www.youtube.com/watch", title: "Cat videos", incognito: false, audible: true });
+  await settle();
+  ext.advance(10);
+  await ext.events.onStateChanged.fire("idle");
+  ext.advance(20);
+  ext.state.tab = Object.assign({}, ext.state.tab, { audible: false });
+  await ext.events.onUpdated.fire(1, { audible: false }, Object.assign({ active: true }, ext.state.tab));
+  await settle();
+  const durations = ext.posts.map((p) => p.body.duration).filter((d) => d > 0);
+  assert.deepEqual(durations, [30]);         // the page ends when its sound does
+  ext.advance(60);
+  await ext.events.onAlarm.fire({ name: "heartbeat" });
+  await settle();
+  assert.deepEqual(ext.posts.map((p) => p.body.duration).filter((d) => d > 0), [30]);
+});
+
+test("sound starting on the page in front is told to the agent at once", async () => {
+  const ext = await load({ url: "https://www.youtube.com/watch", title: "Cat videos", incognito: false, audible: false });
+  ext.advance(12);
+  ext.state.tab = Object.assign({}, ext.state.tab, { audible: true });
+  await ext.events.onUpdated.fire(1, { audible: true }, Object.assign({ active: true }, ext.state.tab));
+  await settle();
+  assert.equal(ext.posts.length, 1);
+  assert.deepEqual([ext.posts[0].body.duration, ext.posts[0].body.audible], [12, true]);
+});
+
+test("an alarm that wakes the worker posts the stretch it kept, not nothing", async () => {
+  // The worker was stopped 30 s into a page; the heartbeat alarm starts it again. Its handler
+  // ran before the saved interval was read back, found none and skipped the chunk.
+  const page = { url: "https://news.example.com/today", title: "Today", domain: "news.example.com", private: false, audible: false };
+  const ext = await load(Object.assign({ incognito: false }, page), {
+    session: (clock) => ({ current: Object.assign({}, page, { start: clock / 1000 - 30 }) }),
+    woken: (events) => events.onAlarm.fire({ name: "heartbeat" }),
+  });
+  await settle();
+  assert.deepEqual(ext.posts.map((p) => [p.body.url, p.body.duration]), [["https://news.example.com/today", 30]]);
+});
+
+test("the last post notes how the hub last answered the agent", async () => {
+  const ext = await load({ url: "https://news.example.com/today", title: "Today", incognito: false });
+  ext.state.hub = "refused";
+  ext.advance(15);
+  await ext.events.onStateChanged.fire("locked");
+  await settle();
+  assert.deepEqual([ext.local.lastPost.status, ext.local.lastPost.hub], ["200", "refused"]);
 });
 
 test("the toolbar button opens the options", async () => {

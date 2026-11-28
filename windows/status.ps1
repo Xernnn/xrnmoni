@@ -1,5 +1,5 @@
 # What xrnmoni is doing on this PC: its logon tasks, processes, settings, whether the hub
-# answers, the browser bridge, and the end of the log. status.bat runs this.
+# takes its token, the browser bridge, and the end of the log. status.bat runs this.
 $ErrorActionPreference = 'Continue'
 . (Join-Path $PSScriptRoot 'common.ps1')
 # Windows PowerShell 5.1 may still offer only TLS 1.0 to an https:// hub.
@@ -34,11 +34,13 @@ Show 'config' $XrnConfig
 Show 'hub' $hub
 Show 'device' (Read-XrnConfigValue 'device')
 if ($hub) {
-    try {
-        $r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 -Uri "$hub/healthz"
-        Show 'hub answers' "yes ($($r.StatusCode))" 'Green'
-    } catch {
-        Show 'hub answers' "no: $($_.Exception.Message)" 'Red'
+    # Not just /healthz, which answers anyone: the token itself, as the agent posts with it.
+    $check = Test-XrnToken $hub (Read-XrnConfigValue 'token') (Read-XrnConfigValue 'device')
+    switch ($check) {
+        'accepted'   { Show 'token' 'token accepted' 'Green' }
+        'refused'    { Show 'token' 'token refused: make a new one on the dashboard (Devices)' 'Red' }
+        'locked out' { Show 'token' 'refused for 15 minutes after too many wrong tokens' 'Red' }
+        default      { Show 'token' 'hub not reachable' 'Yellow' }
     }
 }
 

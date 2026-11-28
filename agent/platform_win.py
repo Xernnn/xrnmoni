@@ -1,4 +1,5 @@
-"""Windows backend: foreground window, idle time and lock state.
+"""Windows backend: foreground window, idle time (keyboard, mouse and gamepad), fullscreen
+and lock state.
 
 Talks to user32, kernel32 and wtsapi32 through ctypes, and only through one `_Win32` object
 (`_api`), so the logic below can be tested on any OS with a fake one
@@ -13,6 +14,7 @@ import _thread
 import atexit
 import ctypes
 import logging
+import math
 import ntpath
 import re
 import signal
@@ -33,6 +35,16 @@ ERROR_ALREADY_EXISTS = 183
 WM_CLOSE = 0x0010
 WM_QUERYENDSESSION = 0x0011
 WM_ENDSESSION = 0x0016
+WM_POWERBROADCAST = 0x0218
+PBT_APMSUSPEND = 0x0004            # about to suspend: some 2 s to act
+PBT_APMRESUMESUSPEND = 0x0007
+PBT_APMRESUMEAUTOMATIC = 0x0012
+PBT_POWERSETTINGCHANGE = 0x8013    # a registered power setting changed (lParam says which)
+# The display turning off or on. On Modern Standby machines that is how a lid closed shows up
+# to a desktop program: Windows may send PBT_APMSUSPEND there only on hibernation, and pauses
+# desktop programs soon after the screen goes off.
+GUID_CONSOLE_DISPLAY_STATE = "6fe69556-704a-47a0-8f24-c28d936fda47"
+DISPLAY_OFF, DISPLAY_ON, DISPLAY_DIMMED = 0, 1, 2
 CTRL_C_EVENT, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT = 0, 1, 2
 CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT = 5, 6
 
@@ -163,7 +175,9 @@ def get_active_window():
 
 
 def get_idle_seconds():
-    """Seconds since the last keyboard/mouse input in this session."""
+    """Seconds since the last keyboard, mouse or gamepad input in this session.
+    GetLastInputInfo sees only the keyboard and mouse, so a game played with a controller
+    looked idle after a minute; Xbox-style controllers (XInput) are asked too."""
     try:
         api = _get_api()
         last = api.last_input_tick()
@@ -176,7 +190,85 @@ def get_idle_seconds():
     diff = (now - last) & 0xFFFFFFFF
     if diff >= 0x80000000:
         diff = 0
-    return diff / 1000.0
+    return min(diff / 1000.0, _gamepads.idle_seconds(api))
+
+
+# XInput's own dead zones and trigger threshold: a stick resting off centre, or a trigger
+# barely touched, is not input.
+LEFT_THUMB_DEADZONE, RIGHT_THUMB_DEADZONE, TRIGGER_THRESHOLD = 7849, 8689, 30
+
+
+def _pad_signature(state):
+    """What of a controller's state counts as input: the buttons, the triggers past their
+    threshold, and each stick outside its dead zone, coarsely, so a stick's jitter isn't."""
+    buttons, lt, rt, lx, ly, rx, ry = state
+
+    def stick(x, y, dead):
+        return (0, 0) if x * x + y * y <= dead * dead else (x // 4096, y // 4096)
+
+    def trigger(v):
+        return v // 32 if v > TRIGGER_THRESHOLD else 0
+
+    return (buttons, trigger(lt), trigger(rt), stick(lx, ly, LEFT_THUMB_DEADZONE),
+            stick(rx, ry, RIGHT_THUMB_DEADZONE))
+
+
+class _Gamepads:
+    """When an XInput controller last changed. Each call reads the four slots; a change
+    from the previous read is input. A controller seen for the first time is not."""
+
+    SLOTS = 4
+
+    def __init__(self):
+        self.seen = {}
+        self.last_input = None
+
+    def idle_seconds(self, api):
+        try:
+            now = api.tick_count64() / 1000.0
+            for slot in range(self.SLOTS):
+                state = api.xinput_state(slot)
+                if state is None:
+                    self.seen.pop(slot, None)
+                    continue
+                sig = _pad_signature(state)
+                if slot in self.seen and self.seen[slot] != sig:
+                    self.last_input = now
+                self.seen[slot] = sig
+        except Exception as e:
+            _warn_once("gamepad state", e)
+            return math.inf
+        if self.last_input is None or now < self.last_input:
+            return math.inf
+        return now - self.last_input
+
+
+_gamepads = _Gamepads()
+
+# The desktop and the taskbar cover the monitor too, but nobody watches them.
+SHELL_CLASSES = {"progman", "workerw", "shell_traywnd"}
+
+
+def is_fullscreen():
+    """True when the window in front covers its whole monitor: a video or a game in
+    fullscreen. A maximised window isn't (its frame reaches past the monitor, and Windows
+    says it is zoomed); neither are the desktop, the taskbar and a screensaver. None when it
+    can't tell."""
+    try:
+        api = _get_api()
+        if api.screensaver_running():   # fullscreen too, but it means nobody is there
+            return False
+        hwnd = api.foreground_window()
+        if not hwnd or hwnd == api.shell_window():
+            return False
+        if (api.window_class(hwnd) or "").lower() in SHELL_CLASSES or api.is_zoomed(hwnd):
+            return False
+        window, monitor = api.window_rect(hwnd), api.monitor_rect(hwnd)
+    except Exception as e:
+        _warn_once("fullscreen check", e)
+        return None
+    # within a pixel: a program that isn't DPI-aware sees both rounded to its own scale
+    return all(abs(a - b) <= 1 for a, b in zip(window, monitor))
 
 
 def boot_time():
@@ -200,6 +292,44 @@ def elapsed_seconds():
     except Exception as e:
         _warn_once("tick count", e)
         return time.time()
+
+
+def _modern_standby(api):
+    """True on a Modern Standby (S0ix, "AoAc") machine, None when Windows won't say."""
+    try:
+        return api.modern_standby()
+    except Exception as e:
+        _warn_once("power capabilities", e)
+        return None
+
+
+def awake_seconds():
+    """Seconds the machine has been awake (QueryUnbiasedInterruptTime: sleep and hibernation
+    left out). With elapsed_seconds the agent tells the agent being paused (both moved) from
+    a suspend (only the elapsed one did). None on Modern Standby machines, or when Windows
+    won't say: there Windows itself pauses desktop programs while the screen is off and this
+    clock runs on, and a lid closed must not look like the agent being stopped."""
+    try:
+        api = _get_api()
+    except Exception as e:
+        _warn_once("Win32 API", e)
+        return None
+    if _modern_standby(api) is not False:
+        return None
+    try:
+        return api.unbiased_ticks() / 1e7
+    except Exception as e:
+        _warn_once("unbiased interrupt time", e)
+        return None
+
+
+_stop_reason = None
+
+
+def stop_reason(signum=None):
+    """Why the agent was asked to stop: "system" when Windows ends the session (logoff,
+    shutdown), "stopped" for anything else (windows\\stop.ps1, taskkill, a closed console)."""
+    return _stop_reason or "stopped"
 
 
 def is_locked():
@@ -230,7 +360,9 @@ def _interrupt_main(reason):
     """Stop the agent the way Ctrl-C or SIGTERM would: its own handler (SIGTERM if it
     installed one, else KeyboardInterrupt) runs in the main thread and writes what it has.
     Windows sends no signals to a windowed process, so this is the only way to reach it."""
+    global _stop_reason
     log.info("stopping: %s", reason)
+    _stop_reason = "system" if reason == "session end" else "stopped"
     sig = signal.SIGTERM if callable(signal.getsignal(signal.SIGTERM)) else signal.SIGINT
     try:
         _thread.interrupt_main(sig)
@@ -238,14 +370,35 @@ def _interrupt_main(reason):
         _thread.interrupt_main()
 
 
+_power = {"suspend": None, "resume": None}
+
+
+def watch_power(on_suspend=None, on_resume=None):
+    """The agent's callbacks for the hidden window's power notices: on_suspend when the
+    machine is about to suspend (or its display goes off), on_resume when it is back. They
+    run on the window's thread; on_suspend may take up to ~1.5 s (Windows waits ~2 s)."""
+    _power["suspend"], _power["resume"] = on_suspend, on_resume
+
+
+def _power_event(kind):
+    fn = _power.get(kind)
+    if fn:
+        try:
+            fn()
+        except Exception as e:
+            log.warning("%s handler failed: %s", kind, e)
+
+
 class _SessionEnd:
     """What the hidden window and the console handler do with each message, kept apart
-    from the Win32 plumbing so it can be tested anywhere."""
+    from the Win32 plumbing so it can be tested anywhere. `read_setting(lparam)` reads a
+    PBT_POWERSETTINGCHANGE's (setting GUID, value)."""
 
-    def __init__(self, on_end, exited, wait=5.0):
+    def __init__(self, on_end, exited, wait=5.0, read_setting=None):
         self.on_end = on_end
         self.exited = exited
         self.wait = wait
+        self.read_setting = read_setting
         self._stopping = False
         self._lock = threading.Lock()
 
@@ -259,8 +412,28 @@ class _SessionEnd:
         except Exception as e:
             log.warning("stop handler failed: %s", e)
 
-    def on_message(self, msg, wparam):
+    def on_power(self, wparam, lparam):
+        if wparam == PBT_APMSUSPEND:
+            _power_event("suspend")
+        elif wparam in (PBT_APMRESUMESUSPEND, PBT_APMRESUMEAUTOMATIC):
+            _power_event("resume")
+        elif wparam == PBT_POWERSETTINGCHANGE and self.read_setting:
+            try:
+                guid, value = self.read_setting(lparam)
+            except Exception as e:
+                _warn_once("power setting", e)
+                return 1
+            if guid == GUID_CONSOLE_DISPLAY_STATE:
+                if value == DISPLAY_OFF:
+                    _power_event("suspend")
+                elif value == DISPLAY_ON:
+                    _power_event("resume")
+        return 1   # TRUE: nothing here refuses a suspend
+
+    def on_message(self, msg, wparam, lparam=0):
         """Return the window procedure's result, or None for DefWindowProc."""
+        if msg == WM_POWERBROADCAST:
+            return self.on_power(wparam, lparam)
         if msg == WM_QUERYENDSESSION:
             return 1      # yes, the session may end; WM_ENDSESSION follows if it does
         if msg == WM_ENDSESSION:
@@ -297,9 +470,10 @@ def start_session_watch(on_end=_interrupt_main, wait=5.0):
     global _watching
     if _watching:   # one window per process: the class keeps the first window procedure
         return True
-    watch = _SessionEnd(on_end, _exited, wait)
     try:
-        _watching = _get_api().start_session_watch(watch)
+        api = _get_api()
+        watch = _SessionEnd(on_end, _exited, wait, read_setting=api.read_power_setting)
+        _watching = api.start_session_watch(watch)
     except Exception as e:
         _warn_once("session watch", e)
     return _watching
@@ -357,6 +531,21 @@ class _Win32:
         class WTSINFOEXW(ctypes.Structure):
             _fields_ = [("Level", w.DWORD), ("Data", WTSINFOEX_LEVEL1_W)]
 
+        class MONITORINFO(ctypes.Structure):
+            _fields_ = [("cbSize", w.DWORD), ("rcMonitor", w.RECT), ("rcWork", w.RECT),
+                        ("dwFlags", w.DWORD)]
+
+        class XINPUT_GAMEPAD(ctypes.Structure):
+            _fields_ = [("wButtons", w.WORD), ("bLeftTrigger", w.BYTE), ("bRightTrigger", w.BYTE),
+                        ("sThumbLX", w.SHORT), ("sThumbLY", w.SHORT),
+                        ("sThumbRX", w.SHORT), ("sThumbRY", w.SHORT)]
+
+        class XINPUT_STATE(ctypes.Structure):
+            _fields_ = [("dwPacketNumber", w.DWORD), ("Gamepad", XINPUT_GAMEPAD)]
+
+        self.MONITORINFO, self.XINPUT_STATE = MONITORINFO, XINPUT_STATE
+        self._xinput = False  # not loaded yet; None when there is no XInput
+
         class WNDCLASSW(ctypes.Structure):
             _fields_ = [("style", w.UINT), ("lpfnWndProc", self.WNDPROC),
                         ("cbClsExtra", ctypes.c_int), ("cbWndExtra", ctypes.c_int),
@@ -372,6 +561,16 @@ class _Win32:
         proto(u.GetWindowThreadProcessId, w.DWORD, w.HWND, ctypes.POINTER(w.DWORD))
         proto(u.EnumChildWindows, w.BOOL, w.HWND, self.ENUMPROC, w.LPARAM)
         proto(u.GetLastInputInfo, w.BOOL, ctypes.POINTER(LASTINPUTINFO))
+        proto(u.GetClassNameW, ctypes.c_int, w.HWND, w.LPWSTR, ctypes.c_int)
+        proto(u.SystemParametersInfoW, w.BOOL, w.UINT, w.UINT, w.LPVOID, w.UINT)
+        self.RegisterPowerSettingNotification = getattr(u, "RegisterPowerSettingNotification", None)
+        if self.RegisterPowerSettingNotification:   # Vista and later
+            proto(self.RegisterPowerSettingNotification, w.HANDLE, w.HANDLE, ctypes.c_void_p, w.DWORD)
+        proto(u.GetShellWindow, w.HWND)
+        proto(u.IsZoomed, w.BOOL, w.HWND)
+        proto(u.GetWindowRect, w.BOOL, w.HWND, ctypes.POINTER(w.RECT))
+        proto(u.MonitorFromWindow, w.HMONITOR, w.HWND, w.DWORD)
+        proto(u.GetMonitorInfoW, w.BOOL, w.HMONITOR, ctypes.POINTER(MONITORINFO))
         proto(u.RegisterClassW, w.ATOM, ctypes.POINTER(WNDCLASSW))
         proto(u.CreateWindowExW, w.HWND, w.DWORD, w.LPCWSTR, w.LPCWSTR, w.DWORD, ctypes.c_int,
               ctypes.c_int, ctypes.c_int, ctypes.c_int, w.HWND, w.HMENU, w.HINSTANCE, w.LPVOID)
@@ -380,6 +579,12 @@ class _Win32:
         proto(u.TranslateMessage, w.BOOL, ctypes.POINTER(w.MSG))
         proto(u.DispatchMessageW, LRESULT, ctypes.POINTER(w.MSG))
         proto(k.GetTickCount, w.DWORD)
+        proto(k.QueryUnbiasedInterruptTime, w.BOOL, ctypes.POINTER(ctypes.c_uint64))
+        try:  # optional: without it the agent just can't tell a pause from a suspend
+            self.powrprof = ctypes.WinDLL("powrprof", use_last_error=True)
+            proto(self.powrprof.GetPwrCapabilities, w.BOOLEAN, ctypes.c_void_p)
+        except (OSError, AttributeError):
+            self.powrprof = None
         proto(k.GetTickCount64, ctypes.c_uint64)
         proto(k.OpenProcess, w.HANDLE, w.DWORD, w.BOOL, w.DWORD)
         proto(k.CloseHandle, w.BOOL, w.HANDLE)
@@ -416,6 +621,62 @@ class _Win32:
         pid = self.w.DWORD()
         self.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         return pid.value
+
+    def window_class(self, hwnd):
+        buf = ctypes.create_unicode_buffer(256)
+        n = self.user32.GetClassNameW(hwnd, buf, 256)
+        return buf.value if n > 0 else ""
+
+    def screensaver_running(self):
+        SPI_GETSCREENSAVERRUNNING = 0x0072
+        running = self.w.BOOL()
+        if not self.user32.SystemParametersInfoW(SPI_GETSCREENSAVERRUNNING, 0,
+                                                 ctypes.byref(running), 0):
+            raise self._error()
+        return bool(running.value)
+
+    def shell_window(self):
+        return self.user32.GetShellWindow() or 0
+
+    def is_zoomed(self, hwnd):
+        return bool(self.user32.IsZoomed(hwnd))
+
+    def window_rect(self, hwnd):
+        r = self.w.RECT()
+        if not self.user32.GetWindowRect(hwnd, ctypes.byref(r)):
+            raise self._error()
+        return r.left, r.top, r.right, r.bottom
+
+    def monitor_rect(self, hwnd):
+        MONITOR_DEFAULTTONEAREST = 2
+        mon = self.user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+        info = self.MONITORINFO(cbSize=ctypes.sizeof(self.MONITORINFO))
+        if not mon or not self.user32.GetMonitorInfoW(mon, ctypes.byref(info)):
+            raise self._error()
+        r = info.rcMonitor
+        return r.left, r.top, r.right, r.bottom
+
+    def xinput_state(self, slot):
+        """A connected controller's (buttons, lt, rt, lx, ly, rx, ry), else None."""
+        if self._xinput is False:
+            self._xinput = None
+            for dll in ("xinput1_4", "xinput1_3", "xinput9_1_0"):
+                try:
+                    lib = ctypes.WinDLL(dll)
+                except OSError:
+                    continue
+                lib.XInputGetState.restype = self.w.DWORD
+                lib.XInputGetState.argtypes = [self.w.DWORD, ctypes.POINTER(self.XINPUT_STATE)]
+                self._xinput = lib
+                break
+        if self._xinput is None:
+            return None
+        st = self.XINPUT_STATE()
+        if self._xinput.XInputGetState(slot, ctypes.byref(st)) != 0:  # not connected
+            return None
+        g = st.Gamepad
+        return (g.wButtons, g.bLeftTrigger & 0xFF, g.bRightTrigger & 0xFF,
+                g.sThumbLX, g.sThumbLY, g.sThumbRX, g.sThumbRY)
 
     def child_windows(self, hwnd):
         found = []
@@ -478,6 +739,23 @@ class _Win32:
     def tick_count64(self):
         return self.kernel32.GetTickCount64()   # ms since boot, sleep included; never wraps
 
+    def unbiased_ticks(self):
+        """100 ns units since boot, sleep and hibernation left out."""
+        t = ctypes.c_uint64()
+        if not self.kernel32.QueryUnbiasedInterruptTime(ctypes.byref(t)):
+            raise self._error()
+        return t.value
+
+    def modern_standby(self):
+        """SYSTEM_POWER_CAPABILITIES.AoAc: the BOOLEAN at byte 20 of the structure (76 bytes;
+        read into a larger buffer)."""
+        if self.powrprof is None:
+            raise OSError("powrprof.dll not loaded")
+        buf = (ctypes.c_ubyte * 128)()
+        if not self.powrprof.GetPwrCapabilities(buf):
+            raise self._error()
+        return bool(buf[20])
+
     def session_locked(self):
         buf, size = ctypes.c_void_p(), self.w.DWORD()
         if not self.wtsapi32.WTSQuerySessionInformationW(
@@ -500,6 +778,31 @@ class _Win32:
         finally:
             self.wtsapi32.WTSFreeMemory(buf)
 
+    @staticmethod
+    def _guid_bytes(text):
+        import uuid
+        return uuid.UUID(text).bytes_le    # GUID's in-memory layout
+
+    def read_power_setting(self, lparam):
+        """A PBT_POWERSETTINGCHANGE's POWERBROADCAST_SETTING: GUID PowerSetting, DWORD
+        DataLength, then the data (a DWORD for the display state). (guid text, value)."""
+        import uuid
+        raw = ctypes.string_at(lparam, 20)
+        guid = str(uuid.UUID(bytes_le=raw[:16]))
+        length = int.from_bytes(raw[16:20], "little")
+        if length < 4:
+            return guid, None
+        return guid, int.from_bytes(ctypes.string_at(lparam + 20, 4), "little")
+
+    def register_display_notice(self, hwnd):
+        if not self.RegisterPowerSettingNotification:
+            return False
+        guid = (ctypes.c_ubyte * 16).from_buffer_copy(self._guid_bytes(GUID_CONSOLE_DISPLAY_STATE))
+        _keep.append(guid)
+        DEVICE_NOTIFY_WINDOW_HANDLE = 0
+        return bool(self.RegisterPowerSettingNotification(hwnd, ctypes.byref(guid),
+                                                          DEVICE_NOTIFY_WINDOW_HANDLE))
+
     # the hidden window
     def start_session_watch(self, watch):
         ready = threading.Event()
@@ -507,7 +810,7 @@ class _Win32:
 
         def wndproc(hwnd, msg, wparam, lparam):
             try:
-                r = watch.on_message(msg, wparam)
+                r = watch.on_message(msg, wparam, lparam)
             except Exception:
                 r = None
             if r is None:
@@ -526,6 +829,12 @@ class _Win32:
             result.append(bool(hwnd))
             if not hwnd:
                 log.warning("hidden window not created: %s", self._error())
+            else:
+                try:
+                    if not self.register_display_notice(hwnd):
+                        log.warning("display on/off notices not available")
+                except Exception as e:
+                    log.warning("display on/off notices not available: %s", e)
             ready.set()
             if not hwnd:
                 return
