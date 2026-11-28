@@ -110,7 +110,8 @@ LOG_MAX = 5 * 1024 * 1024
 AUTH_CACHE_S = 600  # a bcrypt check costs ~0.3s on a phone; don't pay it per request
 FAIL_DELAY_S = 2  # after a wrong one, as Radicale does
 MAX_HELD = 8  # wrong logins held for FAIL_DELAY_S at once; any more are answered at once
-FAIL_LIMIT = 10  # different wrong logins from one address within FAIL_WINDOW_S, then 429
+FAIL_LIMIT = 10  # different wrong passwords for one name from one address within FAIL_WINDOW_S, then 429
+ADDRESS_FAIL_LIMIT = 50  # wrong passwords from one address for all names together: trying many names
 FAIL_WINDOW_S = 15 * 60
 SESSION_COOKIE = "xrn_session"
 SESSION_S = 30 * 86400
@@ -1089,11 +1090,13 @@ class Login:
         self.cache = {}  # sha256(user:secret) -> (user, expires, users-file mtime)
         self.fail_lock = threading.Lock()
         self.fail_settled = threading.Condition(self.fail_lock)
-        # client address -> {fail_id of a wrong Authorization: (monotonic time it last came, user
-        # name, users_stamp when it was found wrong)}
+        # client address -> {fail_id of a wrong Authorization: (monotonic time it last came, what
+        # it was a guess at (bucket), users_stamp when it was found wrong)}
         self.failures = {}
         self.fail_key = secrets.token_bytes(32)  # this process's only: no password can be looked up
-        self.checking = {}  # client address -> how many of its logins are being checked right now
+        # (client address, bucket) -> how many of its logins are being checked right now, and
+        # client address -> how many of its passwords are
+        self.checking = {}
         self.held = threading.BoundedSemaphore(MAX_HELD)
 
     def users_mtime(self):
@@ -1237,17 +1240,37 @@ class Login:
             self.failures.pop(addr, None)
         return recent
 
-    def locked_out(self, addr):
+    @staticmethod
+    def bucket(header):
+        """What a login is a guess at: one name's password, or a device token. Each has its own
+        count, so wrong passwords for one name lock out neither another name nor any device: every
+        device at home and both parents there share the one public address the proxy sees."""
+        if (header or "").startswith("Bearer "):
+            return "token"
+        return "name:" + (basic_login(header)[0] or "")[:64]
+
+    def retry_after(self, addr, header):
+        """Seconds until this address may try [header]'s bucket again."""
+        bucket = self.bucket(header)
         with self.fail_lock:
-            return len(self.recent_failures(addr, time.monotonic())) >= FAIL_LIMIT
+            now = time.monotonic()
+            recent = self.recent_failures(addr, now)
+            times = sorted(f[0] for f in recent.values() if f[1] == bucket)
+            if bucket.startswith("name:") and len(recent) >= ADDRESS_FAIL_LIMIT:
+                times = sorted(f[0] for f in recent.values() if f[1].startswith("name:"))
+            if not times:
+                return FAIL_WINDOW_S
+            return max(1, math.ceil(times[0] + FAIL_WINDOW_S - now))
 
     def reserve_guess(self, addr, header):
         """Waits for a place to check a login from this address in; False once the address has used
-        up its wrong logins. A login being checked holds a place until settle_guess, so guesses sent
-        at once can't all pass the limit while the first are still in bcrypt; one that finds no
-        place waits rather than being turned away. A wrong login sent again needs no place: it is
-        counted already."""
+        up its wrong logins for that name (or for tokens), or for every name together. A login being
+        checked holds a place until settle_guess, so guesses sent at once can't all pass the limit
+        while the first are still in bcrypt; one that finds no place waits rather than being turned
+        away. A wrong login sent again needs no place: it is counted already."""
         key = self.fail_id(header)
+        bucket = self.bucket(header)
+        is_name = bucket.startswith("name:")
         with self.fail_settled:
             now = time.monotonic()
             if len(self.failures) > 10000:  # a flood from many addresses: forget the stale ones
@@ -1256,10 +1279,16 @@ class Login:
                     del self.failures[a]
             while True:
                 recent = self.recent_failures(addr, time.monotonic())
-                if len(recent) >= FAIL_LIMIT:
+                mine = sum(1 for f in recent.values() if f[1] == bucket)
+                names = sum(1 for f in recent.values() if f[1].startswith("name:")) if is_name else 0
+                if mine >= FAIL_LIMIT or names >= ADDRESS_FAIL_LIMIT:
                     return False
-                if key in recent or len(recent) + self.checking.get(addr, 0) < FAIL_LIMIT:
-                    self.checking[addr] = self.checking.get(addr, 0) + 1
+                busy = self.checking.get((addr, bucket), 0)
+                busy_names = self.checking.get(addr, 0) if is_name else 0
+                if key in recent or (mine + busy < FAIL_LIMIT and names + busy_names < ADDRESS_FAIL_LIMIT):
+                    self.checking[(addr, bucket)] = busy + 1
+                    if is_name:
+                        self.checking[addr] = self.checking.get(addr, 0) + 1
                     return True
                 self.fail_settled.wait(1)
 
@@ -1271,17 +1300,18 @@ class Login:
         users file's [stamp], so it isn't checked again while that stays the same (known_wrong). A
         right one clears that name's mistakes from this address, no one else's. None settles
         nothing."""
-        name = (basic_login(header)[0] or "")[:64]
+        bucket = self.bucket(header)
         with self.fail_settled:
-            left = self.checking.get(addr, 1) - 1
-            if left > 0:
-                self.checking[addr] = left
-            else:
-                self.checking.pop(addr, None)
+            for held in ((addr, bucket), addr) if bucket.startswith("name:") else ((addr, bucket),):
+                left = self.checking.get(held, 1) - 1
+                if left > 0:
+                    self.checking[held] = left
+                else:
+                    self.checking.pop(held, None)
             if right is False:
-                self.failures.setdefault(addr, {})[self.fail_id(header)] = (time.monotonic(), name, stamp)
+                self.failures.setdefault(addr, {})[self.fail_id(header)] = (time.monotonic(), bucket, stamp)
             elif right:
-                kept = {k: f for k, f in self.failures.get(addr, {}).items() if f[1] != name}
+                kept = {k: f for k, f in self.failures.get(addr, {}).items() if f[1] != bucket}
                 if kept:
                     self.failures[addr] = kept
                 else:
@@ -1560,10 +1590,14 @@ class Handler(BaseHTTPRequestHandler):
         login = self.app.login
         addr = client_address(self)
         header = self.headers.get("Authorization")
-        # Turned away unchecked, a login guesses nothing, so its 429 isn't held.
-        if not (login.reserve_guess(addr, header) if header else not login.locked_out(addr)):
+        # Turned away unchecked, a login guesses nothing, so its 429 isn't held. A request with no
+        # password guesses nothing either: it is asked for one (a browser whose cookie ran out must
+        # be shown the sign-in, not told to wait).
+        # A password already found right still waits out a lockout: let past it, the auth cache
+        # would answer a guesser's every try at the speed of a hash.
+        if header and not login.reserve_guess(addr, header):
             self.send(429, "too many wrong passwords; try again later",
-                      headers={"Retry-After": str(FAIL_WINDOW_S)})
+                      headers={"Retry-After": str(login.retry_after(addr, header))})
             return None
         user, right, stamp = None, None, None
         if header:
@@ -1614,8 +1648,18 @@ class Handler(BaseHTTPRequestHandler):
         login = self.app.login
         addr = client_address(self)
         header = self.headers.get("Authorization")
-        if not (login.reserve_guess(addr, header) if header else not login.locked_out(addr)):
-            self.send(429, "too many wrong tokens; try again later", headers={"Retry-After": str(FAIL_WINDOW_S)})
+        # A device token's secret is 32 random bytes, which no guessing reaches, and checking one
+        # costs a hash: a right one is taken before any lockout. Behind the proxy every device at
+        # home shares one address, and wrong passwords typed there used to stop them all posting.
+        # The old shared token may be short, so it waits its turn like a password.
+        given = header[7:].strip() if header and header.startswith("Bearer ") else ""
+        if TOKEN.fullmatch(given):
+            ok, device = self.app.tokens.device_for(header)
+            if ok:
+                return device, True
+        if header and not login.reserve_guess(addr, header):
+            self.send(429, "too many wrong tokens; try again later",
+                      headers={"Retry-After": str(login.retry_after(addr, header))})
             return None, False
         ok, device = False, None
         if header:
