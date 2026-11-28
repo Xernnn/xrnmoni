@@ -24,9 +24,10 @@ Linux laptop┘                      ▼  ▼
 
 ![The dashboard's Day view: a Linux laptop and a Windows PC, each with its day's timeline, top apps, sites and categories](docs/screenshots/day.png)
 
-*A day of two made-up devices: active, idle, locked and asleep time, the timeline (apps
-and away time above, the browser's pages in the thin strip below; hover for what each
-stretch was, click to open it), and the day's apps, sites and categories.*
+*A day of two made-up devices: active, locked and asleep time, the timeline (apps and away
+time above, the browser's pages in the thin strip below; hover for what each stretch was,
+click to open it), a stretch the laptop wasn't recording (hatched), a change of its clock,
+and the day's apps, sites and categories.*
 
 ## Layout
 
@@ -61,18 +62,22 @@ files (`server/put-downloads.sh FILE...`).
 
 3. Download **Windows**, unzip it, double-click `windows\install.bat`, and answer with the
    hub address, the token and the device name. SmartScreen: **More info**, **Run anyway**.
+   It says **token accepted by the hub**; a token the hub refuses stops the install there.
 4. Edge or Chrome: `edge://extensions`, **Developer mode**, **Load unpacked**,
    `%LOCALAPPDATA%\xrnmoni\extension`; **Details**: **Allow in InPrivate**; **Extension
    options**: paste the secret the installer printed, **Save**.
-5. Within a minute the device shows on the dashboard; the extension's **Last post** says 200.
+5. Within a minute the device shows on the dashboard; the extension's **Last post** says
+   `200 · hub ok`. `windows\status.bat` checks it all again later.
 6. To close private windows: sign in as an administrator, open PowerShell with **Run as
    administrator**, and run `powershell -ExecutionPolicy Bypass -File windows\admin\private-windows.ps1`
-   (Chrome, Edge, Brave; `-Undo` reverses it). The child's own account should be a standard one.
+   (Chrome, Edge, Brave and Firefox; `-Undo` reverses it). The child's own account should be
+   a standard one. Opera and Vivaldi have no such switch and install without an administrator.
 
 **Linux laptop** (signed in as the child)
 
 3. Download **Linux**, unpack it where it can stay, and run
-   `linux/install.sh --hub <hub> --token <token> --device <name>` in it.
+   `linux/install.sh --hub <hub> --token <token> --device <name>` in it. It says whether the
+   hub took the token, and stops if it refused it.
 4. Chromium or Chrome: `chrome://extensions`, **Developer mode**, **Load unpacked**, the
    bundle's `extension` folder; **Details**: **Allow in Incognito**; options: paste the
    secret install.sh printed, **Save**.
@@ -84,13 +89,26 @@ files (`server/put-downloads.sh FILE...`).
 3. Download **Android**, let the browser install apps when it asks, install.
 4. Open xrnmoni: **Hub**, **Token**, **Save**. Then each row: **Usage access** (turn
    xrnmoni on), **Notifications**, **Battery** (unrestricted), and on Xiaomi **Autostart**.
-5. **Last post** shows a time and 200, and the phone shows on the dashboard. The
-   "Recording" notification stays while it runs.
+5. After **Save** it says **Token accepted** (or **Token refused**, **Hub not reachable**),
+   and the phone shows on the dashboard. **Last post** keeps the time the hub last took one.
+   The "Recording" notification stays while it runs.
 
 Firefox only takes an unsigned extension in its ESR, Developer and Nightly builds
 (`xpinstall.signatures.required` off, then the **Firefox** `.xpi`). Private windows and
-tabs are recorded as time under "Private", never their pages. To stop monitoring a device,
-**Revoke** its token under **Devices**, then uninstall it there.
+tabs are recorded as time under "Private", never their pages.
+
+**Trying it first.** Set it up on your own devices the same way. Before the child's devices
+go on, **Remove** each test device under **Devices**: its token stops at once and everything
+it sent is deleted. The same **Remove**, then uninstalling, stops monitoring a device for good;
+**Revoke** stops only its token.
+
+**What the dashboard tells you when something is off** (each device's card, in amber):
+**Not recording** (the agent was ended, stopped or paused while the device was on), **No data**
+(time nothing was heard and the device hadn't said it was going off), **Not heard from since**
+(a laptop silent for 10 minutes, a phone for 45, that didn't say it was going to sleep or off),
+the problems a device reports (**Extension · no posts**, **Browser bridge · port busy**, **Usage access · off**,
+**Notifications · off**, **Battery · restricted**, **Autostart · off**), and **Clock** when a
+device's clock was changed. On top, **Hub not answering since** when the page can't reach the hub.
 
 ### Let another parent watch too
 
@@ -139,9 +157,12 @@ console, the log (`xrnmoni.log`).
 
 **Logins.** The dashboard asks for a name and password from the users file
 (`user add NAME`, `user remove NAME`, `user list`; the password can also be piped in).
-It signs in with an `xrn_session` cookie (HttpOnly, SameSite=Strict, 30 days); ten
-wrong passwords from one address lock it out for 15 minutes. Signing out ends that
-cookie for good. The first user is the **owner**, who manages everything.
+It signs in with an `xrnmoni_session` cookie (HttpOnly, SameSite=Strict, 30 days), a name
+of its own, so other services on the same address keep their sign-ins. Ten wrong passwords
+for one name from one address lock that name out there for 15 minutes (fifty for all names
+together); other names, signed-in browsers and device tokens carry on, so a child typing
+wrong passwords at home can't stop the devices reporting. Signing out ends that cookie for
+good. The first user is the **owner**, who manages everything.
 
 **People (more than one parent).** The owner can let others watch, each with their own
 sign-in, from the dashboard's **People** page — **Add a monitor** with a name and password,
@@ -154,7 +175,9 @@ or remove anyone. The page works only when xrnmoni keeps its own users file (the
 **Device tokens.** Each agent posts with its own token: put the one `token add NAME`
 printed in that machine's agent config as `token`. The owner (the users file's first user)
 can also make one on the dashboard's **Devices** page, which shows it once, and revoke it
-there, so a new device needs no shell on the hub. A device token only posts events,
+there, so a new device needs no shell on the hub. **Remove** there revokes a device's tokens
+and deletes everything it sent. A right token is taken before any lockout: its 32 random
+bytes can't be guessed, so wrong logins from the same address never stop it. A device token only posts events,
 always under its own device's name, and reads nothing; `token list` shows them and
 `token revoke ID` ends one at once. Only a hash of each is kept. The old single
 `XRNMONI_TOKEN` (environment) still posts, under the name the agent sends, so
@@ -195,20 +218,33 @@ that). The screenshots in this README come from it. Delete the folder afterwards
 - **Day**: every device with a timeline of the day (apps, idle, locked, asleep, and
   the browser's pages below), active time, first and last active moment, top apps and
   sites, the split by category, and what it's doing now with how long ago it was last
-  heard from. It follows new events as agents post them.
+  heard from. It follows new events as agents post them, and moves to the new day at
+  midnight. Gaps show too: **Not recording** and **No data** stretches, **Not heard from
+  since**, the problems a device reports, and **Clock** when its clock was changed (see
+  "What the dashboard tells you when something is off" above).
+- **Devices** (the owner): each device's version, last heard, problems and token; **Add**,
+  **Revoke** and **Remove**.
+
+  ![The Devices page: each device with its version, last heard and a problem it reports, and Add, Revoke and Remove](docs/screenshots/devices.png)
+- **People** (the owner): the monitors' sign-ins.
 - **Week**: a column per day stacked by device (or by category), the same figures as a
   table, and the week's apps, sites and categories.
 - Any app, site or category opens to the window titles or pages behind it.
 - **Rules**: category rules (an app's name or a site, first match wins, `*` and `?`
   allowed, a site matching its subdomains too), and the week's apps and sites without one.
+  Only the owner changes them; a monitor sees them.
 - **CSV** of the day or week shown, times in the viewer's time zone.
 - One device or all of them (the picker), colours by app or by category, a light and a
   dark theme, and a layout that works at phone width. The view, date, device and colouring
-  are in the address, so a link opens the same view.
+  are in the address, so a link opens the same view. **Add to Home Screen** on a phone
+  gives it its own tile.
 
 Days are the viewer's own: the page sends its local midnights. Time counts as active
 when an app or page is in front and the device isn't idle, locked or asleep, so a page
-left open while nobody is there doesn't count.
+left open while nobody is there doesn't count; a video playing with sound, a fullscreen
+window or a game controller in use counts as somebody there. An idle, locked or asleep
+stretch that reaches the hub more than 10 minutes after the app time it overlaps doesn't
+take that time away.
 
 ![The Week view coloured by category: a stacked column per day, the same figures as a table, and the week's apps, sites and categories](docs/screenshots/week.png)
 
@@ -234,13 +270,17 @@ each with a field to give it one.*
   titles are chosen by whatever app or website was open), and runs under a
   Content-Security-Policy that allows only its own files and requests to this server.
 - Reads need a viewer's password or session; device tokens only post. Wrong
-  passwords and tokens count towards a per-address lockout, and writes from another
-  site's page are refused.
+  passwords count towards a lockout per name and address, and writes from another
+  site's page are refused. Only the owner changes rules, devices, tokens and people.
 - The agent's browser bridge (`127.0.0.1:8129`) accepts posts only from the extension
   origins listed in `bridge_origins` that send the shared `bridge_secret`, so neither
-  websites you visit, other extensions nor other local programs can feed it made-up
-  activity. It checks every field and answers 400 to anything malformed. Page addresses
-  are kept without their `?query` and `#fragment` unless `keep_url_query = true`.
+  websites you visit nor other extensions can feed it made-up activity. It checks every
+  field and answers 400 to anything malformed. Page addresses are kept without their
+  `?query` and `#fragment` unless `keep_url_query = true`.
+- The agent runs as the person using the machine, so its config (the device token and
+  `bridge_secret`) is theirs to read, and a program they run could post made-up activity
+  for that device. It can't read anything, post as another device, or erase time the hub
+  already showed. On the phone the token is sealed in the Android Keystore.
 - There is no stealth mode: the agent is an ordinary process or service, listed by the
   system like any other, and the extension shows in the browser's extension list.
 
@@ -282,6 +322,20 @@ token from `python3 server/xrnmoni.py token add <device> --data DIR` on the hub.
 - The foreground window (`app`), idle time (`idle`: no input for `afk_threshold`
   seconds), the locked screen (`locked`) and sleep (`sleep`). One at a time: sleep
   beats locked, locked beats idle, idle beats the window.
+- Watching is not idle: while the browser in front plays sound (the extension says so),
+  the window in front fills its monitor (a video or game in fullscreen; not a maximised
+  window, not a screensaver), or an Xbox-style controller (XInput, Windows) is in use,
+  no keyboard or mouse input still counts as somebody there. Idle then starts
+  `afk_threshold` after the watching ended.
+- Time the agent wasn't recording while the machine was on is sent as `stopped` when it
+  next runs, titled `ended` (it was killed or crashed), `stopped` (stopped by hand: the
+  stop script, `systemctl --user stop`, the task disabled) or `paused` (the process was
+  suspended). Its `shutdown` point says `system` (logoff, shutdown) or `stopped`.
+- `status` points say how each part is: `bridge` (`port busy` when another program holds
+  the bridge's port: apps are still recorded, and it tries again every minute) and
+  `extension` (`no posts` after 5 minutes of a browser in front with nothing from the
+  extension: disabled, removed or its secret changed). Sent when one changes and every
+  6 hours.
 - A private browser window (its title says Private Browsing, Incognito, InPrivate or
   (Private)) is kept as its app and its time with the title `Private`, never the page.
   The extension does the same for a private window's tabs when it is allowed in them:
@@ -295,11 +349,19 @@ token from `python3 server/xrnmoni.py token add <device> --data DIR` on the hub.
   SIGHUP close the open interval first. Each event has an id, so a resend is not
   counted twice. Events the server refuses are logged and dropped; the spool is
   capped by `spool_max_days` / `spool_max_rows`, oldest first.
-- A suspend (or the agent being stopped) is noticed when the loop wakes to more wall
-  time than it slept: the gap is recorded as `sleep`, not as time in the last window.
-  A clock that counts through suspend but not clock changes (`CLOCK_BOOTTIME` on
-  Linux, `GetTickCount64` on Windows) must see the gap too, so setting the clock
-  forward ends the interval without inventing a sleep.
+- A suspend is noticed when the loop wakes to more wall time than it slept: the gap is
+  recorded as `sleep`, not as time in the last window. A clock that counts through
+  suspend but not clock changes (`CLOCK_BOOTTIME` on Linux, `GetTickCount64` on
+  Windows) must see the gap too, so setting the clock forward ends the interval without
+  inventing a sleep. When a clock that stops in suspend (`CLOCK_MONOTONIC`,
+  `QueryUnbiasedInterruptTime`) ran through the gap as well, the machine was awake and
+  the agent paused: the gap is `stopped` (`paused`). Modern Standby laptops pause
+  desktop programs themselves while the screen is off, so there a gap stays `sleep`.
+- Just before a suspend (Windows' suspend notice or its screen going off; logind's
+  PrepareForSleep, held for the post with a delay lock), the agent posts a zero-length
+  `sleep` point at once, so the dashboard knows the silence that follows is expected.
+- A crash or an End task loses nothing but the moment: the agent keeps its last tick and
+  the open interval in the spool, and the next start sends both.
 
 **Platform notes**
 
@@ -333,7 +395,9 @@ The extension reports the active tab's URL/title/time to the agent on
 `127.0.0.1:<bridge_port>` — so the agent must be running on that machine. It
 never holds the server URL or token. It follows tab switches, page loads and window
 focus, and stops the interval when the browser reports the machine idle (60 s) or
-locked. It has no toolbar popup: everything is on its options page (*Port*, *Secret*,
+locked, except that a tab playing sound keeps going while the machine is idle (somebody
+is watching); it sends `audible` with each stretch, and the agent then doesn't call the
+machine idle. It has no toolbar popup: everything is on its options page (*Port*, *Secret*,
 the extension's *Origin* to copy into `bridge_origins`, and *Last post*).
 
 **Chrome / Edge / Brave**
@@ -347,7 +411,8 @@ the extension's *Origin* to copy into `bridge_origins`, and *Last post*).
    `chrome-extension://jiogollbnlahboaadnimlllpohpmgnaa` in `bridge_origins`. An origin
    that isn't listed is refused, and the agent logs `[bridge] refused …` once with the
    origin to add. *Last post* on the options page shows what the agent answered
-   (200 = recorded).
+   (200 = recorded) and how the hub last answered the agent (`hub ok`, `hub refused the
+   token`, `hub not reachable`).
 
 **Zen / Firefox** — the same folder works: the manifest names both a service
 worker (Chromium) and an event-page script (Firefox), and has a fixed add-on id.
@@ -412,6 +477,14 @@ uninstall; and the `xrnmoni-agent.exe` build, installed with `-UseExe` and kept 
 - The hub speaks plain HTTP; TLS comes from a proxy or a private network in front of it.
 - The dashboard reads at most 62 days at a time (400 for the CSV export), and the hub
   keeps 400 days unless `--retain-days` says otherwise.
+- Gaps are shown, not prevented: the person on a monitored device can stop the agent or
+  the extension, and the dashboard says so (Not recording, No data, Not heard from).
+- Only Xbox-style (XInput) controllers count as input; others, such as a PlayStation
+  controller without Steam, don't. A fullscreen game left paused counts as active until
+  the screen locks or the machine sleeps.
+- Opera's and Vivaldi's private windows can't be turned off by policy.
+- A program run on a monitored desktop can read the agent's token and post made-up
+  activity for that device (see Security).
 
 ---
 
@@ -426,12 +499,18 @@ that the agent gives it, and intervals are at most 60 s long:
 | `web`      | active-tab interval (from the extension; the agent sends `browser`) | url, title, domain |
 | `idle`     | no input for `afk_threshold` s (was `afk`) |                                 |
 | `locked`   | the screen locked                          |                                 |
-| `sleep`    | machine asleep, or the agent not running   |                                 |
+| `sleep`    | machine asleep (or, before 1.2, the agent not running) |                     |
+| `stopped`  | the machine on, the agent not recording    | app (`agent`), title: `ended`, `stopped` or `paused` |
 | `boot`     | machine boot time (a point: no end)        |                                 |
-| `shutdown` | agent stopping (a point)                   |                                 |
+| `shutdown` | agent stopping (a point)                   | title: `system` or `stopped`    |
+| `status`   | how one part is (a point)                  | app: the part, title: `ok` or the problem |
+| `clock`    | the device's clock was changed (a point)   | title: the change, e.g. `+2d 3h` |
 
 Each has `ts_start` and `ts_end` (epoch seconds). The first agent's `browser` and
 `afk` are stored as `web` and `idle`; any other type is kept and shown under its own name.
+A `stopped` stretch never takes time from an app or a page; it fills time nothing else
+covers. The hub keeps each device's newest `status` per part (`statuses` table) and the
+`version` its agent last posted.
 
 ## API
 
@@ -443,7 +522,7 @@ Each has `ts_start` and `ts_end` (epoch seconds). The first agent's `browser` an
 `POST /api/events` with `Authorization: Bearer <device token>`:
 
 ```json
-{"device": "laptop", "os": "linux", "events": [
+{"device": "laptop", "os": "linux", "version": "1.2.0", "events": [
   {"id": "9b1c0e0d6f2a4b7e8c3d5a1f0e2b4c6d", "type": "app", "app": "code", "title": "main.py",
    "url": null, "domain": null, "ts_start": 1795100000.0, "ts_end": 1795100030.0, "duration": 30.0}
 ]}
@@ -457,6 +536,9 @@ Each has `ts_start` and `ts_end` (epoch seconds). The first agent's `browser` an
   `type` lower-case letters, digits, `_` or `-`; text fields are strings (cut to
   200 characters for `app`, 1000 for `title`, 4000 for `url`).
 - Up to 10,000 events and 8 MB per post; `Content-Encoding: gzip` is accepted.
+- `version` (optional, up to 40 characters) is the agent's; the Devices page shows it.
+- A post with `"events": []` checks a token: `200` for one the hub takes, `401` for a
+  wrong or revoked one. The installers and the phone's Save use it.
 
 A well-formed batch is answered `200` even if some events in it fail their check:
 
@@ -480,15 +562,16 @@ request. `DELETE /api/session` signs out. Times are epoch seconds; each read tak
 
 | | |
 |---|---|
-| `GET /api/devices` | each device, when it was last heard from, and `now`: what it's doing |
-| `GET /api/day?since=&until=` | per device: `active`, `totals` by type, `apps`, `sites`, `categories`, `first`, `last`, and the timeline (`segments`, `web`, `marks`; `timeline=0` leaves it out) |
+| `GET /api/devices` | each device, when it was last heard from, its `version`, `now`: what it's doing, `statuses`: each part's newest, and `silent`: `{"since"}` when it is not heard from |
+| `DELETE /api/devices/<name>` | the owner only: revokes the device's tokens and deletes everything it sent |
+| `GET /api/day?since=&until=` | per device: `active`, `totals` by type, `apps`, `sites`, `categories`, `first`, `last`, `nodata` (seconds), and the timeline (`segments`, `web`, `marks`, `gaps`; `timeline=0` leaves it out) |
 | `GET /api/days?bounds=t0,t1,…` | per day (`t0`–`t1`, `t1`–`t2`, …) and device: active time, totals, categories, top apps and sites |
 | `GET /api/detail?since=&until=&app=` | an app's window titles with time; `site=` a site's pages; `category=` a category's apps and sites |
 | `GET /api/activity?since=&until=` | the events themselves, newest first (`limit=`, up to 20,000) |
 | `GET /api/export?since=&until=&tz=` | the same as CSV, times in zone `tz` |
 | `GET /api/summary?device=&since=&until=` | the first server's per-device totals |
 | `GET /api/categories` | the category rules; `ETag` is their version |
-| `PUT /api/categories` | `{"rules": [{"kind": "app" or "site", "pattern", "category"}]}`; needs `If-Match` (`428` without, `412` if changed) |
+| `PUT /api/categories` | the owner only: `{"rules": [{"kind": "app" or "site", "pattern", "category"}]}`; needs `If-Match` (`428` without, `412` if changed) |
 | `GET /api/changes?seq=&wait=` | answers `{"seq"}` as soon as an agent posts, or after `wait` seconds (at most 30) |
 | `GET /api/tokens` | the owner only: each device token's `id`, `device`, `created` and the device's `last_seen` (never the token) |
 | `POST /api/tokens` | the owner only: `{"device"}` makes a token, answered `{"id", "device", "token"}` this once |
