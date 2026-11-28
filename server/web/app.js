@@ -29,6 +29,7 @@ let refreshTimer = 0;
 let $main = null;
 let $sheet = null;
 let notice = ""; // said once, on the next view drawn
+let downSince = 0; // when the hub stopped answering (this clock, seconds); 0 while it answers
 
 class Unauthorized extends Error {}
 
@@ -161,8 +162,33 @@ function colours(kind, names) {
 
 // ---- the server --------------------------------------------------------------------------------
 
+// The hub stopped answering (the network, or the proxy saying it's gone): said above every view,
+// with since when, until something answers again. A live redraw that fails keeps what's on screen,
+// and the dots and "now" ran on as if nothing had happened.
+const $banner = h("div", { class: "banner", role: "status", hidden: true });
+
+function hubAnswered(answered) {
+  if (answered) {
+    if (!downSince) return;
+    downSince = 0;
+    $banner.hidden = true;
+    refreshSoon();
+    return;
+  }
+  if (!downSince) downSince = Date.now() / 1000;
+  $banner.textContent = `Hub not answering since ${clock(downSince)}`;
+  $banner.hidden = false;
+}
+
 async function api(path, opts = {}) {
-  const res = await fetch(path, { credentials: "same-origin", ...opts, headers: { ...CLIENT, ...(opts.headers || {}) } });
+  let res;
+  try {
+    res = await fetch(path, { credentials: "same-origin", ...opts, headers: { ...CLIENT, ...(opts.headers || {}) } });
+  } catch (e) {
+    hubAnswered(false);
+    throw e;
+  }
+  hubAnswered(res.status !== 502 && res.status !== 504);
   if (res.status === 401) {
     showSignIn();
     throw new Unauthorized();
@@ -337,7 +363,7 @@ async function render(live = false) {
   const mine = ++renderCount;
   if (!live || !$main) {
     $main = h("main", { class: "loading" });
-    $app.replaceChildren(header(), $main);
+    $app.replaceChildren(header(), $banner, $main);
     if ($sheet) $app.append($sheet);
   }
   let body;
@@ -1104,6 +1130,15 @@ async function watch() {
 
 setInterval(() => {
   for (const el of document.querySelectorAll(".age[data-seen]")) el.textContent = ago(nowS() - Number(el.dataset.seen));
+  // The dots and "now" follow the clock as the ages do: with the hub gone, a device last heard from
+  // minutes ago isn't shown as there.
+  for (const dot of document.querySelectorAll(".dev-head .dot[data-device]")) {
+    const info = devices.find((x) => x.device === dot.dataset.device);
+    if (info && info.silent) continue;
+    dot.classList.toggle("on", !!online(info));
+    const now = dot.parentElement.querySelector(".now");
+    if (now && now.textContent) now.textContent = nowText(info);
+  }
 }, 1000);
 
 // The now line and the online dots move on even when no agent posts.

@@ -99,6 +99,7 @@ input[type="date"] { padding: 0 8px; }
 main { max-width: 1200px; margin: 0 auto; padding: 16px; display: grid; gap: 14px; transition: opacity 0.15s; }
 main.loading { opacity: 0.55; }
 .empty, .error { color: var(--muted); padding: 48px 0; text-align: center; }
+.banner { max-width: 1168px; margin: 12px max(16px, calc((100% - 1168px) / 2)) 0; padding: 8px 12px; border-radius: 8px; color: var(--warn); box-shadow: inset 0 0 0 1px var(--warn); }
 
 .hero { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
 .hero .v { font-size: 48px; font-weight: 600; line-height: 1; letter-spacing: -0.5px; }
