@@ -1,4 +1,4 @@
-# Watching your grandchild's screen time — a plain guide
+# Watching a child's screen time — a plain guide
 
 This is for a parent or grandparent who wants to keep an eye on a child's laptop and phone use.
 No apps to install, nothing technical. If a step doesn't match what you see, you can't break
