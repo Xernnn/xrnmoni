@@ -39,6 +39,8 @@ class FakeWin32:
         self.rects = {}      # hwnd -> (left, top, right, bottom)
         self.monitor = (0, 0, 1920, 1080)
         self.pads = {}       # slot -> (buttons, lt, rt, lx, ly, rx, ry)
+        self.unbiased = 0    # 100 ns units, sleep left out
+        self.aoac = False    # Modern Standby, or an exception
 
     def _maybe_raise(self, name):
         if name in self.raise_on:
@@ -108,6 +110,15 @@ class FakeWin32:
 
     def monitor_rect(self, hwnd):
         return self.monitor
+
+    def unbiased_ticks(self):
+        self._maybe_raise("unbiased_ticks")
+        return self.unbiased
+
+    def modern_standby(self):
+        if isinstance(self.aoac, BaseException):
+            raise self.aoac
+        return self.aoac
 
     def xinput_state(self, slot):
         self._maybe_raise("xinput_state")
@@ -475,6 +486,39 @@ class ElapsedTest(Base):
     def test_elapsed_seconds_never_raises(self):
         self.api.raise_on.add("tick_count64")
         self.assertIsInstance(platform_win.elapsed_seconds(), float)
+
+
+class AwakeTest(Base):
+    """The clock that stops in sleep, which tells the agent being paused from a suspend."""
+
+    def test_awake_seconds_is_the_unbiased_interrupt_time(self):
+        self.api.unbiased = 3600 * 10_000_000 + 5_000_000
+        self.assertEqual(3600.5, platform_win.awake_seconds())
+
+    def test_none_on_modern_standby_or_when_windows_wont_say(self):
+        # On Modern Standby Windows pauses desktop programs while this clock runs on, so a
+        # closed lid would look like the agent being stopped.
+        self.api.unbiased = 10_000_000
+        self.api.aoac = True
+        self.assertIsNone(platform_win.awake_seconds())
+        self.api.aoac = OSError(1, "GetPwrCapabilities failed")
+        self.assertIsNone(platform_win.awake_seconds())
+        self.api.aoac = False
+        self.api.raise_on.add("unbiased_ticks")
+        self.assertIsNone(platform_win.awake_seconds())
+
+
+class StopReasonTest(unittest.TestCase):
+    def tearDown(self):
+        platform_win._stop_reason = None
+
+    def test_session_end_is_system_and_the_rest_is_stopped(self):
+        self.assertEqual("stopped", platform_win.stop_reason())
+        with unittest.mock.patch.object(platform_win._thread, "interrupt_main"):
+            for reason, want in (("session end", "system"), ("close", "stopped"),
+                                 ("console closed", "stopped")):
+                platform_win._interrupt_main(reason)
+                self.assertEqual(want, platform_win.stop_reason())
 
 
 class BootTimeTest(Base):
