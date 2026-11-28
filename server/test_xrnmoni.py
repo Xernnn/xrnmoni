@@ -1519,11 +1519,33 @@ class WebTest(HubTest):
     def test_every_path_the_page_uses_is_relative(self):
         web = os.path.join(HERE, "web")
         for name in os.listdir(web):
+            if name.endswith(".png"):
+                continue
             with open(os.path.join(web, name), encoding="utf-8") as f:
                 text = f.read().replace('<base href="/xrnmoni/">', "")
             for absolute in ('"/api', "'/api", "`/api", 'fetch("/', 'href="/', 'src="/', "url(/"):
                 self.assertNotIn(absolute, text, name)
         self.assertEqual(200, self.call("GET", "/xrnmoni/app.js", auth=None)[0])
+
+    def test_it_can_be_added_to_a_home_screen(self):
+        # The guide for the other parent says "Add to Home Screen"; with no manifest or touch icon
+        # a phone put a screenshot of the page there, and the CSP refused a manifest anyway.
+        html, headers = self.page()
+        self.assertIn('<link rel="manifest" href="manifest.webmanifest">', html)
+        self.assertIn('<link rel="apple-touch-icon" href="apple-touch-icon.png">', html)
+        self.assertIn("manifest-src 'self'", headers["Content-Security-Policy"])
+        status, body, h = self.call("GET", "/xrnmoni/manifest.webmanifest", auth=None)
+        self.assertEqual((200, "application/manifest+json"), (status, h["Content-Type"]))
+        manifest = json.loads(body)
+        self.assertEqual(("xrnmoni", "standalone", "./"), (manifest["name"], manifest["display"], manifest["start_url"]))
+        for icon in [*manifest["icons"], {"src": "apple-touch-icon.png", "type": "image/png"}]:
+            status, body, h = self.call("GET", "/xrnmoni/" + icon["src"], auth=None)
+            self.assertEqual((200, icon["type"]), (status, h["Content-Type"]), icon)
+            if icon["type"] == "image/png":
+                self.assertEqual(b"\x89PNG", body[:4])
+                width, height = struct.unpack(">II", body[16:24])
+                want = icon.get("sizes", "180x180").split("x")
+                self.assertEqual((int(want[0]), int(want[1])), (width, height), icon)
 
     def test_the_page_runs_only_its_own_files(self):
         html, headers = self.page()
