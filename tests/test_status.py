@@ -1,0 +1,199 @@
+"""`status` points tell the hub when part of the recording isn't working.
+
+Before, a bridge port taken by another program ended the agent (and the logon task started it
+into the same crash every 5 minutes), and an extension disabled or removed was invisible: the
+agent logged once on the laptop, and the hub just stopped getting pages.
+"""
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+import unittest
+
+from agent_helpers import AGENT, FakeServer, config
+
+import agent
+from test_tracker import T0, Clock
+
+
+class StatusTest(unittest.TestCase):
+    def setUp(self):
+        self.events, self.clock = [], Clock(T0)
+        self.status = agent.Status(self.events.extend, now=self.clock)
+
+    def got(self):
+        return [(e["type"], e["app"], e["title"], e["ts_start"] - T0) for e in self.events]
+
+    def test_a_change_is_sent_and_a_repeat_is_not(self):
+        self.status.set("bridge", "ok")
+        self.status.set("bridge", "ok")
+        self.clock.t += 5
+        self.status.set("extension", "no posts")
+        self.assertEqual(self.got(), [("status", "bridge", "ok", 0), ("status", "extension", "no posts", 5)])
+        e = self.events[0]
+        self.assertEqual((e["ts_end"], e["duration"]), (e["ts_start"], 0.0))
+        self.assertTrue(agent.valid_id(e["id"]))
+
+    def test_every_part_again_every_six_hours(self):
+        self.status.set("bridge", "ok")
+        self.status.set("extension", "ok")
+        self.clock.t += 6 * 3600 - 1
+        self.status.tick()
+        self.assertEqual(len(self.events), 2)
+        self.clock.t += 1
+        self.status.tick()
+        self.assertEqual(self.got()[2:], [("status", "bridge", "ok", 6 * 3600),
+                                          ("status", "extension", "ok", 6 * 3600)])
+
+
+class ExtensionWatchTest(unittest.TestCase):
+    def setUp(self):
+        self.events, self.clock = [], Clock(T0)
+        self.watch = agent.ExtensionWatch(agent.Status(self.events.extend, now=self.clock))
+
+    def run_for(self, seconds, part, step=2.0):
+        end = self.clock.t + seconds
+        while self.clock.t < end:
+            self.watch.tick(self.clock.t, part)
+            self.clock.t += step
+
+    def states(self):
+        return [e["title"] for e in self.events if e["app"] == "extension"]
+
+    def test_five_minutes_of_a_browser_with_no_posts_is_no_posts(self):
+        browser = {"type": "app", "app": "chrome.exe", "title": "News - Google Chrome"}
+        self.run_for(290, browser)
+        self.assertEqual(self.states(), [])
+        self.run_for(20, browser)
+        self.assertEqual(self.states(), ["no posts"])
+        self.run_for(60, browser)
+        self.assertEqual(self.states(), ["no posts"])     # once, not every tick
+        self.watch.posted()
+        self.assertEqual(self.states(), ["no posts", "ok"])
+
+    def test_other_apps_idle_and_private_windows_do_not_count(self):
+        for part in ({"type": "app", "app": "game.exe", "title": "A game"},
+                     {"type": "idle", "app": None, "title": None},
+                     {"type": "app", "app": "msedge.exe", "title": agent.PRIVATE},
+                     None):
+            self.run_for(600, part)
+        self.assertEqual(self.states(), [])
+
+    def test_posts_keep_it_quiet(self):
+        browser = {"type": "app", "app": "brave-browser", "title": "Shop"}
+        for _ in range(10):
+            self.run_for(120, browser)
+            self.watch.posted()
+        self.assertEqual(set(self.states()), {"ok"})
+
+    def test_browser_names(self):
+        for app in ("chrome.exe", "MSEDGE.EXE", "C:\\Program Files\\x\\brave.exe", "chromium",
+                    "firefox", "zen", "google-chrome", "vivaldi.exe"):
+            self.assertTrue(agent.is_browser(app), app)
+        for app in ("code", "explorer.exe", "", None, "chromebook-helper"):
+            self.assertFalse(agent.is_browser(app), app)
+
+
+class BridgeTellsTheWatchTest(unittest.TestCase):
+    def test_an_accepted_post_sets_the_extension_ok(self):
+        import http.client
+        import threading
+        origin, secret = "chrome-extension://jiogollbnlahboaadnimlllpohpmgnaa", "s" * 20
+        events = []
+        watch = agent.ExtensionWatch(agent.Status(events.extend))
+        bridge = agent.BrowserBridge(config(bridge_origins=[origin], bridge_secret=secret),
+                                     agent.Sender(config(), agent.Spool(":memory:")), None, watch)
+        threading.Thread(target=bridge.serve_forever, args=(0.05,), daemon=True).start()
+        self.addCleanup(bridge.server_close)
+        self.addCleanup(bridge.shutdown)
+        now = time.time()
+
+        def post(sec):
+            c = http.client.HTTPConnection("127.0.0.1", bridge.server_address[1], timeout=5)
+            c.request("POST", "/browser", json.dumps({"url": "https://example.com/", "title": "x",
+                                                      "ts_start": now - 5, "ts_end": now}),
+                      {"Origin": origin, "X-Xrnmoni-Secret": sec, "Content-Type": "application/json"})
+            status = c.getresponse().status
+            c.close()
+            return status
+
+        import contextlib, io
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(post("wrong"), 403)
+        self.assertEqual(events, [])           # a refused post isn't the extension working
+        self.assertEqual(post(secret), 200)
+        self.assertEqual([(e["app"], e["title"]) for e in events], [("extension", "ok")])
+
+
+class VersionTest(unittest.TestCase):
+    def test_every_post_carries_the_agents_version(self):
+        server = FakeServer()
+        self.addCleanup(server.close)
+        spool = agent.Spool(":memory:")
+        sender = agent.Sender(config(server_url=server.url), spool)
+        sender.put({"type": "boot", "ts_start": T0})
+        self.assertEqual(sender.send_once(), "sent")
+        body = server.requests[0][2]
+        self.assertEqual(body["version"], agent.VERSION)
+        self.assertRegex(agent.VERSION, r"^\d+\.\d+\.\d+$")
+        manifest = json.load(open(os.path.join(os.path.dirname(AGENT), "extension", "manifest.json")))
+        self.assertEqual(agent.VERSION, manifest["version"])
+
+
+FAKE_MAIN = textwrap.dedent("""
+    import sys, types
+    sys.path.insert(0, sys.argv[1])
+    import agent
+    agent.BRIDGE_RETRY_S = 0.5
+    fake = types.SimpleNamespace(NAME="fake", get_idle_seconds=lambda: 0.0,
+                                 get_active_window=lambda: ("editor", "notes"))
+    agent.backend = fake
+    sys.argv = ["agent.py", "--config", sys.argv[2]]
+    agent.main()
+""")
+
+
+@unittest.skipIf(sys.platform.startswith("win"), "POSIX signals")
+class PortBusyTest(unittest.TestCase):
+    def test_a_taken_bridge_port_leaves_the_agent_running_and_says_so(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        squatter = socket.socket()
+        squatter.bind(("127.0.0.1", 0))
+        squatter.listen()
+        port = squatter.getsockname()[1]
+        cfg, spool = os.path.join(d, "config.toml"), os.path.join(d, "spool.sqlite")
+        with open(cfg, "w") as f:
+            f.write(f'server_url = "http://127.0.0.1:9"\ntoken = "{"t" * 20}"\n'
+                    f'device = "test-pc"\npoll_interval = 0.2\nflush_interval = 0.2\n'
+                    f'bridge_port = {port}\nspool_path = "{spool}"\n')
+        p = subprocess.Popen([sys.executable, "-c", FAKE_MAIN, AGENT, cfg],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(p.stdout.close)
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+        for _ in range(20):
+            if "[xrnmoni]" in p.stdout.readline():
+                break
+        else:
+            self.fail("no banner")
+        time.sleep(0.5)
+        self.assertIsNone(p.poll(), "the agent ended")
+        squatter.close()                   # the port comes free: the bridge takes it
+        time.sleep(1.5)
+        p.terminate()
+        p.wait(timeout=15)
+        s = agent.Spool(spool)
+        self.addCleanup(s.close)
+        events = [e for _, e in s.peek(10000)]
+        bridge = [e["title"] for e in events if e["type"] == "status" and e["app"] == "bridge"]
+        self.assertEqual(bridge, ["port busy", "ok"])
+        self.assertTrue([e for e in events if e["type"] == "app"])
+
+
+if __name__ == "__main__":
+    unittest.main()
