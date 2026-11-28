@@ -565,6 +565,10 @@ class RealWin32Test(unittest.TestCase):
         for slot in range(4):
             state = platform_win._get_api().xinput_state(slot)
             self.assertTrue(state is None or len(state) == 7)
+        self.assertIn(platform_win._get_api().modern_standby(), (True, False))
+        self.assertGreater(platform_win._get_api().unbiased_ticks(), 0)
+        awake = platform_win.awake_seconds()
+        self.assertTrue(awake is None or 0 < awake <= platform_win.elapsed_seconds() + 1)
         import psutil
         self.assertLess(abs(platform_win.boot_time() - psutil.boot_time()), 5)
         self.assertGreater(platform_win.elapsed_seconds(), 0.0)
