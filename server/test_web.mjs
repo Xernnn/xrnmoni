@@ -90,3 +90,12 @@ test("the card names the day's last clock change", () => {
   assert.equal(live.clockJump([[1, "boot"], [2, "clock", "+2d 3h"], [3, "clock", "-45m"]]), "-45m");
   assert.equal(live.clockJump([[1, "boot"]]), "");
 });
+
+test("now is shown only while the device's newest stretch reaches the last two minutes", () => {
+  const now = 1_800_000_000;
+  const info = (until, seen = now - 5) => ({ last_seen: seen, now: { type: "app", app: "code", since: until - 60, until } });
+  assert.equal(live.nowState(info(now - 10), now).app, "code");
+  assert.equal(live.nowState(info(now - 4 * 3600), now), null); // a spool from the night, posted just now
+  assert.equal(live.nowState(info(now - 10, now - 600), now), null); // not heard from lately
+  assert.equal(live.nowState({ last_seen: now }, now), null);
+});

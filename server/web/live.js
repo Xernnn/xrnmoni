@@ -30,3 +30,12 @@ export function clockJump(marks) {
   const jumps = (marks || []).filter((m) => m[1] === "clock" && m[2]);
   return jumps.length ? jumps[jumps.length - 1][2] : "";
 }
+
+// What the device is doing now: its newest stretch, while it is heard from and that stretch reaches
+// the last two minutes. An agent emptying its spool after a night offline is heard from, but what it
+// sends is hours old.
+export function nowState(info, now) {
+  const n = info && info.now;
+  if (!n || !online(info, now) || n.until == null || now - n.until > ONLINE_S) return null;
+  return n;
+}
