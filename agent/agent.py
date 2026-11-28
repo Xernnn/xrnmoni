@@ -390,6 +390,8 @@ def browser_item(it, now, keep_query=False):
         raise ValueError("url must be a string")
     if title is not None and not isinstance(title, str):
         raise ValueError("title must be a string")
+    if "audible" in it and not isinstance(it["audible"], bool):
+        raise ValueError("audible must be true or false")
     if it.get("private") is True:
         # A private window's tab: its time, never its address or title.
         url, title = None, PRIVATE
@@ -498,6 +500,11 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             return self._refuse(400, cors=True, msg=str(e)[:200])
         n = 0
         tracker = self.server.tracker
+        # A tab playing sound in the browser in front: someone is watching or listening, so
+        # the agent doesn't call the machine idle (and doesn't cut this page time) for it.
+        if tracker and hasattr(tracker, "note_audible") and any(
+                it.get("audible") is True and now - it["ts_end"] <= AUDIBLE_FRESH for it in items):
+            tracker.note_audible(now)
         for e in events:
             away = tracker.away_periods(e["ts_start"]) if tracker else []
             kept = subtract(e["ts_start"], e["ts_end"], away)
@@ -521,6 +528,9 @@ class _BridgeHandler(BaseHTTPRequestHandler):
 
 CHUNK = 60.0  # the longest interval the agent sends
 AWAY = ("idle", "locked", "sleep")  # no app or page time is counted in these
+# An audible-tab report from the extension holds idle off for this long. The extension
+# reports every 30 s while a tab plays, so this allows two missed reports.
+AUDIBLE_FRESH = 90.0
 
 
 def next_midnight(ts):
@@ -565,7 +575,13 @@ class Tracker:
     the machine was suspended or the agent stopped: the open interval ends where it was
     last seen and the gap is recorded as "sleep", instead of counting it as app time.
     A jump of the wall clock alone (the time was set) ends the interval the same way
-    without inventing a sleep."""
+    without inventing a sleep.
+
+    Watching counts as input: while the browser in front plays sound (the extension's
+    `audible` reports, note_audible) or the window in front covers its whole monitor (a
+    video or game in fullscreen; the backend's optional is_fullscreen), no input for
+    afk_threshold seconds is not idle. Idle then starts afk_threshold after the watching
+    ended, as if that had been the last input."""
 
     def __init__(self, cfg, put_many, backend, now=time.time, clock=None):
         self.cfg = cfg
@@ -579,6 +595,8 @@ class Tracker:
         self.wake = threading.Event()
         self._away = []   # closed (start, end) idle/locked/sleep periods, last day
         self._lock = threading.Lock()
+        self._audible_at = None   # when the extension last said its tab in front plays sound
+        self._watched_at = None   # the last tick at which watching stood in for input
 
     def _emit(self, cur, end):
         events = []
@@ -604,6 +622,17 @@ class Tracker:
         with self._lock:
             self.cur = {"type": kind, "app": app, "title": title, "start": start,
                         "since": start}
+
+    def note_audible(self, at):
+        """The extension reported an audible tab in the browser in front (bridge thread)."""
+        self._audible_at = at
+        self.wake.set()
+
+    def _watching(self, now):
+        audible = self._audible_at
+        if audible is not None and 0 <= now - audible <= AUDIBLE_FRESH:
+            return True
+        return bool(self._probe("is_fullscreen"))
 
     def away_periods(self, after):
         """Idle, locked and sleep periods ending after `after`, the open one included
@@ -648,8 +677,14 @@ class Tracker:
             idle = self.backend.get_idle_seconds()
         except Exception:
             idle = 0.0
+        if self._watched_at is not None and now < self._watched_at:
+            self._watched_at = None          # the clock was set back
+        if idle >= self.cfg.afk_threshold and self._watching(now):
+            self._watched_at = now
+        if self._watched_at is not None:
+            idle = min(idle, now - self._watched_at)
         if idle >= self.cfg.afk_threshold:
-            return "idle", now - idle, None, None  # since input stopped
+            return "idle", now - idle, None, None  # since input (or watching) stopped
         try:
             app, title = self.backend.get_active_window()
         except Exception as e:

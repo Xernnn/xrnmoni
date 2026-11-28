@@ -1,4 +1,5 @@
-"""Windows backend: foreground window, idle time and lock state.
+"""Windows backend: foreground window, idle time (keyboard, mouse and gamepad), fullscreen
+and lock state.
 
 Talks to user32, kernel32 and wtsapi32 through ctypes, and only through one `_Win32` object
 (`_api`), so the logic below can be tested on any OS with a fake one
@@ -13,6 +14,7 @@ import _thread
 import atexit
 import ctypes
 import logging
+import math
 import ntpath
 import re
 import signal
@@ -163,7 +165,9 @@ def get_active_window():
 
 
 def get_idle_seconds():
-    """Seconds since the last keyboard/mouse input in this session."""
+    """Seconds since the last keyboard, mouse or gamepad input in this session.
+    GetLastInputInfo sees only the keyboard and mouse, so a game played with a controller
+    looked idle after a minute; Xbox-style controllers (XInput) are asked too."""
     try:
         api = _get_api()
         last = api.last_input_tick()
@@ -176,7 +180,82 @@ def get_idle_seconds():
     diff = (now - last) & 0xFFFFFFFF
     if diff >= 0x80000000:
         diff = 0
-    return diff / 1000.0
+    return min(diff / 1000.0, _gamepads.idle_seconds(api))
+
+
+# XInput's own dead zones and trigger threshold: a stick resting off centre, or a trigger
+# barely touched, is not input.
+LEFT_THUMB_DEADZONE, RIGHT_THUMB_DEADZONE, TRIGGER_THRESHOLD = 7849, 8689, 30
+
+
+def _pad_signature(state):
+    """What of a controller's state counts as input: the buttons, the triggers past their
+    threshold, and each stick outside its dead zone, coarsely, so a stick's jitter isn't."""
+    buttons, lt, rt, lx, ly, rx, ry = state
+
+    def stick(x, y, dead):
+        return (0, 0) if x * x + y * y <= dead * dead else (x // 4096, y // 4096)
+
+    def trigger(v):
+        return v // 32 if v > TRIGGER_THRESHOLD else 0
+
+    return (buttons, trigger(lt), trigger(rt), stick(lx, ly, LEFT_THUMB_DEADZONE),
+            stick(rx, ry, RIGHT_THUMB_DEADZONE))
+
+
+class _Gamepads:
+    """When an XInput controller last changed. Each call reads the four slots; a change
+    from the previous read is input. A controller seen for the first time is not."""
+
+    SLOTS = 4
+
+    def __init__(self):
+        self.seen = {}
+        self.last_input = None
+
+    def idle_seconds(self, api):
+        try:
+            now = api.tick_count64() / 1000.0
+            for slot in range(self.SLOTS):
+                state = api.xinput_state(slot)
+                if state is None:
+                    self.seen.pop(slot, None)
+                    continue
+                sig = _pad_signature(state)
+                if slot in self.seen and self.seen[slot] != sig:
+                    self.last_input = now
+                self.seen[slot] = sig
+        except Exception as e:
+            _warn_once("gamepad state", e)
+            return math.inf
+        if self.last_input is None or now < self.last_input:
+            return math.inf
+        return now - self.last_input
+
+
+_gamepads = _Gamepads()
+
+# The desktop and the taskbar cover the monitor too, but nobody watches them.
+SHELL_CLASSES = {"progman", "workerw", "shell_traywnd"}
+
+
+def is_fullscreen():
+    """True when the window in front covers its whole monitor: a video or a game in
+    fullscreen. A maximised window isn't (its frame reaches past the monitor, and Windows
+    says it is zoomed); neither are the desktop and the taskbar. None when it can't tell."""
+    try:
+        api = _get_api()
+        hwnd = api.foreground_window()
+        if not hwnd or hwnd == api.shell_window():
+            return False
+        if (api.window_class(hwnd) or "").lower() in SHELL_CLASSES or api.is_zoomed(hwnd):
+            return False
+        window, monitor = api.window_rect(hwnd), api.monitor_rect(hwnd)
+    except Exception as e:
+        _warn_once("fullscreen check", e)
+        return None
+    # within a pixel: a program that isn't DPI-aware sees both rounded to its own scale
+    return all(abs(a - b) <= 1 for a, b in zip(window, monitor))
 
 
 def boot_time():
@@ -357,6 +436,21 @@ class _Win32:
         class WTSINFOEXW(ctypes.Structure):
             _fields_ = [("Level", w.DWORD), ("Data", WTSINFOEX_LEVEL1_W)]
 
+        class MONITORINFO(ctypes.Structure):
+            _fields_ = [("cbSize", w.DWORD), ("rcMonitor", w.RECT), ("rcWork", w.RECT),
+                        ("dwFlags", w.DWORD)]
+
+        class XINPUT_GAMEPAD(ctypes.Structure):
+            _fields_ = [("wButtons", w.WORD), ("bLeftTrigger", w.BYTE), ("bRightTrigger", w.BYTE),
+                        ("sThumbLX", w.SHORT), ("sThumbLY", w.SHORT),
+                        ("sThumbRX", w.SHORT), ("sThumbRY", w.SHORT)]
+
+        class XINPUT_STATE(ctypes.Structure):
+            _fields_ = [("dwPacketNumber", w.DWORD), ("Gamepad", XINPUT_GAMEPAD)]
+
+        self.MONITORINFO, self.XINPUT_STATE = MONITORINFO, XINPUT_STATE
+        self._xinput = False  # not loaded yet; None when there is no XInput
+
         class WNDCLASSW(ctypes.Structure):
             _fields_ = [("style", w.UINT), ("lpfnWndProc", self.WNDPROC),
                         ("cbClsExtra", ctypes.c_int), ("cbWndExtra", ctypes.c_int),
@@ -372,6 +466,12 @@ class _Win32:
         proto(u.GetWindowThreadProcessId, w.DWORD, w.HWND, ctypes.POINTER(w.DWORD))
         proto(u.EnumChildWindows, w.BOOL, w.HWND, self.ENUMPROC, w.LPARAM)
         proto(u.GetLastInputInfo, w.BOOL, ctypes.POINTER(LASTINPUTINFO))
+        proto(u.GetClassNameW, ctypes.c_int, w.HWND, w.LPWSTR, ctypes.c_int)
+        proto(u.GetShellWindow, w.HWND)
+        proto(u.IsZoomed, w.BOOL, w.HWND)
+        proto(u.GetWindowRect, w.BOOL, w.HWND, ctypes.POINTER(w.RECT))
+        proto(u.MonitorFromWindow, w.HMONITOR, w.HWND, w.DWORD)
+        proto(u.GetMonitorInfoW, w.BOOL, w.HMONITOR, ctypes.POINTER(MONITORINFO))
         proto(u.RegisterClassW, w.ATOM, ctypes.POINTER(WNDCLASSW))
         proto(u.CreateWindowExW, w.HWND, w.DWORD, w.LPCWSTR, w.LPCWSTR, w.DWORD, ctypes.c_int,
               ctypes.c_int, ctypes.c_int, ctypes.c_int, w.HWND, w.HMENU, w.HINSTANCE, w.LPVOID)
@@ -416,6 +516,54 @@ class _Win32:
         pid = self.w.DWORD()
         self.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         return pid.value
+
+    def window_class(self, hwnd):
+        buf = ctypes.create_unicode_buffer(256)
+        n = self.user32.GetClassNameW(hwnd, buf, 256)
+        return buf.value if n > 0 else ""
+
+    def shell_window(self):
+        return self.user32.GetShellWindow() or 0
+
+    def is_zoomed(self, hwnd):
+        return bool(self.user32.IsZoomed(hwnd))
+
+    def window_rect(self, hwnd):
+        r = self.w.RECT()
+        if not self.user32.GetWindowRect(hwnd, ctypes.byref(r)):
+            raise self._error()
+        return r.left, r.top, r.right, r.bottom
+
+    def monitor_rect(self, hwnd):
+        MONITOR_DEFAULTTONEAREST = 2
+        mon = self.user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+        info = self.MONITORINFO(cbSize=ctypes.sizeof(self.MONITORINFO))
+        if not mon or not self.user32.GetMonitorInfoW(mon, ctypes.byref(info)):
+            raise self._error()
+        r = info.rcMonitor
+        return r.left, r.top, r.right, r.bottom
+
+    def xinput_state(self, slot):
+        """A connected controller's (buttons, lt, rt, lx, ly, rx, ry), else None."""
+        if self._xinput is False:
+            self._xinput = None
+            for dll in ("xinput1_4", "xinput1_3", "xinput9_1_0"):
+                try:
+                    lib = ctypes.WinDLL(dll)
+                except OSError:
+                    continue
+                lib.XInputGetState.restype = self.w.DWORD
+                lib.XInputGetState.argtypes = [self.w.DWORD, ctypes.POINTER(self.XINPUT_STATE)]
+                self._xinput = lib
+                break
+        if self._xinput is None:
+            return None
+        st = self.XINPUT_STATE()
+        if self._xinput.XInputGetState(slot, ctypes.byref(st)) != 0:  # not connected
+            return None
+        g = st.Gamepad
+        return (g.wButtons, g.bLeftTrigger & 0xFF, g.bRightTrigger & 0xFF,
+                g.sThumbLX, g.sThumbLY, g.sThumbRX, g.sThumbRY)
 
     def child_windows(self, hwnd):
         found = []
