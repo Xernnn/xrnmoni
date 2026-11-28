@@ -31,7 +31,7 @@ jobs:
           pip install -r server/requirements.txt -r agent/requirements.txt
           python -m unittest server/test_xrnmoni.py server/test_deploy.py
           python -m unittest discover tests
-          node --test server/test_web.mjs tests/test_background.mjs
+          node --test server/test_web.mjs tests/test_background.mjs tests/test_icons.mjs tests/test_options.mjs
 
       # Both packaging jobs upload to this one draft. `gh release list` shows drafts too (a draft
       # isn't found by its tag), so a re-run reuses the first one.

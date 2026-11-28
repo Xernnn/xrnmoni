@@ -35,6 +35,17 @@ Next time, just tap that button and sign in.
 - **Day** — the child's day so far: which apps and websites, and how long on each.
 - **Week** — the same, for the whole week.
 - A green dot means a device is being used right now.
+- Watching videos and playing games count as screen time, even when nobody touches the
+  keyboard.
+- Anything in **amber** means the tally may be missing something, so mention it to the parent
+  who set this up:
+  - **Not recording** or **No data** (a striped stretch): the device was on, but nothing was
+    counted for that time.
+  - **Not heard from since 14:02**: the device went quiet without going to sleep or shutting
+    down.
+  - A label such as **Extension · no posts** or **Usage access · off**: something on that
+    device was turned off.
+  - **Clock**: the device's clock was changed.
 - Time in a **private** or **incognito** window shows only as "Private" — you see that it
   happened and for how long, never which pages.
 
@@ -47,8 +58,10 @@ see them together.
   something needs doing, tell the parent who set this up.
 - **The child knows it's there.** This isn't hidden from them. It's for looking after them openly,
   not spying.
-- **If it won't load:** check your internet first (open any website). If the internet works but
-  this page doesn't, tell the person who set it up — it's a quick fix for them.
+- **If it won't load, or says "Hub not answering":** check your internet first (open any
+  website). If the internet works but this page doesn't, tell the person who set it up — it's a
+  quick fix for them.
+- **If it says "Too many tries":** wait the minutes it shows, then sign in again.
 - **If it says the name or password is wrong:** type it slowly and carefully; the password may have
   a capital letter or a number. If it still won't let you in, ask for a fresh password — the parent
   can make you a new one in a moment.
