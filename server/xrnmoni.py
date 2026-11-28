@@ -1638,7 +1638,7 @@ class Handler(BaseHTTPRequestHandler):
         """The signed-in owner, or None once a refusal has been answered."""
         user = self.viewer()
         if user and not self.app.is_owner(user):
-            self.send(403, "only the owner manages devices")
+            self.send(403, "only the owner can change this")
             return None
         return user
 
@@ -1778,7 +1778,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_PUT(self):
         if self.route() != "/api/categories":
             return self.send(404, "not found")
-        if not self.viewer():
+        if not self.owner():  # a monitor watches; the rules are the owner's
             return None
         doc = self.body()
         if doc is None:
