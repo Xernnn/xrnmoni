@@ -895,24 +895,31 @@ async function devicesView() {
   await loadDevices().catch(() => null);
 
   const box = h("div", { class: "tokens" });
-  const row = (t) => {
-    const revoke = h("button", { type: "button", text: "Revoke" });
-    revoke.addEventListener("click", async () => {
-      if (revoke.textContent !== "Revoke?") {
-        revoke.textContent = "Revoke?"; // a second click to be sure
+  // A button that asks again before it acts: [ask] on the first click, then DELETE [path].
+  const twice = (label, ask, path, done) => {
+    const button = h("button", { type: "button", text: label });
+    button.addEventListener("click", async () => {
+      if (button.textContent !== ask) {
+        button.textContent = ask; // a second click to be sure
         return;
       }
-      revoke.disabled = true;
-      const del = await fetch(`api/tokens/${encodeURIComponent(t.id)}`, { method: "DELETE", credentials: "same-origin", headers: CLIENT })
-        .catch(() => null);
+      button.disabled = true;
+      const del = await fetch(path, { method: "DELETE", credentials: "same-origin", headers: CLIENT }).catch(() => null);
       if (del && del.status === 401) return showSignIn();
       if (!del || !del.ok) {
-        revoke.disabled = false;
-        revoke.textContent = del ? `Error ${del.status}` : "Server unreachable";
+        button.disabled = false;
+        button.textContent = del ? `Error ${del.status}` : "Server unreachable";
         return;
       }
-      el.remove();
+      done();
     });
+    return button;
+  };
+  // Removing a device takes its tokens and everything it sent: the parents' test devices go before
+  // the child's are set up.
+  const remove = (device) => twice("Remove", `Remove ${device}?`, `api/devices/${encodeURIComponent(device)}`, () => render());
+  const row = (t) => {
+    const revoke = t.id ? twice("Revoke", "Revoke?", `api/tokens/${encodeURIComponent(t.id)}`, () => el.remove()) : null;
     const info = devices.find((x) => x.device === t.device);
     const issues = [...(info && info.silent ? [`Not heard from since ${when(info.silent.since)}`] : []), ...problems(info)];
     const el = h("div", { class: "token" },
@@ -924,11 +931,16 @@ async function devicesView() {
           issues.map((x) => h("span", { class: "warn", text: x }))) : null),
       t.last_seen ? h("span", { class: "age", "data-seen": t.last_seen, text: ago(nowS() - t.last_seen) })
         : h("span", { class: "age", text: "—" }),
-      h("code", { class: "id", text: t.id }),
-      revoke);
+      h("code", { class: "id", text: t.id || "" }),
+      h("span", { class: "btns" }, revoke, info ? remove(t.device) : null));
     return el;
   };
-  box.replaceChildren(...(tokens.length ? tokens.map(row) : [h("div", { class: "none", text: "—" })]));
+  // Every token, then each device that posts without one of its own (its tokens revoked, or the
+  // old shared token).
+  const tokenless = devices.filter((d) => !tokens.some((t) => t.device === d.device))
+    .map((d) => ({ id: null, device: d.device, last_seen: d.last_seen }));
+  const all = [...tokens, ...tokenless];
+  box.replaceChildren(...(all.length ? all.map(row) : [h("div", { class: "none", text: "—" })]));
 
   const name = h("input", { placeholder: "Name", "aria-label": "Device name", maxlength: "64", required: true });
   const add = h("button", { class: "primary", type: "submit", text: "Add" });

@@ -999,6 +999,35 @@ class DeviceTokenTest(HubTest):
         self.assertEqual(set(made), {t["id"] for t in self.app.tokens.read()} - {self.token[8:16], self.pc_token[8:16]})
 
 
+class RemoveDeviceTest(HubTest):
+    """The parents try xrnmoni on their own devices first, then remove those before the child's."""
+
+    def test_the_owner_removes_a_device_its_tokens_and_everything_it_sent(self):
+        self.post([ev("app", T0, T0 + 600, app="code"), ev("status", T0, app="extension", title="no posts")], version="1.2.0")
+        self.post([ev("app", T0, T0 + 60, app="game.exe")], token=self.pc_token)
+        status, raw, _ = self.call("DELETE", "/api/devices/laptop")
+        self.assertEqual(200, status, raw)
+        self.assertEqual(["pc"], [d["device"] for d in self.get("/api/devices")["devices"]])
+        self.assertEqual([("pc",)], self.rows("SELECT DISTINCT device FROM events"))
+        self.assertEqual([], self.app.store.statuses("laptop"))
+        self.assertEqual(["pc"], [t["device"] for t in self.get("/api/tokens")["tokens"]])
+        self.assertEqual(401, self.post([])[0])
+        self.assertEqual(404, self.call("DELETE", "/api/devices/laptop")[0])
+
+    def test_a_name_with_spaces_is_found(self):
+        token = self.app.tokens.add("Sam's laptop")
+        self.post([ev("app", T0, T0 + 60, app="code")], token=token)
+        self.assertEqual(200, self.call("DELETE", "/api/devices/Sam%27s%20laptop")[0])
+        self.assertNotIn("Sam's laptop", [d["device"] for d in self.get("/api/devices")["devices"]])
+
+    def test_only_the_owner_removes_one(self):
+        self.post([ev("app", T0, T0 + 60, app="code")])
+        self.app.viewers.add("guest")
+        self.assertEqual(403, self.call("DELETE", "/api/devices/laptop", auth=("guest", GUEST))[0])
+        self.assertEqual(403, self.call("DELETE", "/api/devices/laptop", headers={"Sec-Fetch-Site": "cross-site"})[0])
+        self.assertEqual(["laptop"], [d["device"] for d in self.get("/api/devices")["devices"]])
+
+
 class DownloadsTest(HubTest):
     """The Get page: the agents' installers, the extension and the phone app, from DIR/downloads."""
 

@@ -204,6 +204,7 @@ tr.total td { font-weight: 600; border-bottom: 0; }
 .tokens { display: grid; gap: 2px; }
 .token { display: grid; grid-template-columns: 8px minmax(0, 1fr) auto 72px auto; align-items: center; gap: 10px; min-height: 34px; }
 .token .n { min-width: 0; }
+.token .btns { display: flex; gap: 6px; justify-content: flex-end; }
 .token .n .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .token .meta { display: flex; flex-wrap: wrap; gap: 2px 10px; color: var(--muted); font-size: 12px; }
 .token .age { margin-left: 0; }
@@ -268,6 +269,8 @@ button.drow:hover { background: var(--surface-2); }
   .uncat:not(:has(input)) { grid-template-columns: minmax(0, 1fr) auto; }
   .week { height: 200px; }
   .cap { font-size: 10px; }
+  .token { grid-template-columns: 8px minmax(0, 1fr) auto auto; }
+  .token .id { display: none; }
 }
 
 .get { max-width: 640px; }
