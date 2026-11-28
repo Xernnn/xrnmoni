@@ -244,6 +244,10 @@ class Sender(threading.Thread):
         self.timeout = 10
         self.wake = threading.Event()
         self.stopping = False
+        # How the hub last answered: "ok", "refused" (the token: 401, 403, 429),
+        # "unreachable" (no answer, a 5xx, or an answer that isn't the hub's), or None before
+        # the first post. The bridge passes it to the extension's options page.
+        self.hub = None
 
     def put(self, event):
         self.put_many([event])
@@ -265,6 +269,7 @@ class Sender(threading.Thread):
             r = self.session.post(self.url, json=body, headers=self.headers,
                                   timeout=self.timeout)
         except requests.RequestException as e:
+            self.hub = "unreachable"
             log(f"[sender] server unreachable, {len(self.spool)} events kept ({e})")
             return "keep"
         if 200 <= r.status_code < 300:
@@ -274,11 +279,17 @@ class Sender(threading.Thread):
                 reply = None
             if not isinstance(reply, dict) or reply.get("ok") is not True:
                 # a proxy or captive portal answered, not the xrnmoni server
+                self.hub = "unreachable"
                 log(f"[sender] unexpected answer from {self.url}: {r.text[:120]!r}; events kept")
                 return "keep"
+            self.hub = "ok"
             for rej in reply.get("rejected") or []:
                 log(f"[sender] server rejected an event, dropped: {rej}")
             return "ok"
+        if r.status_code in (401, 403, 429):
+            self.hub = "refused"
+        elif r.status_code >= 500 or r.status_code in KEEP_STATUSES:
+            self.hub = "unreachable"
         if r.status_code >= 500 or r.status_code in KEEP_STATUSES:
             log(f"[sender] server said {r.status_code}: {r.text[:120]}; events kept")
             return "keep"
@@ -621,7 +632,8 @@ class _BridgeHandler(BaseHTTPRequestHandler):
                     piece["id"] = derived_id(e["id"], i)
                 self.server.sender.put(piece)
                 n += 1
-        body = json.dumps({"ok": True, "accepted": n}).encode()
+        body = json.dumps({"ok": True, "accepted": n,
+                           "hub": getattr(self.server.sender, "hub", None)}).encode()
         self.send_response(200)
         self._cors()
         self.send_header("Content-Length", str(len(body)))
