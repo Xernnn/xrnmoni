@@ -66,7 +66,7 @@ class SenderTest {
         start = 1_795_100_000.0 + n, end = 1_795_100_030.0 + n, duration = 30.0,
     )
 
-    private fun sender() = Sender(hub, token, "Phone 7", outbox)
+    private fun sender() = Sender(hub, token, "Phone 7", outbox, version = "0.9.1")
 
     @Test fun anOkTakesTheBatchOutAndPostsTheDesktopAgentsShape() {
         outbox.add(listOf(event(1), event(2)))
@@ -78,11 +78,41 @@ class SenderTest {
         assertEquals("Bearer $token", exchange.requestHeaders.getFirst("Authorization"))
         assertEquals("Phone 7", body["device"]?.jsonPrimitive?.content)
         assertEquals("android", body["os"]?.jsonPrimitive?.content)
+        assertEquals("0.9.1", body["version"]?.jsonPrimitive?.content)
         val first = body["events"]!!.jsonArray[0].jsonObject
         assertEquals("%032x".format(1), first["id"]?.jsonPrimitive?.content)
         assertEquals(setOf("id", "type", "app", "title", "ts_start", "ts_end", "duration"), first.keys)
         assertEquals(1_795_100_001.0, first["ts_start"]!!.jsonPrimitive.content.toDouble(), 0.0)
         assertEquals(Sent.Empty, sender().sendOnce())
+    }
+
+    @Test fun anAnswerThatTookTheBatchSaysHowFarThePhonesClockIsOff() {
+        val ahead = 2 * 86_400_000L
+        outbox.add(listOf(event(1)))
+        val sender = Sender(hub, token, "Phone 7", outbox, clock = { System.currentTimeMillis() + ahead })
+        assertEquals(Sent.Some, sender.sendOnce())
+        val skew = sender.skewMs!!
+        assertTrue("skew $skew", skew in ahead - 5_000..ahead + 5_000)
+        // An answer that didn't take the batch says nothing about the clock.
+        reply = { it, _ -> it.answer(503, "busy") }
+        outbox.add(listOf(event(2)))
+        val other = Sender(hub, token, "Phone 7", outbox)
+        other.sendOnce()
+        assertNull(other.skewMs)
+    }
+
+    @Test fun anEmptyBatchIsTheTokenCheck() {
+        reply = { it, body ->
+            if (it.requestHeaders.getFirst("Authorization") == "Bearer $token") {
+                it.answer(200, """{"ok":true,"inserted":0,"duplicates":0,"rejected":[]}""")
+            } else {
+                it.answer(401, "bad or missing token")
+            }
+        }
+        assertEquals(Post.Ok(200), sender().post(emptyList()))
+        assertEquals(0, requests.single().second["events"]!!.jsonArray.size)
+        val wrong = Sender(hub, "xrnmoni_0123abcd_" + "B".repeat(43), "Phone 7", outbox)
+        assertEquals(Post.Unauthorized, wrong.post(emptyList()))
     }
 
     @Test fun eventsTheHubRejectsGoWithTheBatch() {

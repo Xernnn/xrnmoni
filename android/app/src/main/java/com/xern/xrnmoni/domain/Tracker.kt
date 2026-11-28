@@ -2,6 +2,7 @@ package com.xern.xrnmoni.domain
 
 import java.time.Instant
 import java.time.ZoneId
+import kotlin.math.abs
 import kotlinx.serialization.Serializable
 
 /** One record of the phone's usage history (UsageEvents.Event), with no android.* in it. */
@@ -32,6 +33,11 @@ data class Open(val type: String, val pkg: String? = null, val label: String? = 
 /**
  * Everything the tracker carries from one run to the next. [cursor]: the usage history before it
  * has been read. [alive]: the last moment the phone is known to have been on (an event, or a run).
+ * These and [open] are in the phone's own clock, as its usage history is.
+ *
+ * [boot], [wall] and [elapsed]: the boot, the clock (System.currentTimeMillis) and the time since
+ * boot (SystemClock.elapsedRealtime) at the last run, for [Tracker.clock]. [offset]: how far the
+ * phone's clock is ahead of the time (ms), from the changes seen; every time sent has it taken off.
  */
 @Serializable
 data class TrackState(
@@ -42,6 +48,10 @@ data class TrackState(
     val front: String? = null,
     val frontClass: String? = null,
     val open: Open? = null,
+    val boot: String? = null,
+    val wall: Long? = null,
+    val elapsed: Long? = null,
+    val offset: Long = 0,
 )
 
 /** A run's outcome: the state for the next run and the events to send. */
@@ -86,8 +96,55 @@ class Tracker(
         return Step(flushWhole(s, end, out), out)
     }
 
+    /**
+     * Checks the phone's clock before a run: [wall] is System.currentTimeMillis, [elapsed]
+     * SystemClock.elapsedRealtime, [boot] names this boot. Within one boot the two move together,
+     * so a difference of more than [CLOCK_SLACK_MS] since the last run is the clock being set (a
+     * child moving it on a day for a game, and back). Android's usage history moves with the clock
+     * (UsageStatsService shifts the days it has kept by the change), so the state moves by the same
+     * amount: nothing is read twice or skipped, and what was in front isn't stretched over the jump.
+     * [TrackState.offset] adds up the changes and is taken off every time sent, so the hub gets the
+     * times as they happened. Each change goes as a `clock` point titled with it ("+2d 3h", "-45m").
+     *
+     * A cursor ahead of the clock that no change explains (set back while xrnmoni didn't run in that
+     * boot) would read nothing until the clock caught up: reading starts again from now instead.
+     */
+    fun clock(state: TrackState, wall: Long, elapsed: Long, boot: String): Step {
+        val out = mutableListOf<Event>()
+        var s = state
+        val lastWall = s.wall
+        val lastElapsed = s.elapsed
+        if (s.boot == boot && lastWall != null && lastElapsed != null && elapsed >= lastElapsed) {
+            val jump = (wall - lastWall) - (elapsed - lastElapsed)
+            if (abs(jump) > CLOCK_SLACK_MS) {
+                s = s.copy(
+                    cursor = s.cursor + jump,
+                    alive = s.alive + jump,
+                    open = s.open?.let { it.copy(start = it.start + jump, sent = it.sent + jump) },
+                    offset = s.offset + jump,
+                )
+                out += clockPoint(jump, wall - s.offset, boot, lastElapsed)
+            }
+        }
+        if (s.cursor > wall + CLOCK_SLACK_MS) {
+            s = close(s, maxOf(s.alive, s.open?.sent ?: 0), out)
+            out += clockPoint(wall - s.cursor, wall - s.offset, boot, elapsed)
+            s = TrackState(cursor = wall, offset = s.offset)
+        }
+        return Step(s.copy(boot = boot, wall = wall, elapsed = elapsed), out)
+    }
+
+    private fun clockPoint(jump: Long, at: Long, boot: String, key: Long) = Event(
+        id = Ids.derived("android", install, "clock", boot, key),
+        type = "clock",
+        title = jumpLabel(jump),
+        start = at / 1000.0,
+        end = at / 1000.0,
+        duration = 0.0,
+    )
+
     /** The boot this phone runs in, once per boot: its id comes from the boot count. */
-    fun bootEvent(bootMs: Long, bootKey: Any): Event = point("boot", bootMs, bootKey)
+    fun bootEvent(bootMs: Long, bootKey: Any, offset: Long = 0): Event = point("boot", bootMs, bootKey, offset)
 
     private fun apply(s: TrackState, u: Usage, out: MutableList<Event>): TrackState = when (u.type) {
         UsageType.SCREEN_INTERACTIVE -> s.copy(screenOn = true)
@@ -105,14 +162,14 @@ class Tracker(
                 s
             }
         UsageType.DEVICE_SHUTDOWN -> {
-            out += point("shutdown", u.time, u.time)
+            out += point("shutdown", u.time, u.time, s.offset)
             s.copy(screenOn = false, front = null, frontClass = null)
         }
         UsageType.DEVICE_STARTUP -> {
             // No shutdown before it (the battery ran out, a crash): the phone was off from when it
             // was last seen, not in the app that was in front then.
             val off = if (s.screenOn) settle(s.copy(screenOn = false), maxOf(s.alive, s.open?.sent ?: 0), out) else s
-            if (currentBoot == null || u.time < currentBoot - BOOT_SLACK_MS) out += point("boot", u.time, u.time)
+            if (currentBoot == null || u.time < currentBoot - BOOT_SLACK_MS) out += point("boot", u.time, u.time, s.offset)
             off.copy(screenOn = true, locked = true, front = null, frontClass = null)
         }
         else -> s
@@ -141,7 +198,7 @@ class Tracker(
     private fun close(s: TrackState, t: Long, out: MutableList<Event>): TrackState {
         val open = s.open ?: return s
         for ((a, b) in pieces(open.start, maxOf(t, open.sent))) {
-            if (a >= open.sent) out += piece(open, a, b)
+            if (a >= open.sent) out += piece(open, a, b, s.offset)
         }
         return s.copy(open = null)
     }
@@ -154,7 +211,7 @@ class Tracker(
             val whole = b - a == CHUNK_MS || b == nextMidnight(a)
             if (!whole) break
             if (a >= open.sent) {
-                out += piece(open, a, b)
+                out += piece(open, a, b, s.offset)
                 sent = b
             }
         }
@@ -176,26 +233,64 @@ class Tracker(
     private fun nextMidnight(ms: Long): Long =
         Instant.ofEpochMilli(ms).atZone(zone).toLocalDate().plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
 
-    private fun piece(open: Open, a: Long, b: Long) = Event(
+    /** A piece as sent: in the time it happened, [offset] taken off the phone's clock. */
+    private fun piece(open: Open, a: Long, b: Long, offset: Long) = Event(
         id = Ids.derived("android", install, open.type, open.pkg ?: "", open.start, a),
         type = open.type,
         app = if (open.type == "app") open.label ?: open.pkg else null,
         title = open.pkg,
-        start = a / 1000.0,
-        end = b / 1000.0,
+        start = (a - offset) / 1000.0,
+        end = (b - offset) / 1000.0,
         duration = (b - a) / 1000.0,
     )
 
-    private fun point(type: String, ms: Long, key: Any) = Event(
+    private fun point(type: String, ms: Long, key: Any, offset: Long) = Event(
         id = Ids.derived("android", install, type, key),
         type = type,
-        start = ms / 1000.0,
-        end = ms / 1000.0,
+        start = (ms - offset) / 1000.0,
+        end = (ms - offset) / 1000.0,
         duration = 0.0,
     )
 
     companion object {
         /** A DEVICE_STARTUP this close to the boot time is this boot's. */
         const val BOOT_SLACK_MS = 5 * 60_000L
+
+        /**
+         * When to run after the screen goes off (ms after it): the first reads the screen going off,
+         * ends what was in front and opens the sleep; the second, past the sleep's first whole minute
+         * and the read lag, sends that minute. So within about a minute the hub's newest event from
+         * a phone put down is a sleep, and its silence overnight isn't taken for xrnmoni stopping.
+         */
+        val SCREEN_OFF_ROUNDS_MS = longArrayOf(5_000, 67_000)
+
+        /** A clock that moves this much against the time since boot was set; less is drift and network time. */
+        const val CLOCK_SLACK_MS = 60_000L
+
+        /** The hub's clock is believed over [TrackState.offset] once they disagree by more than this. */
+        const val ANCHOR_SLACK_MS = 5 * 60_000L
+
+        /**
+         * The hub's clock says the phone's is [skew] ms ahead. Far from [TrackState.offset] (a change no
+         * run saw, such as one across a reboot, or a clock wrong from the start), it becomes the offset,
+         * or 0 where the phone is about right (the hub's answer is to the second, and late by the trip);
+         * nearer, the offset from the changes seen stands, being exact where the hub's answer isn't.
+         */
+        fun anchor(state: TrackState, skew: Long): TrackState = when {
+            abs(skew - state.offset) <= ANCHOR_SLACK_MS -> state
+            abs(skew) <= ANCHOR_SLACK_MS -> state.copy(offset = 0)
+            else -> state.copy(offset = skew)
+        }
+
+        /** A clock change as a short label: its sign and its two largest units, "+2d 3h", "-45m". */
+        fun jumpLabel(ms: Long): String {
+            var m = (abs(ms) + 30_000) / 60_000
+            val d = m / 1440
+            m %= 1440
+            val h = m / 60
+            m %= 60
+            val parts = listOfNotNull(d.takeIf { it > 0 }?.let { "${it}d" }, h.takeIf { it > 0 }?.let { "${it}h" }, m.takeIf { it > 0 }?.let { "${it}m" })
+            return (if (ms < 0) "-" else "+") + parts.take(2).ifEmpty { listOf("1m") }.joinToString(" ")
+        }
     }
 }

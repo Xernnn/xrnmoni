@@ -263,4 +263,150 @@ class TrackerTest {
         assertTrue(step.events.all { it.app == "Chat" })
         assertEquals("app", step.state.open?.type) // the screen-off at 10:02 is the next run's
     }
+
+    /**
+     * A phone whose clock can be set: [shift] is how far its clock is ahead of the time. Its usage
+     * history moves with the clock, as Android's does (UsageStatsService moves the days it kept by
+     * the change), so every record reads as its time plus the shift now. Each [round] is one of the
+     * Recorder's: the clock check, then the history from the cursor to the clock.
+     */
+    private inner class Phone(private val history: List<Usage>, private val bootAt: Long) {
+        var shift = 0L
+        val sent = mutableListOf<Event>()
+
+        fun round(s: TrackState, now: Long): TrackState {
+            val wall = now + shift
+            val clock = tracker.clock(s, wall, elapsed = now - bootAt, boot = "count 5")
+            sent += clock.events
+            val usage = history.map { it.copy(time = it.time + shift) }
+            val step = tracker.run(clock.state, usage, clock.state.cursor, wall)
+            sent += step.events
+            return step.state
+        }
+    }
+
+    /** The intervals sent, oldest first, after checking none overlaps another. */
+    private fun intervals(events: List<Event>): List<Event> {
+        val out = events.filter { it.end > it.start }.sortedBy { it.start }
+        out.zipWithNext().forEach { (a, b) -> assertTrue("$a overlaps $b", a.end <= b.start + 1e-6) }
+        return out
+    }
+
+    @Test fun aClockSetForwardTwoDaysAndBackSendsTheTimesAsTheyHappened() {
+        val history = listOf(
+            Usage(at(10, 0), ACTIVITY_RESUMED, "com.example.chat"),
+            Usage(at(10, 5, 20), ACTIVITY_RESUMED, "com.android.settings"),
+            Usage(at(10, 5, 21), ACTIVITY_STOPPED, "com.example.chat"),
+            // the clock is set on two days at 10:05:40, for a game
+            Usage(at(10, 6), ACTIVITY_RESUMED, "com.example.game"),
+            Usage(at(10, 6, 1), ACTIVITY_STOPPED, "com.android.settings"),
+            Usage(at(10, 19, 50), ACTIVITY_RESUMED, "com.android.settings"),
+            Usage(at(10, 19, 51), ACTIVITY_STOPPED, "com.example.game"),
+            // and back at 10:20
+            Usage(at(10, 20, 10), ACTIVITY_RESUMED, "com.example.chat"),
+            Usage(at(10, 20, 11), ACTIVITY_STOPPED, "com.android.settings"),
+            Usage(at(10, 21, 30), SCREEN_NON_INTERACTIVE, "android"),
+        )
+        val phone = Phone(history, bootAt = at(8, 0))
+        var s = state(at(9, 59, 30))
+        var now = at(10, 0, 30)
+        while (now <= at(10, 23, 30)) {
+            if (now > at(10, 5, 40) && now - 60_000 < at(10, 5, 40)) phone.shift = 2 * 86_400_000L
+            if (now > at(10, 20) && now - 60_000 < at(10, 20)) phone.shift = 0
+            s = phone.round(s, now)
+            now += 60_000
+        }
+        val apps = phone.sent.filter { it.type == "app" }
+        // Every second from 10:00 to the screen going off, once: none made up over the jump, none lost.
+        assertEquals(secs(at(10, 21, 30) - at(10, 0)), apps.sumOf { it.duration }, 1e-6)
+        assertEquals(secs(at(10, 19, 50) - at(10, 6)), apps.filter { it.title == "com.example.game" }.sumOf { it.duration }, 1e-6)
+        val sent = intervals(phone.sent)
+        assertTrue(sent.all { it.start >= secs(at(10, 0)) && it.end <= secs(at(10, 23, 30)) })
+        val clocks = phone.sent.filter { it.type == "clock" }
+        assertEquals(listOf("+2d", "-2d"), clocks.map { it.title })
+        assertEquals(listOf(secs(at(10, 6, 30)), secs(at(10, 20, 30))), clocks.map { it.start })
+        assertEquals(0L, s.offset)
+    }
+
+    @Test fun aClockSetBackAnHourKeepsReading() {
+        val history = listOf(
+            Usage(at(10, 0), ACTIVITY_RESUMED, "com.example.chat"),
+            // the clock is set back an hour at 10:10:10
+            Usage(at(10, 15), ACTIVITY_RESUMED, "com.example.maps"),
+            Usage(at(10, 15, 1), ACTIVITY_STOPPED, "com.example.chat"),
+            Usage(at(10, 20), SCREEN_NON_INTERACTIVE, "android"),
+        )
+        val phone = Phone(history, bootAt = at(8, 0))
+        var s = state(at(9, 59, 30))
+        var now = at(10, 0, 30)
+        while (now <= at(10, 22, 30)) {
+            if (now > at(10, 10, 10) && now - 60_000 < at(10, 10, 10)) phone.shift = -3_600_000L
+            s = phone.round(s, now)
+            now += 60_000
+        }
+        val apps = intervals(phone.sent).filter { it.type == "app" }
+        assertEquals(secs(at(10, 20) - at(10, 0)), apps.sumOf { it.duration }, 1e-6)
+        assertEquals(secs(at(10, 20) - at(10, 15)), apps.filter { it.app == "Maps" }.sumOf { it.duration }, 1e-6)
+        assertEquals(secs(at(10, 20)), apps.last().end, 1e-6)
+        assertEquals(listOf("-1h"), phone.sent.filter { it.type == "clock" }.map { it.title })
+        assertEquals(-3_600_000L, s.offset)
+    }
+
+    @Test fun driftANewBootAndTheFirstRunAreNotAClockChange() {
+        val first = tracker.clock(state(at(10, 0)), at(10, 0), elapsed = 7_200_000, boot = "count 5")
+        assertTrue(first.events.isEmpty())
+        // Network time moved the clock 20 s in a minute.
+        val drift = tracker.clock(first.state, at(10, 1, 20), elapsed = 7_260_000, boot = "count 5")
+        assertTrue(drift.events.isEmpty())
+        assertEquals(0L, drift.state.offset)
+        // A reboot: the time since boot starts again, and the clock can't be compared with it.
+        val reboot = tracker.clock(drift.state, at(11, 0), elapsed = 30_000, boot = "count 6")
+        assertTrue(reboot.events.isEmpty())
+        assertEquals(drift.state.cursor, reboot.state.cursor)
+    }
+
+    @Test fun aCursorAheadOfTheClockAfterAnUnseenChangeReadsAgainFromNow() {
+        val one = tracker.run(state(at(9, 59)), listOf(Usage(at(10, 0), ACTIVITY_RESUMED, "com.example.chat")), at(9, 59), at(10, 1, 30))
+        // Set back an hour in a boot xrnmoni didn't see.
+        val step = tracker.clock(one.state.copy(boot = "count 5", wall = at(10, 1, 30), elapsed = 1_000), at(9, 2), elapsed = 60_000, boot = "count 6")
+        assertEquals(listOf(listOf("app", "Chat", secs(at(10, 1)), secs(at(10, 1, 30)))), shape(step.events.filter { it.type == "app" }))
+        assertEquals(listOf("-1h"), step.events.filter { it.type == "clock" }.map { it.title })
+        assertEquals(at(9, 2), step.state.cursor)
+        assertNull(step.state.open)
+        val next = tracker.run(step.state, listOf(Usage(at(9, 2, 10), ACTIVITY_RESUMED, "com.example.maps")), at(9, 2), at(9, 3))
+        assertEquals("com.example.maps", next.state.open?.pkg)
+    }
+
+    @Test fun theHubsClockCorrectsAnOffsetOnlyWhenFarOut() {
+        val s = state(at(10, 0))
+        assertEquals(2 * 86_400_000L, Tracker.anchor(s, 2 * 86_400_000L).offset)
+        val set = s.copy(offset = 2 * 86_400_000L)
+        assertEquals(set, Tracker.anchor(set, 2 * 86_400_000L + 30_000))
+        assertEquals(0L, Tracker.anchor(set, 1_500).offset)
+    }
+
+    @Test fun clockChangesAreLabelledByTheirTwoLargestUnits() {
+        assertEquals("+2d 3h", Tracker.jumpLabel(2 * 86_400_000L + 3 * 3_600_000L + 4 * 60_000L))
+        assertEquals("-45m", Tracker.jumpLabel(-45 * 60_000L))
+        assertEquals("+1h 5m", Tracker.jumpLabel(65 * 60_000L))
+        assertEquals("+2d", Tracker.jumpLabel(2 * 86_400_000L + 10_000))
+    }
+
+    @Test fun theRoundsAfterTheScreenGoesOffSendTheSleep() {
+        // Chat until the screen goes off at 10:00:20; the rounds the service runs after that, each
+        // reading up to its time less the read lag, as the Recorder does.
+        val off = at(10, 0, 20)
+        val usage = listOf(Usage(at(10, 0), ACTIVITY_RESUMED, "com.example.chat"), Usage(off, SCREEN_NON_INTERACTIVE, "android"))
+        var s = tracker.run(state(at(9, 59)), usage, at(9, 59), off - 1_000).state
+        val sent = mutableListOf<Event>()
+        for (after in Tracker.SCREEN_OFF_ROUNDS_MS) {
+            val end = off + after - com.xern.xrnmoni.data.Recorder.LAG_MS
+            val step = tracker.run(s, usage, s.cursor, end)
+            sent += step.events
+            s = step.state
+        }
+        assertEquals(listOf("app", "Chat", secs(at(10, 0)), secs(off)), shape(sent).first())
+        assertEquals("sleep", sent.last().type)
+        assertEquals(secs(off), sent.last().start, 0.0)
+    }
 }

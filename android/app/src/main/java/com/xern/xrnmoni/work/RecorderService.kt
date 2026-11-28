@@ -10,10 +10,12 @@ import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.content.ContextCompat
 import com.xern.xrnmoni.MainActivity
 import com.xern.xrnmoni.MoniApp
 import com.xern.xrnmoni.R
+import com.xern.xrnmoni.domain.Tracker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -25,15 +27,42 @@ import kotlinx.coroutines.launch
 
 /**
  * Keeps xrnmoni running in the open: a foreground service with a notification that stays while it
- * records. It reads and sends every minute, and when the screen comes on or the phone is unlocked.
+ * records. It reads and sends every minute while the phone is awake, when the screen comes on or the
+ * phone is unlocked, and twice just after the screen goes off ([Tracker.SCREEN_OFF_ROUNDS_MS], with
+ * the CPU held awake for that minute), so the hub hears that the phone sleeps before it dozes.
  * Its type is specialUse: dataSync would be stopped after 6 hours a day on Android 15.
  */
 class RecorderService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var loop: Job? = null
+    private var screenOff: Job? = null
     private val wake = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            scope.launch { (application as MoniApp).recorder.tick() }
+            if (intent.action == Intent.ACTION_SCREEN_OFF) {
+                afterScreenOff()
+            } else {
+                scope.launch { (application as MoniApp).recorder.tick() }
+            }
+        }
+    }
+
+    private fun afterScreenOff() {
+        val rounds = Tracker.SCREEN_OFF_ROUNDS_MS
+        val lock = getSystemService(PowerManager::class.java)?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "xrnmoni:screen-off")
+        lock?.setReferenceCounted(false)
+        lock?.acquire(rounds.last() + 30_000)
+        screenOff?.cancel()
+        screenOff = scope.launch {
+            try {
+                var waited = 0L
+                for (at in rounds) {
+                    delay(at - waited)
+                    waited = at
+                    runCatching { (application as MoniApp).recorder.tick() }
+                }
+            } finally {
+                if (lock?.isHeld == true) lock.release()
+            }
         }
     }
 
@@ -43,6 +72,7 @@ class RecorderService : Service() {
         running = true
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_USER_PRESENT)
         }
         ContextCompat.registerReceiver(this, wake, filter, ContextCompat.RECEIVER_NOT_EXPORTED)

@@ -20,9 +20,12 @@ data class Event(
     val duration: Double,
 )
 
-/** What a batch is posted as: `{"device", "os", "events"}`. The hub files it under the token's device. */
+/**
+ * What a batch is posted as: `{"device", "os", "version", "events"}`. The hub files it under the
+ * token's device and shows the newest [version] on its Devices page.
+ */
 @Serializable
-data class Batch(val device: String, val os: String, val events: List<Event>)
+data class Batch(val device: String, val os: String, val events: List<Event>, val version: String? = null)
 
 /** The longest interval sent, as the desktop agent's CHUNK. */
 const val CHUNK_MS = 60_000L
