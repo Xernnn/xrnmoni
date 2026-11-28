@@ -441,14 +441,17 @@ class Store:
             cur = self.db.execute("SELECT part, state, ts FROM statuses WHERE device=? ORDER BY part", (device,))
             return [dict(zip(("part", "state", "ts"), r)) for r in cur]
 
-    def before(self, device, at):
+    def before(self, device, at, skip=()):
         """(type, title, end) of [device]'s event that ended last at or before [at], leaving out
-        the points that say nothing about what came after them; None if there is none."""
+        the points that say nothing about what came after them and the types in [skip]; None if
+        there is none."""
+        left_out = tuple(QUIET_POINTS) + tuple(skip)
         with self.lock:
             rows = self.db.execute(
-                """SELECT type, title, ts_end FROM events WHERE device=? AND ts_start <= ?
-                   ORDER BY ts_start DESC LIMIT 50""", (device, at)).fetchall()
-        rows = [r for r in rows if r[0] not in QUIET_POINTS and r[2] <= at + 1]
+                f"""SELECT type, title, ts_end FROM events WHERE device=? AND ts_start <= ?
+                   AND type NOT IN ({",".join("?" * len(left_out))})
+                   ORDER BY ts_start DESC LIMIT 50""", (device, at, *left_out)).fetchall()
+        rows = [r for r in rows if r[2] <= at + 1]
         return max(rows, key=lambda r: (r[2], r[0] == "shutdown"), default=None)
 
     def latest(self, device):
@@ -1619,12 +1622,16 @@ class App:
         gone quiet when it shouldn't have: not heard from for SILENT_S (SILENT_PHONE_S for a phone)
         and its last word wasn't that it was going to sleep, locking or shutting down. A killed
         agent, a removed one, a revoked token and a phone whose usage access was turned off all
-        look like this; a laptop with its lid shut doesn't, once its agent says so. None otherwise."""
+        look like this; a laptop with its lid shut doesn't, once its agent says so, even when idle
+        minutes come after that. None otherwise."""
         now = time.time() if now is None else now
         limit = SILENT_PHONE_S if (d.get("os") or "").lower() == "android" else SILENT_S
         if d.get("last_seen") is None or now - d["last_seen"] <= limit:
             return None
-        newest = self.store.before(d["device"], now + AHEAD_S)
+        # Idle stretches after the word that it was going to sleep don't undo it: a Modern Standby
+        # laptop says so when its screen goes off, then may post idle minutes before Windows
+        # pauses its agent.
+        newest = self.store.before(d["device"], now + AHEAD_S, skip=("idle",))
         if newest and (newest[0] in ("sleep", "locked") or (newest[0] == "shutdown" and newest[1] != STOPPED)):
             return None
         return {"since": d["last_seen"]}

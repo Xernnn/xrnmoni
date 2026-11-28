@@ -1358,6 +1358,18 @@ class GapTest(HubTest):
             self.stored([ev("app", now - 4000, now - 3700, app="code"), last], now - 3600, device=name)
             self.assertEqual(name == "stopped", self.device(name)["silent"] is not None, name)
 
+    def test_idle_minutes_after_the_word_it_was_going_to_sleep_are_not_silence(self):
+        # A Modern Standby laptop says it sleeps when its screen goes off, then may post idle
+        # minutes before Windows pauses its agent; that must not read as "not heard from".
+        now = time.time()
+        self.stored([ev("app", now - 4000, now - 3700, app="code"), ev("sleep", now - 3700, now - 3700),
+                     ev("idle", now - 3700, now - 3640), ev("idle", now - 3640, now - 3580)], now - 3580)
+        self.assertIsNone(self.device()["silent"])
+        # Without that word, idle minutes then silence are still silence.
+        self.stored([ev("app", now - 4000, now - 3700, app="code"), ev("idle", now - 3700, now - 3640)],
+                    now - 3640, device="quiet")
+        self.assertIsNotNone(self.device("quiet")["silent"])
+
     def test_a_phone_is_given_longer(self):
         now = time.time()
         self.stored([ev("app", now - 1500, now - 1200, app="com.example.game")], now - 1200, device="phone", os_name="android")
