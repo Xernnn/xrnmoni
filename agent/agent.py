@@ -53,6 +53,11 @@ else:
     raise SystemExit(f"unsupported platform: {sys.platform}")
 
 
+# The agent's version, sent with every post (the hub shows it on its Devices page). Keep it
+# with the extension's (extension/manifest.json) when releasing.
+VERSION = "1.1.0"
+
+
 def log(msg):
     print(msg, flush=True)
 
@@ -255,7 +260,7 @@ class Sender(threading.Thread):
 
     def _post(self, events):
         """POST events; returns "ok", "keep" or "refused"."""
-        body = {"device": self.cfg.device, "os": OS_NAME, "events": events}
+        body = {"device": self.cfg.device, "os": OS_NAME, "version": VERSION, "events": events}
         try:
             r = self.session.post(self.url, json=body, headers=self.headers,
                                   timeout=self.timeout)
@@ -334,6 +339,89 @@ class Sender(threading.Thread):
             pass
 
 
+def status_event(part, state, at):
+    """A `status` point: one part of the recording (`app`) and how it is (`title`)."""
+    return {"id": new_id(), "type": "status", "app": part, "title": state,
+            "ts_start": at, "ts_end": at, "duration": 0.0}
+
+
+class Status:
+    """How each part of the recording is ("ok" or a short problem), sent to the hub as
+    `status` points when one changes, and all of them again every RESEND seconds, so the
+    hub always has a recent picture."""
+
+    RESEND = 6 * 3600.0
+
+    def __init__(self, put_many, now=time.time):
+        self.put_many = put_many
+        self.now = now
+        self.states = {}
+        self.sent_at = None
+        self._lock = threading.Lock()
+
+    def set(self, part, state):
+        with self._lock:
+            if self.states.get(part) == state:
+                return
+            self.states[part] = state
+            at = self.now()
+            if self.sent_at is None:
+                self.sent_at = at
+        self.put_many([status_event(part, state, at)])
+
+    def tick(self):
+        with self._lock:
+            at = self.now()
+            if self.sent_at is None or at - self.sent_at < self.RESEND or not self.states:
+                return
+            self.sent_at = at
+            events = [status_event(p, st, at) for p, st in sorted(self.states.items())]
+        self.put_many(events)
+
+
+# The browsers the extension runs in, by process (Windows) or window class (Linux).
+BROWSERS = {"chrome", "msedge", "brave", "vivaldi", "opera", "chromium", "chromium-browser",
+            "google-chrome", "brave-browser", "microsoft-edge", "firefox", "firefox-esr", "zen",
+            "zen-alpha", "zen-browser", "librewolf", "floorp", "waterfox"}
+
+
+def is_browser(app):
+    name = (app or "").lower().rsplit("\\", 1)[-1].rsplit("/", 1)[-1]
+    return (name[:-4] if name.endswith(".exe") else name) in BROWSERS
+
+
+class ExtensionWatch:
+    """Notices the extension gone quiet: a browser in front (and in use) for LIMIT seconds
+    with no accepted post from the extension sets the "extension" status to "no posts"
+    (disabled, removed, or its secret changed); its next accepted post sets "ok". A private
+    window doesn't count: the extension may not be allowed there."""
+
+    LIMIT = 300.0
+    MAX_STEP = 10.0   # one tick never counts for more (a gap was no browser time)
+
+    def __init__(self, status):
+        self.status = status
+        self.front = 0.0
+        self.last = None
+        self._lock = threading.Lock()
+
+    def tick(self, now, part):
+        browsing = bool(part and part.get("type") == "app" and is_browser(part.get("app"))
+                        and part.get("title") != PRIVATE)
+        with self._lock:
+            if browsing and self.last is not None and now > self.last:
+                self.front += min(now - self.last, self.MAX_STEP)
+            self.last = now
+            silent = self.front >= self.LIMIT
+        if silent:
+            self.status.set("extension", "no posts")
+
+    def posted(self):
+        with self._lock:
+            self.front = 0.0
+        self.status.set("extension", "ok")
+
+
 class BrowserBridge(ThreadingHTTPServer):
     """Tiny localhost HTTP server the browser extension posts page intervals to.
 
@@ -345,10 +433,11 @@ class BrowserBridge(ThreadingHTTPServer):
     sleep interval of the agent is cut out (the tracker passed in knows them).
     """
 
-    def __init__(self, cfg, sender, tracker=None):
+    def __init__(self, cfg, sender, tracker=None, watch=None):
         self.cfg = cfg
         self.sender = sender
         self.tracker = tracker
+        self.watch = watch   # an ExtensionWatch, told of each accepted post
         self.origins = set(getattr(cfg, "bridge_origins", None) or [])
         self.secret = getattr(cfg, "bridge_secret", "") or ""
         self.keep_query = bool(getattr(cfg, "keep_url_query", False))
@@ -513,6 +602,8 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             events = [browser_item(it, now, self.server.keep_query) for it in items]
         except (ValueError, TypeError, RecursionError) as e:
             return self._refuse(400, cors=True, msg=str(e)[:200])
+        if self.server.watch:
+            self.server.watch.posted()
         n = 0
         tracker = self.server.tracker
         # A tab playing sound in the browser in front: someone is watching or listening, so
@@ -811,6 +902,42 @@ class Tracker:
             self.wake.wait(self.cfg.poll_interval)
 
 
+BRIDGE_RETRY_S = 60.0
+
+
+def start_bridge(cfg, sender, tracker, watch, status, stop):
+    """Start the browser bridge. A port already taken (another program, or a copy of the
+    agent from another user) no longer ends the agent: app time goes on, the "bridge" status
+    says "port busy", and it tries again every BRIDGE_RETRY_S. Returns a list holding the
+    bridge once it is up (empty until then)."""
+    holder = []
+
+    def bind():
+        try:
+            bridge = BrowserBridge(cfg, sender, tracker, watch)
+        except OSError as e:
+            return e
+        holder.append(bridge)
+        threading.Thread(target=bridge.serve_forever, daemon=True).start()
+        status.set("bridge", "ok")
+        return None
+
+    err = bind()
+    if err is not None:
+        log(f"[bridge] port {cfg.bridge_port} not available ({err}); recording apps without "
+            f"the browser extension, trying again every {BRIDGE_RETRY_S:.0f} s")
+        status.set("bridge", "port busy")
+
+        def retry():
+            while not stop.wait(BRIDGE_RETRY_S):
+                if bind() is None:
+                    log(f"[bridge] listening on port {cfg.bridge_port} now")
+                    return
+
+        threading.Thread(target=retry, name="bridge-retry", daemon=True).start()
+    return holder
+
+
 def describe_backend(platform):
     """The backend in use, for the banner (NAME alone is set only once detected)."""
     describe = getattr(platform, "describe", None)
@@ -876,14 +1003,20 @@ def main():
                 f"before this start ({gap[0]['title']})")
     state.tick(start, None, None)
 
-    tracker = Tracker(cfg, sender.put_many, backend,
-                      on_tick=lambda now, elapsed, part: state.tick(now, elapsed, part))
-    bridge = BrowserBridge(cfg, sender, tracker)
-    threading.Thread(target=bridge.serve_forever, daemon=True).start()
+    status = Status(sender.put_many)
+    watch = ExtensionWatch(status)
+
+    def on_tick(now, elapsed, part):
+        state.tick(now, elapsed, part)
+        watch.tick(now, part)
+        status.tick()
+
+    tracker = Tracker(cfg, sender.put_many, backend, on_tick=on_tick)
+    stop = threading.Event()
+    bridge = start_bridge(cfg, sender, tracker, watch, status, stop)
     if not cfg.bridge_secret:
         log("[bridge] bridge_secret is not set in the config: the browser extension's "
             "posts will be refused")
-    stop = threading.Event()
     configure = getattr(backend, "configure", None)
     if configure:  # Linux: idle threshold for the Wayland notification, wake-ups on changes
         configure(afk_threshold=cfg.afk_threshold, on_change=tracker.wake.set)
@@ -901,9 +1034,10 @@ def main():
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), on_signal)
 
+    port = bridge[0].server_address[1] if bridge else f"{cfg.bridge_port} busy, retrying"
     print(
-        f"[xrnmoni] device={cfg.device} os={OS_NAME} backend={describe_backend(backend)} "
-        f"-> {cfg.server_url} (bridge :{bridge.server_address[1]})",
+        f"[xrnmoni] device={cfg.device} os={OS_NAME} version={VERSION} "
+        f"backend={describe_backend(backend)} -> {cfg.server_url} (bridge :{port})",
         flush=True,
     )
     try:
