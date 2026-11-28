@@ -66,7 +66,7 @@ class SenderTest {
         start = 1_795_100_000.0 + n, end = 1_795_100_030.0 + n, duration = 30.0,
     )
 
-    private fun sender() = Sender(hub, token, "Phone 7", outbox)
+    private fun sender() = Sender(hub, token, "Phone 7", outbox, version = "0.9.1")
 
     @Test fun anOkTakesTheBatchOutAndPostsTheDesktopAgentsShape() {
         outbox.add(listOf(event(1), event(2)))
@@ -78,6 +78,7 @@ class SenderTest {
         assertEquals("Bearer $token", exchange.requestHeaders.getFirst("Authorization"))
         assertEquals("Phone 7", body["device"]?.jsonPrimitive?.content)
         assertEquals("android", body["os"]?.jsonPrimitive?.content)
+        assertEquals("0.9.1", body["version"]?.jsonPrimitive?.content)
         val first = body["events"]!!.jsonArray[0].jsonObject
         assertEquals("%032x".format(1), first["id"]?.jsonPrimitive?.content)
         assertEquals(setOf("id", "type", "app", "title", "ts_start", "ts_end", "duration"), first.keys)

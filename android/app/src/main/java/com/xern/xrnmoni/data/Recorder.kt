@@ -76,7 +76,10 @@ class Recorder(
         val token = prefs.token ?: return
         val hub = hubAddress(prefs.hub, local = com.xern.xrnmoni.BuildConfig.DEBUG) ?: return
         if (prefs.tokenRefused || (!force && now < nextTry)) return
-        val sender = Sender(hub, token, Build.MODEL?.takeIf { it.isNotBlank() } ?: "phone", outbox)
+        val sender = Sender(
+            hub, token, Build.MODEL?.takeIf { it.isNotBlank() } ?: "phone", outbox,
+            version = com.xern.xrnmoni.BuildConfig.VERSION_NAME,
+        )
         try {
             repeat(MAX_BATCHES) {
                 when (val sent = sender.sendOnce()) {
