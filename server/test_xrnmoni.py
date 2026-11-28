@@ -114,8 +114,10 @@ class HubTest(unittest.TestCase):
             with e:
                 return e.code, e.read(), e.headers
 
-    def post(self, events, token=None, device="laptop", os_name="linux", headers=None):
+    def post(self, events, token=None, device="laptop", os_name="linux", headers=None, version=None):
         body = {"device": device, "os": os_name, "events": events}
+        if version is not None:
+            body["version"] = version
         status, raw, _ = self.call("POST", "/api/events", body, headers, auth="Bearer " + (token or self.token))
         return status, (json.loads(raw) if raw.startswith(b"{") else raw)
 
@@ -361,6 +363,21 @@ class StorageTest(HubTest):
         self.assertEqual(600, store.spans["pc"])
         store.insert("pc", None, [srv.clean_event(ev("app", T0 + 900, T0 + 960, app="x"), time.time())], time.time())
         self.assertEqual(5, len(store.rows("pc", T0 - 3600, T0 + 3600)))
+
+    def test_a_hub_from_before_statuses_finds_them_in_its_events(self):
+        folder = os.path.join(self.data, "v2")
+        os.makedirs(folder)
+        store = srv.Store(os.path.join(folder, "xrnmoni.db"))
+        store.insert("pc", "windows", [srv.clean_event(ev("status", T0, app="extension", title="no posts"), time.time())], time.time())
+        with store.lock, store.db:  # as the last hub left it: no versions, no statuses table
+            store.db.execute("ALTER TABLE devices DROP COLUMN version")
+            store.db.execute("DROP TABLE statuses")
+            store.db.execute("PRAGMA user_version=2")
+        store.db.close()
+        store = srv.Store(os.path.join(folder, "xrnmoni.db"))
+        self.addCleanup(store.db.close)
+        self.assertEqual([{"part": "extension", "state": "no posts", "ts": T0}], store.statuses("pc"))
+        self.assertIsNone(store.devices()[0]["version"])
 
     def test_an_event_that_began_the_day_before_is_found(self):
         self.post([ev("sleep", T0 - 5 * 3600, T0 + 3600), ev("app", T0 + 3600, T0 + 3700, app="code")])
@@ -1229,6 +1246,108 @@ class DayTest(HubTest):
                     break
                 time.sleep(0.1)
         self.assertEqual([None], ended)  # well before its 30 s, and unanswered
+
+
+class GapTest(HubTest):
+    """What the parent sees when a device stopped recording, went quiet, or says something is off."""
+
+    def day(self, since=T0, until=T0 + 86400, device="laptop"):
+        doc = self.get(f"/api/day?since={since}&until={until}")
+        return {d["device"]: d for d in doc["devices"]}[device]
+
+    def stored(self, events, at, device="laptop", os_name="windows", version=None):
+        self.app.store.insert(device, os_name, [srv.clean_event(e, at) for e in events], at, version)
+
+    def device(self, name="laptop"):
+        return {d["device"]: d for d in self.get("/api/devices")["devices"]}[name]
+
+    def test_a_stopped_stretch_is_not_recording_and_never_erases_activity(self):
+        self.post([ev("app", T0, T0 + 600, app="code"), ev("stopped", T0 + 300, T0 + 1800, app="agent", title="ended"),
+                   ev("shutdown", T0 + 1800)])
+        laptop = self.day()
+        self.assertEqual(600, laptop["active"])
+        self.assertEqual(1200, laptop["totals"]["stopped"])
+        self.assertIn([T0 + 600, T0 + 1800, "stopped", "ended", None], laptop["segments"])
+        self.assertEqual([], laptop["gaps"])
+
+    def test_unaccounted_time_inside_a_day_is_no_data(self):
+        self.post([ev("app", T0, T0 + 600, app="code"), ev("app", T0 + 1800, T0 + 2400, app="code"),
+                   ev("shutdown", T0 + 2400)])
+        laptop = self.day(T0 - 3600)
+        self.assertEqual([[T0 + 600, T0 + 1800]], laptop["gaps"])  # not the hour before its first event
+        self.assertEqual(1200, laptop["nodata"])
+
+    def test_a_few_minutes_without_events_are_not_no_data(self):
+        self.post([ev("app", T0, T0 + 600, app="code"), ev("app", T0 + 800, T0 + 900, app="code"), ev("shutdown", T0 + 900)])
+        self.assertEqual([], self.day()["gaps"])
+
+    def test_time_after_a_shutdown_is_not_no_data_but_after_a_stop_by_hand_it_is(self):
+        self.post([ev("app", T0, T0 + 600, app="code"), ev("shutdown", T0 + 600),
+                   ev("boot", T0 + 7200), ev("app", T0 + 7200, T0 + 7800, app="code"),
+                   ev("shutdown", T0 + 7800, title="stopped"), ev("app", T0 + 9000, T0 + 9600, app="code"),
+                   ev("shutdown", T0 + 9600)])
+        self.assertEqual([[T0 + 7800, T0 + 9000]], self.day()["gaps"])
+
+    def test_the_gap_from_midnight_depends_on_what_came_before(self):
+        self.post([ev("app", T0 - 600, T0 - 300, app="code"), ev("shutdown", T0 - 300),
+                   ev("app", T0 + 3600, T0 + 4200, app="code"), ev("shutdown", T0 + 4200)])
+        self.assertEqual([], self.day()["gaps"])
+        self.post([ev("app", T0 + 86400 - 600, T0 + 86400 - 300, app="code"),
+                   ev("app", T0 + 86400 + 3600, T0 + 86400 + 4200, app="code"), ev("shutdown", T0 + 86400 + 4200)])
+        self.assertEqual([[T0 + 86400, T0 + 86400 + 3600]], self.day(T0 + 86400, T0 + 2 * 86400)["gaps"])
+
+    def test_a_device_not_heard_from_says_since_when_and_its_day_ends_in_no_data(self):
+        now = time.time()
+        self.stored([ev("app", now - 4000, now - 3600, app="game.exe")], now - 3600)
+        silent = self.device()["silent"]
+        self.assertAlmostEqual(now - 3600, silent["since"], delta=2)
+        gaps = self.day(now - 7200, now + 600)["gaps"]
+        self.assertEqual(1, len(gaps))
+        self.assertAlmostEqual(now - 3600, gaps[0][0], delta=2)
+        self.assertAlmostEqual(time.time(), gaps[0][1], delta=5)
+
+    def test_a_device_heard_from_lately_or_asleep_or_locked_is_not_silent(self):
+        now = time.time()
+        self.stored([ev("app", now - 400, now - 300, app="code")], now - 300)
+        self.assertIsNone(self.device()["silent"])
+        self.assertEqual([], self.day(now - 3600, now + 600)["gaps"])
+        for name, last in (("asleep", ev("sleep", now - 3700, now - 3600)), ("locked", ev("locked", now - 3700, now - 3600)),
+                           ("off", ev("shutdown", now - 3700)), ("stopped", ev("shutdown", now - 3700, title="stopped"))):
+            self.stored([ev("app", now - 4000, now - 3700, app="code"), last], now - 3600, device=name)
+            self.assertEqual(name == "stopped", self.device(name)["silent"] is not None, name)
+
+    def test_a_phone_is_given_longer(self):
+        now = time.time()
+        self.stored([ev("app", now - 1500, now - 1200, app="com.example.game")], now - 1200, device="phone", os_name="android")
+        self.assertIsNone(self.device("phone")["silent"])
+        self.stored([ev("app", now - 4000, now - 3600, app="com.example.game")], now - 3600, device="tablet", os_name="android")
+        self.assertIsNotNone(self.device("tablet")["silent"])
+
+    def test_each_parts_newest_status_is_kept_and_none_is_a_mark(self):
+        self.post([ev("status", T0 + 100, app="extension", title="no posts"),
+                   ev("status", T0 + 50, app="usage access", title="off"), ev("app", T0, T0 + 600, app="code")])
+        self.post([ev("status", T0 + 200, app="extension", title="ok")])
+        self.post([ev("status", T0 + 150, app="extension", title="no posts")])  # older, sent late
+        statuses = {s["part"]: s["state"] for s in self.device()["statuses"]}
+        self.assertEqual({"extension": "ok", "usage access": "off"}, statuses)
+        self.assertEqual([], self.day()["marks"])
+        again = srv.App(self.data, self.users)  # kept across a restart
+        self.addCleanup(again.close)
+        self.assertEqual({"extension", "usage access"}, {s["part"] for s in again.store.statuses("laptop")})
+
+    def test_a_clock_change_is_a_mark_with_its_jump(self):
+        self.post([ev("app", T0, T0 + 600, app="code"), ev("clock", T0 + 600, title="+2d 3h"), ev("boot", T0 + 10)])
+        self.assertEqual([[T0 + 10, "boot"], [T0 + 600, "clock", "+2d 3h"]], self.day()["marks"])
+
+    def test_each_device_keeps_the_version_it_last_sent(self):
+        self.post([], version="1.2.0")
+        self.assertEqual("1.2.0", self.device()["version"])
+        self.post([])
+        self.assertEqual("1.2.0", self.device()["version"])
+        self.post([], version=["not", "text"])
+        self.post([], version="9" * 100)
+        self.assertEqual("9" * 40, self.device()["version"])
+        self.assertIsNone(self.device("pc")["version"] if "pc" in [d["device"] for d in self.get("/api/devices")["devices"]] else None)
 
 
 class CategoryTest(HubTest):

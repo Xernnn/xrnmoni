@@ -92,11 +92,16 @@ MAX_DAYS = 62
 EXPORT_PAGE = 5000
 EARLIEST = 946684800.0  # 2000-01-01: a clock that far back is wrong
 AHEAD_S = 86400  # a clock that far ahead is wrong too
-FIELD_MAX = {"app": 200, "title": 1000, "url": 4000, "domain": 253, "os": 32}
+FIELD_MAX = {"app": 200, "title": 1000, "url": 4000, "domain": 253, "os": 32, "version": 40}
 EVENT_ID = re.compile(r"[0-9a-f]{32}")
 EVENT_TYPE = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 LEGACY_TYPES = {"browser": "web", "afk": "idle"}  # what the first agent called them
 AWAY = ("sleep", "locked", "idle")  # time nobody was at the device, strongest first
+STOPPED = "stopped"  # the device was on but its agent wasn't recording (killed, stopped, paused)
+QUIET_POINTS = ("status", "clock", "boot")  # points that say nothing about what came after them
+NO_DATA_S = 300  # time no event covers shows as "No data" once it is this long
+SILENT_S = 600  # a device not heard from this long, and not asleep, locked or shut down, is silent
+SILENT_PHONE_S = 2700  # a phone posts at least every 15 minutes, and later when Android holds it back
 PRIVATE = "Private"  # what agents send for a private window's title and a private tab's page
 DEVICE_NAME = re.compile(r"[^\x00-\x1f\x7f]{1,64}")
 MERGE_GAP_S = 5  # pieces of the same thing this close are one stretch on the timeline
@@ -319,7 +324,7 @@ def clean_event(e, now):
             start, end, end - start if duration is None else duration)
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -340,6 +345,13 @@ CREATE TABLE IF NOT EXISTS devices (
     os         TEXT,
     first_seen REAL,
     last_seen  REAL
+);
+CREATE TABLE IF NOT EXISTS statuses (
+    device     TEXT NOT NULL,
+    part       TEXT NOT NULL,
+    state      TEXT,
+    ts         REAL NOT NULL,
+    PRIMARY KEY (device, part)
 );
 """
 
@@ -368,8 +380,11 @@ class Store:
         columns = {r[1] for r in self.db.execute("PRAGMA table_info(events)")}
         if "uid" not in columns:
             self.db.execute("ALTER TABLE events ADD COLUMN uid TEXT")
-        if "max_span" not in {r[1] for r in self.db.execute("PRAGMA table_info(devices)")}:
+        device_columns = {r[1] for r in self.db.execute("PRAGMA table_info(devices)")}
+        if "max_span" not in device_columns:
             self.db.execute("ALTER TABLE devices ADD COLUMN max_span REAL NOT NULL DEFAULT 0")
+        if "version" not in device_columns:
+            self.db.execute("ALTER TABLE devices ADD COLUMN version TEXT")
         for old, new in LEGACY_TYPES.items():
             self.db.execute("UPDATE events SET type=? WHERE type=?", (new, old))
         self.db.execute("UPDATE events SET ts_end = ts_start + MAX(COALESCE(duration, 0), 0) WHERE ts_end IS NULL")
@@ -379,12 +394,17 @@ class Store:
         self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_events_uid ON events(uid)")
         self.db.execute("""UPDATE devices SET max_span = COALESCE(
             (SELECT MAX(ts_end - ts_start) FROM events WHERE events.device = devices.device), 0)""")
+        self.db.execute("""INSERT OR REPLACE INTO statuses (device, part, state, ts)
+            SELECT device, app, title, MAX(ts_start) FROM events WHERE type = 'status' AND app IS NOT NULL
+            GROUP BY device, app""")
         self.db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
-    def insert(self, device, os_name, rows, now):
+    def insert(self, device, os_name, rows, now, version=None):
         """Stores [rows] (from clean_event) for [device]; one already here by its id is left out.
-        Returns how many were new."""
+        Each part's newest `status` is kept apart too, so the devices list needn't search the events
+        for it. Returns how many were new."""
         span = max((r[7] - r[6] for r in rows), default=0.0)
+        statuses = [(device, r[2], r[3], r[6]) for r in rows if r[1] == "status" and r[2]]
         with self.lock, self.db:
             before = self.db.total_changes
             self.db.executemany(
@@ -393,20 +413,41 @@ class Store:
                    VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
                 [(r[0], device, *r[1:], now) for r in rows])
             inserted = self.db.total_changes - before
+            self.db.executemany(
+                """INSERT INTO statuses (device, part, state, ts) VALUES (?,?,?,?)
+                   ON CONFLICT(device, part) DO UPDATE SET state = excluded.state, ts = excluded.ts
+                   WHERE excluded.ts >= statuses.ts""", statuses)
             self.db.execute(
-                """INSERT INTO devices (device, os, first_seen, last_seen, max_span) VALUES (?,?,?,?,?)
+                """INSERT INTO devices (device, os, first_seen, last_seen, max_span, version) VALUES (?,?,?,?,?,?)
                    ON CONFLICT(device) DO UPDATE SET
                        last_seen = excluded.last_seen,
                        os = COALESCE(excluded.os, devices.os),
-                       max_span = MAX(devices.max_span, excluded.max_span)""",
-                (device, os_name, now, now, span))
+                       max_span = MAX(devices.max_span, excluded.max_span),
+                       version = COALESCE(excluded.version, devices.version)""",
+                (device, os_name, now, now, span, version))
             self.spans[device] = max(self.spans.get(device, 0.0), span)
         return inserted
 
     def devices(self):
         with self.lock:
-            cur = self.db.execute("SELECT device, os, first_seen, last_seen FROM devices ORDER BY device")
-            return [dict(zip(("device", "os", "first_seen", "last_seen"), r)) for r in cur]
+            cur = self.db.execute("SELECT device, os, first_seen, last_seen, version FROM devices ORDER BY device")
+            return [dict(zip(("device", "os", "first_seen", "last_seen", "version"), r)) for r in cur]
+
+    def statuses(self, device):
+        """Each part's newest status from [device]: {part, state, ts}, by part."""
+        with self.lock:
+            cur = self.db.execute("SELECT part, state, ts FROM statuses WHERE device=? ORDER BY part", (device,))
+            return [dict(zip(("part", "state", "ts"), r)) for r in cur]
+
+    def before(self, device, at):
+        """(type, title, end) of [device]'s event that ended last at or before [at], leaving out
+        the points that say nothing about what came after them; None if there is none."""
+        with self.lock:
+            rows = self.db.execute(
+                """SELECT type, title, ts_end FROM events WHERE device=? AND ts_start <= ?
+                   ORDER BY ts_start DESC LIMIT 50""", (device, at)).fetchall()
+        rows = [r for r in rows if r[0] not in QUIET_POINTS and r[2] <= at + 1]
+        return max(rows, key=lambda r: (r[2], r[0] == "shutdown"), default=None)
 
     def latest(self, device):
         """The device's newest events, newest first."""
@@ -554,17 +595,27 @@ class Day:
         self.details = {}  # the titles or pages behind [want] = ("app"|"site"|"category", name)
         self.segments, self.web, self.marks = [], [], []
         self.first = self.last = None
-        apps, webs, aways, received = [], [], [], []
+        self.since, self.until = since, until
+        self.covered = []  # (start, end) of every interval, whatever its kind: the device was there
+        self.after = []  # (moment, kind, title) of each interval's end and each point, for what a gap follows
+        apps, webs, aways, stops, received = [], [], [], [], []
         for kind, app, title, url, domain, start, end, *got in rows:
             got = got[0] if got else None
             if end <= start:
-                if since <= start < until:
-                    self.marks.append([round(start, 1), kind])
+                if kind not in QUIET_POINTS:
+                    self.after.append((start, kind, title))
+                if since <= start < until and kind != "status":
+                    # A status is on the device's card, not a mark: one comes every few hours.
+                    self.marks.append([round(start, 1), kind, title] if title else [round(start, 1), kind])
                 continue
+            self.after.append((end, kind, title))
             s, e = max(start, since), min(end, until)
             if e <= s:
                 continue
-            if kind == "app":
+            self.covered.append((s, e))
+            if kind == STOPPED:
+                stops.append((s, e, title or ""))
+            elif kind == "app":
                 apps.append((s, e, (app or "?", title or "")))
                 received.append((s, e, got))
             elif kind == "web":
@@ -578,12 +629,40 @@ class Day:
                 add(self.totals, kind, e - s)
         apps.sort(key=lambda p: p[0])
         webs.sort(key=lambda p: p[0])
-        self.sweep(one_layer(apps), one_layer(webs), away_layer(unerased(aways, received)), category, want)
+        stops.sort(key=lambda p: p[0])
+        self.sweep(one_layer(apps), one_layer(webs), away_layer(unerased(aways, received)), one_layer(stops),
+                   category, want)
 
-    def sweep(self, apps, webs, aways, category, want):
-        cuts = sorted({t for layer in (apps, webs, aways) for p in layer for t in p[:2]})
-        at = [0, 0, 0]
-        layers = (apps, webs, aways)
+    def no_data(self, until, before):
+        """The stretches of at least NO_DATA_S in [since, until) that no event covers, and that
+        don't follow a shutdown: the device was on, as far as anyone knows, and said nothing. A
+        shutdown its agent was stopped for by hand ("stopped") isn't one the device went off for.
+        [before] is (type, title, end) of the device's last event before [since], None if it has
+        none: the time before its first event ever isn't missing."""
+        gaps, at = [], self.since
+        for s, e in sorted(self.covered) + [(until, until)]:
+            if s - at >= NO_DATA_S and at < until:
+                gaps.append((at, min(s, until)))
+            at = max(at, e)
+        marks = sorted(self.after)
+        times = [m[0] for m in marks]
+        earlier = (before[2], before[0], before[1]) if before else None
+        out = []
+        for a, b in gaps:
+            i = bisect.bisect_right(times, a + 1)
+            last = marks[i - 1] if i else earlier
+            if last is None:
+                continue
+            near = marks[bisect.bisect_left(times, a - 60):i]  # an agent closes its stretch, then says it stops
+            if any(m[1] == "shutdown" and m[2] != STOPPED for m in [last, *near]):
+                continue
+            out.append([round(a, 1), round(b, 1)])
+        return out
+
+    def sweep(self, apps, webs, aways, stops, category, want):
+        cuts = sorted({t for layer in (apps, webs, aways, stops) for p in layer for t in p[:2]})
+        at = [0, 0, 0, 0]
+        layers = (apps, webs, aways, stops)
         for x, y in zip(cuts, cuts[1:]):
             now = []
             for n, layer in enumerate(layers):
@@ -591,13 +670,16 @@ class Day:
                     at[n] += 1
                 piece = layer[at[n]] if at[n] < len(layer) and layer[at[n]][0] <= x else None
                 now.append(piece)
-            app, web, away = now
+            app, web, away, stop = now
             d = y - x
             if away:
                 add(self.totals, away[2], d)
                 self.stretch(self.segments, x, y, away[2], "", None)
                 continue
             if not app and not web:
+                if stop:  # only where nothing else was recorded: it never takes time from activity
+                    add(self.totals, STOPPED, d)
+                    self.stretch(self.segments, x, y, STOPPED, stop[2], None)
                 continue
             self.active += d
             # The first and last moments someone was at it, not the night the device slept through.
@@ -1508,6 +1590,21 @@ class App:
         names = [d["device"] for d in self.store.devices()]
         return [n for n in names if n == only] if only is not None else names
 
+    def silence(self, d, now=None):
+        """{"since": when it was last heard from} for a device ([d] from Store.devices) that has
+        gone quiet when it shouldn't have: not heard from for SILENT_S (SILENT_PHONE_S for a phone)
+        and its last word wasn't that it was going to sleep, locking or shutting down. A killed
+        agent, a removed one, a revoked token and a phone whose usage access was turned off all
+        look like this; a laptop with its lid shut doesn't, once its agent says so. None otherwise."""
+        now = time.time() if now is None else now
+        limit = SILENT_PHONE_S if (d.get("os") or "").lower() == "android" else SILENT_S
+        if d.get("last_seen") is None or now - d["last_seen"] <= limit:
+            return None
+        newest = self.store.before(d["device"], now + AHEAD_S)
+        if newest and (newest[0] in ("sleep", "locked") or (newest[0] == "shutdown" and newest[1] != STOPPED)):
+            return None
+        return {"since": d["last_seen"]}
+
     def now_doing(self, device):
         """What [device] last said it was doing: its event that reached furthest, and the page that
         was in front during it."""
@@ -1804,6 +1901,8 @@ class Handler(BaseHTTPRequestHandler):
         device = bound or device.strip()
         os_name = doc.get("os")
         os_name = os_name[:FIELD_MAX["os"]] if isinstance(os_name, str) and os_name else None
+        version = doc.get("version")
+        version = version.strip()[:FIELD_MAX["version"]] or None if isinstance(version, str) else None
         now = time.time()
         rows, rejected = [], []
         for i, e in enumerate(events):
@@ -1813,7 +1912,7 @@ class Handler(BaseHTTPRequestHandler):
                 uid = e.get("id") if isinstance(e, dict) and isinstance(e.get("id"), str) else None
                 rejected.append({"index": i, "id": uid[:64] if uid else None, "error": str(err)})
         try:
-            inserted = self.app.store.insert(device, os_name, rows, now)
+            inserted = self.app.store.insert(device, os_name, rows, now, version)
         except sqlite3.Error as e:
             log(f"database: {e}")
             return self.send(503, "the database can't be written")
@@ -1941,12 +2040,14 @@ class Handler(BaseHTTPRequestHandler):
         for d in store.devices():
             if q.get("device") is not None and d["device"] != q["device"]:
                 continue
-            out.append({**d, "now": self.app.now_doing(d["device"])})
+            out.append({**d, "now": self.app.now_doing(d["device"]), "statuses": store.statuses(d["device"]),
+                        "silent": self.app.silence(d)})
         return self.send_json({"devices": out, "now": time.time(), "seq": self.app.changes.seq,
                                "owner": self.app.is_owner(self.viewer())})
 
     def get_day(self, q):
         since, until = time_range(q, MAX_RANGE_S)
+        now = time.time()
         category = self.app.categories.matcher()
         timeline = q.get("timeline") != "0"
         out = []
@@ -1954,7 +2055,18 @@ class Handler(BaseHTTPRequestHandler):
             if q.get("device") is not None and d["device"] != q["device"]:
                 continue
             day = Day(self.app.store.rows(d["device"], since, until), since, until, category)
-            out.append({"device": d["device"], "os": d["os"], **day.answer(timeline)})
+            doc = day.answer(timeline)
+            if until > now:
+                # Today: the time since its last event is missing only once the device has gone
+                # silent; till then its next post is on its way.
+                end = now if self.app.silence(d, now) else max((e for _, e in day.covered), default=since)
+            else:
+                end = until
+            gaps = day.no_data(end, self.app.store.before(d["device"], since))
+            doc["nodata"] = round(sum(b - a for a, b in gaps), 1)
+            if timeline:
+                doc["gaps"] = gaps
+            out.append({"device": d["device"], "os": d["os"], **doc})
         return self.send_json({"since": since, "until": until, "devices": out})
 
     def get_days(self, q):

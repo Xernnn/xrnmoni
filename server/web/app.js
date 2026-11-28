@@ -3,11 +3,14 @@
 // Everything shown comes from agents, and window and page titles are chosen by whatever app or
 // website was open, so text only ever goes in through textContent, never as HTML.
 import { dayBounds, hourMarks, parseKey, shiftKey, today, weekBounds, weekDays } from "./dates.js";
+import { ONLINE_S, clockJump, online as heard, problems } from "./live.js";
 
 const CLIENT = { "X-Xrn-Client": "xrnmoni" };
 const AWAY = { idle: "Idle", locked: "Locked", sleep: "Asleep" };
-const KNOWN = new Set(["app", "web", "idle", "locked", "sleep"]);
-const ONLINE_S = 120;
+// Time the device didn't account for: its agent wasn't recording, or nothing came at all.
+const GAPS = { stopped: "Not recording", nodata: "No data" };
+const KNOWN = new Set(["app", "web", "idle", "locked", "sleep", "stopped"]);
+const MARKS = { boot: "Start", shutdown: "Stop", clock: "Clock" };
 const SLOTS = 8;
 const SHOWN = 8;
 
@@ -377,10 +380,17 @@ function bar(fraction, colour) {
 }
 
 function online(info) {
-  return info && nowS() - info.last_seen < ONLINE_S;
+  return heard(info, nowS());
+}
+
+// "21:02", or "Sat 21:02" for a moment before today.
+function when(ts) {
+  const d = new Date(ts * 1000);
+  return d.toDateString() === new Date().toDateString() ? clock(ts) : `${d.toLocaleDateString([], { weekday: "short" })} ${clock(ts)}`;
 }
 
 function nowText(info) {
+  if (info && info.silent) return `Not heard from since ${when(info.silent.since)}`;
   const n = info && info.now;
   if (!n || !online(info)) return "";
   if (n.type in AWAY) return AWAY[n.type];
@@ -405,7 +415,7 @@ function topNames(lists) {
 async function dayView() {
   const [since, until] = dayBounds(state.date);
   const [day] = await Promise.all([getJSON(`api/day?since=${since}&until=${until}${deviceParam()}`), loadDevices()]);
-  const shown = day.devices.filter((d) => d.active || d.segments.length);
+  const shown = day.devices.filter((d) => d.active || d.segments.length || (d.gaps && d.gaps.length));
   const isToday = state.date === today();
   const quiet = isToday ? day.devices.filter((d) => !shown.includes(d)).map((d) => quietCard(d)) : [];
   if (!shown.length) return [h("div", { class: "empty", text: "No data" }), ...quiet];
@@ -425,12 +435,15 @@ async function dayView() {
 
 function deviceHead(d, isToday) {
   const info = devices.find((x) => x.device === d.device);
-  return h("div", { class: "dev-head" },
-    h("span", { class: `dot${online(info) ? " on" : ""}` }),
+  const silent = isToday && info && info.silent;
+  const head = h("div", { class: "dev-head" },
+    h("span", { class: `dot${silent ? " warn" : online(info) ? " on" : ""}`, "data-device": d.device }),
     h("span", { class: "name", text: d.device }),
     h("span", { class: "os", text: d.os || "" }),
-    h("span", { class: "now", text: isToday ? nowText(info) : "" }),
+    h("span", { class: `now${silent ? " warn" : ""}`, text: isToday ? nowText(info) : "" }),
     isToday ? ageSpan(info) : null);
+  const issues = isToday ? problems(info) : [];
+  return issues.length ? [head, h("div", { class: "chips" }, issues.map((t) => h("span", { class: "chip warn", text: t })))] : head;
 }
 
 // A device with nothing today: where it is, and when it was last heard from.
@@ -444,10 +457,14 @@ function deviceCard(d, ctx) {
   for (const [type, label] of Object.entries(AWAY)) {
     if (d.totals[type]) figs.append(fig(label, dur(d.totals[type]), `var(--${type})`));
   }
+  if (d.totals.stopped) figs.append(fig(GAPS.stopped, dur(d.totals.stopped), "var(--stopped)"));
+  if (d.nodata) figs.append(fig(GAPS.nodata, dur(d.nodata), "var(--nodata)"));
   for (const [type, secs] of Object.entries(d.totals)) {
     if (!KNOWN.has(type)) figs.append(fig(type, dur(secs)));
   }
   figs.append(fig("First", clock(d.first)), fig("Last", clock(d.last)));
+  const jump = clockJump(d.marks);
+  if (jump) figs.append(fig("Clock", jump, "var(--warn)"));
   const scope = { ...ctx, device: d.device };
   return h("section", { class: "card" }, head, figs, timeline(d, scope),
     h("div", { class: "cols" },
@@ -457,7 +474,7 @@ function deviceCard(d, ctx) {
 }
 
 function segmentColour(seg, ctx) {
-  if (seg[2] in AWAY) return `var(--${seg[2]})`;
+  if (seg[2] in AWAY || seg[2] in GAPS) return `var(--${seg[2]})`;
   if (state.colour === "cat") return (seg[4] && ctx.cats.get(seg[4])) || "var(--other)";
   return ctx.apps.get(seg[3]) || "var(--other)";
 }
@@ -471,13 +488,15 @@ function timeline(d, ctx) {
     return el;
   };
   const track = h("div", { class: "track" });
-  for (const seg of d.segments) {
-    const el = place(h("div"), seg[0], seg[1]);
-    el.style.background = segmentColour(seg, ctx);
+  // The stretches no event covers sit among the rest, so the pointer finds them too.
+  const segments = [...d.segments, ...(d.gaps || []).map(([a, b]) => [a, b, "nodata", "", null])].sort((a, b) => a[0] - b[0]);
+  for (const seg of segments) {
+    const el = place(h("div", { class: seg[2] in GAPS ? `gap ${seg[2]}` : null }), seg[0], seg[1]);
+    if (!(seg[2] in GAPS)) el.style.background = segmentColour(seg, ctx);
     track.append(el);
   }
-  for (const [t] of d.marks) {
-    const el = h("div", { class: "mark" });
+  for (const [t, kind] of d.marks) {
+    const el = h("div", { class: kind === "clock" ? "mark clock" : "mark" });
     el.style.left = `${pct(t)}%`;
     track.append(el);
   }
@@ -505,7 +524,7 @@ function timeline(d, ctx) {
     const rect = track.getBoundingClientRect();
     const t = ctx.since + ((e.clientX - rect.left) / rect.width) * span;
     const slack = (4 / rect.width) * span;
-    const list = onWeb ? d.web : d.segments;
+    const list = onWeb ? d.web : segments;
     let best = null;
     let gap = slack;
     for (const s of list) {
@@ -523,8 +542,9 @@ function timeline(d, ctx) {
     return best && { seg: best, web: onWeb };
   };
   const tipFor = (hit) => {
-    if (hit.mark) return [[clock(hit.mark[0]), hit.mark[1]]];
+    if (hit.mark) return [[clock(hit.mark[0]), MARKS[hit.mark[1]] || hit.mark[1]], hit.mark[2] ? [null, hit.mark[2]] : null];
     const s = hit.seg;
+    if (s[2] in GAPS) return [[dur(s[1] - s[0]), `${clock(s[0])}–${clock(s[1])}`], [null, GAPS[s[2]]], s[3] ? [null, s[3]] : null];
     const label = hit.web ? s[2] : s[2] in AWAY ? AWAY[s[2]] : s[3];
     const cat = hit.web ? s[3] : s[4];
     return [[dur(s[1] - s[0]), `${clock(s[0])}–${clock(s[1])}`], [null, label], cat ? [null, cat] : null];
@@ -866,9 +886,15 @@ async function devicesView() {
       }
       el.remove();
     });
+    const info = devices.find((x) => x.device === t.device);
+    const issues = [...(info && info.silent ? [`Not heard from since ${when(info.silent.since)}`] : []), ...problems(info)];
     const el = h("div", { class: "token" },
-      h("span", { class: "dot" + (t.last_seen && nowS() - t.last_seen < ONLINE_S ? " on" : "") }),
-      h("span", { class: "n", text: t.device, title: t.device }),
+      h("span", { class: "dot" + (info && info.silent ? " warn" : t.last_seen && nowS() - t.last_seen < ONLINE_S ? " on" : "") }),
+      h("div", { class: "n" },
+        h("div", { class: "name", text: t.device, title: t.device }),
+        info && (info.version || issues.length) ? h("div", { class: "meta" },
+          info.version ? h("span", { text: info.version }) : null,
+          issues.map((x) => h("span", { class: "warn", text: x }))) : null),
       t.last_seen ? h("span", { class: "age", "data-seen": t.last_seen, text: ago(nowS() - t.last_seen) })
         : h("span", { class: "age", text: "—" }),
       h("code", { class: "id", text: t.id }),
