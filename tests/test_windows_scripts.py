@@ -114,13 +114,15 @@ class PerUserInstallTest(unittest.TestCase):
                           (r"HKLM:\SOFTWARE\Policies\Chromium", "IncognitoModeAvailability"),
                           (r"HKLM:\SOFTWARE\Policies\Microsoft\Edge", "InPrivateModeAvailability"),
                           (r"HKLM:\SOFTWARE\Policies\BraveSoftware\Brave", "IncognitoModeAvailability"),
-                          (r"HKLM:\SOFTWARE\Policies\BraveSoftware\Brave", "TorDisabled")):
+                          (r"HKLM:\SOFTWARE\Policies\BraveSoftware\Brave", "TorDisabled"),
+                          (r"HKLM:\SOFTWARE\Policies\Mozilla\Firefox", "DisablePrivateBrowsing")):
             with self.subTest(name=name, key=key):
                 self.assertRegex(text, re.escape(f"Key = '{key}';") + r"\s+Name = '" + name + r"';\s+Off = 1 }")
         self.assertIn("WindowsBuiltInRole]::Administrator", text)
         self.assertIn("-PropertyType DWord", text)
         self.assertNotRegex(text, r"(?i)Remove-Item\s+-LiteralPath \$p\.Key")  # never the whole key
         self.assertIn("Private windows are off", text)
+        self.assertIn("Firefox", text[text.index("Private windows are off"):])
         self.assertIn("private-windows.ps1", read_readme_windows())
 
     def test_binds_nothing_to_every_address(self):
