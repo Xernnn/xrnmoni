@@ -33,6 +33,7 @@ may not strip that prefix. Standard library only, plus `bcrypt` to read the user
     GET    /api/viewers               who can sign in (the owner only): the owner, then the monitors
     POST   /api/viewers               {"name", "password"}: adds a monitor who may watch, not manage
     DELETE /api/viewers/<name>        removes a monitor (the owner's own account stays)
+    DELETE /api/devices/<name>        removes a device (the owner only): revokes its tokens, deletes its events
     GET    /api/downloads             what the downloads folder holds, with size, SHA-256 and a link
                                       good for an hour; for a viewer or a device token
     GET    /downloads/<name>?k=       one of them, by that link
@@ -75,7 +76,7 @@ import time
 import zlib
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 try:
     import fcntl
@@ -486,6 +487,15 @@ class Store:
                 f"""SELECT uid, device, type, app, title, url, domain, ts_start, ts_end, duration
                     FROM events WHERE device IN ({marks}) AND ts_start >= ? AND ts_start < ?
                     ORDER BY ts_start DESC, id DESC LIMIT ?""", (*devices, since, until, limit)).fetchall()
+
+    def forget(self, device):
+        """Deletes [device]: its events, statuses and row. False if there was no such device."""
+        with self.lock, self.db:
+            gone = self.db.execute("DELETE FROM devices WHERE device=?", (device,)).rowcount
+            self.db.execute("DELETE FROM events WHERE device=?", (device,))
+            self.db.execute("DELETE FROM statuses WHERE device=?", (device,))
+            self.spans.pop(device, None)
+        return bool(gone)
 
     def prune(self, before):
         """Deletes every event that began before [before]; how many went."""
@@ -901,6 +911,15 @@ class Tokens:
     def revoke(self, token_id):
         with self.writing:
             return self._revoke(token_id)
+
+    def revoke_device(self, device):
+        """Revokes every token of [device]; how many there were."""
+        with self.writing:
+            found = self.read()
+            kept = [t for t in found if t.get("device") != device]
+            if len(kept) != len(found):
+                write_private(self.path, json.dumps({"tokens": kept}, ensure_ascii=False, indent=1))
+            return len(found) - len(kept)
 
     def _revoke(self, token_id):
         found = self.read()
@@ -2015,6 +2034,29 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(404, "no such monitor")
         return self.send_json({"ok": True})
 
+    def delete_device(self, name):
+        """Removes a device for good, for the owner only: its tokens are revoked, and everything it
+        sent is deleted. The parents try xrnmoni on their own devices first and remove those before
+        the child's are set up."""
+        if not self.owner():
+            return None
+        if not DEVICE_NAME.fullmatch(name):
+            return self.send(404, "no such device")
+        try:
+            revoked = self.app.tokens.revoke_device(name)
+            gone = self.app.store.forget(name)
+        except OSError as e:
+            log(f"tokens: {e}")
+            return self.send(503, "the tokens can't be written")
+        except sqlite3.Error as e:
+            log(f"database: {e}")
+            return self.send(503, "the database can't be written")
+        if not gone and not revoked:
+            return self.send(404, "no such device")
+        log(f"device {name!r} removed, with {revoked} token(s)")
+        self.app.changes.bump()
+        return self.send_json({"ok": True})
+
     def do_DELETE(self):
         path = self.route()
         if path.startswith("/api/tokens/"):
@@ -2026,6 +2068,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"ok": True})
         if path.startswith("/api/viewers/"):
             return self.delete_viewer(path[len("/api/viewers/"):])
+        if path.startswith("/api/devices/"):
+            return self.delete_device(unquote(path[len("/api/devices/"):]))
         if path != "/api/session":
             return self.send(404, "not found")
         # Emptying the browser's cookie alone left any copy of it signing in for its full 30 days.
