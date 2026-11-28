@@ -77,6 +77,7 @@ class Sender(
     private val outbox: Outbox,
     private val log: (String) -> Unit = {},
     private val clock: () -> Long = System::currentTimeMillis,
+    private val version: String? = null,
 ) {
     private val url = URL("$hub/api/events")
     private val json = Json { ignoreUnknownKeys = true; explicitNulls = false }
@@ -93,7 +94,7 @@ class Sender(
         private set
 
     fun post(events: List<Event>): Post {
-        val body = json.encodeToString(Batch.serializer(), Batch(device, "android", events)).toByteArray()
+        val body = json.encodeToString(Batch.serializer(), Batch(device, "android", events, version)).toByteArray()
         val result = try {
             val c = url.openConnection() as HttpURLConnection
             try {
