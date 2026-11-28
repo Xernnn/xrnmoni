@@ -39,6 +39,7 @@ class FakeWin32:
         self.rects = {}      # hwnd -> (left, top, right, bottom)
         self.monitor = (0, 0, 1920, 1080)
         self.pads = {}       # slot -> (buttons, lt, rt, lx, ly, rx, ry)
+        self.saver = False   # a screensaver running
         self.unbiased = 0    # 100 ns units, sleep left out
         self.aoac = False    # Modern Standby, or an exception
 
@@ -100,6 +101,9 @@ class FakeWin32:
 
     def shell_window(self):
         return self.shell
+
+    def screensaver_running(self):
+        return self.saver
 
     def is_zoomed(self, hwnd):
         return hwnd in self.zoomed
@@ -353,6 +357,13 @@ class FullscreenTest(Base):
             self.assertIs(platform_win.is_fullscreen(), False)
         self.api.classes.pop(70)
         self.api.shell = 70
+        self.assertIs(platform_win.is_fullscreen(), False)
+
+    def test_a_screensaver_is_not(self):
+        self.window(71, 710, "", "Bubbles.scr")
+        self.api.foreground = 71
+        self.api.rects[71] = (0, 0, 1920, 1080)
+        self.api.saver = True
         self.assertIs(platform_win.is_fullscreen(), False)
 
     def test_no_window_or_a_failing_call(self):

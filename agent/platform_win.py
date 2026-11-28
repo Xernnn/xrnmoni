@@ -242,9 +242,12 @@ SHELL_CLASSES = {"progman", "workerw", "shell_traywnd"}
 def is_fullscreen():
     """True when the window in front covers its whole monitor: a video or a game in
     fullscreen. A maximised window isn't (its frame reaches past the monitor, and Windows
-    says it is zoomed); neither are the desktop and the taskbar. None when it can't tell."""
+    says it is zoomed); neither are the desktop, the taskbar and a screensaver. None when it
+    can't tell."""
     try:
         api = _get_api()
+        if api.screensaver_running():   # fullscreen too, but it means nobody is there
+            return False
         hwnd = api.foreground_window()
         if not hwnd or hwnd == api.shell_window():
             return False
@@ -507,6 +510,7 @@ class _Win32:
         proto(u.EnumChildWindows, w.BOOL, w.HWND, self.ENUMPROC, w.LPARAM)
         proto(u.GetLastInputInfo, w.BOOL, ctypes.POINTER(LASTINPUTINFO))
         proto(u.GetClassNameW, ctypes.c_int, w.HWND, w.LPWSTR, ctypes.c_int)
+        proto(u.SystemParametersInfoW, w.BOOL, w.UINT, w.UINT, w.LPVOID, w.UINT)
         proto(u.GetShellWindow, w.HWND)
         proto(u.IsZoomed, w.BOOL, w.HWND)
         proto(u.GetWindowRect, w.BOOL, w.HWND, ctypes.POINTER(w.RECT))
@@ -567,6 +571,14 @@ class _Win32:
         buf = ctypes.create_unicode_buffer(256)
         n = self.user32.GetClassNameW(hwnd, buf, 256)
         return buf.value if n > 0 else ""
+
+    def screensaver_running(self):
+        SPI_GETSCREENSAVERRUNNING = 0x0072
+        running = self.w.BOOL()
+        if not self.user32.SystemParametersInfoW(SPI_GETSCREENSAVERRUNNING, 0,
+                                                 ctypes.byref(running), 0):
+            raise self._error()
+        return bool(running.value)
 
     def shell_window(self):
         return self.user32.GetShellWindow() or 0
