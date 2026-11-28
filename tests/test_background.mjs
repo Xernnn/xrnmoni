@@ -14,10 +14,12 @@ function listener() {
 }
 
 // Loads background.js with [tab] in front; returns the posts it makes and a way to move the clock.
-async function load(tab) {
+// `session` is what session storage already holds (a service worker woken again); `woken` runs
+// right after the script, before anything it started has settled (the event that woke it).
+async function load(tab, { session: saved = {}, woken = null } = {}) {
   const posts = [];
   let clock = Date.parse("2027-01-15T12:00:00Z");
-  const session = {};
+  const session = typeof saved === "function" ? saved(clock) : { ...saved };
   const local = { bridgePort: 8129, bridgeSecret: "test-secret" };
   const events = {
     onActivated: listener(), onUpdated: listener(), onFocusChanged: listener(),
@@ -50,6 +52,7 @@ async function load(tab) {
     },
   };
   vm.runInNewContext(SOURCE, context);
+  if (woken) woken(events);
   await settle();
   return {
     posts, events, state, opened,
@@ -144,6 +147,18 @@ test("sound starting on the page in front is told to the agent at once", async (
   await settle();
   assert.equal(ext.posts.length, 1);
   assert.deepEqual([ext.posts[0].body.duration, ext.posts[0].body.audible], [12, true]);
+});
+
+test("an alarm that wakes the worker posts the stretch it kept, not nothing", async () => {
+  // The worker was stopped 30 s into a page; the heartbeat alarm starts it again. Its handler
+  // ran before the saved interval was read back, found none and skipped the chunk.
+  const page = { url: "https://news.example.com/today", title: "Today", domain: "news.example.com", private: false, audible: false };
+  const ext = await load(Object.assign({ incognito: false }, page), {
+    session: (clock) => ({ current: Object.assign({}, page, { start: clock / 1000 - 30 }) }),
+    woken: (events) => events.onAlarm.fire({ name: "heartbeat" }),
+  });
+  await settle();
+  assert.deepEqual(ext.posts.map((p) => [p.body.url, p.body.duration]), [["https://news.example.com/today", 30]]);
 });
 
 test("the toolbar button opens the options", async () => {
