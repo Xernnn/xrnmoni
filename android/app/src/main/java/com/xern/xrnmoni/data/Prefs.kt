@@ -59,6 +59,15 @@ class Prefs(context: Context, private val queued: () -> Int) {
         get() = prefs.getBoolean("usageAccess", false)
         set(value) = prefs.edit().putBoolean("usageAccess", value).apply()
 
+    /** The parts' statuses last sent ([com.xern.xrnmoni.domain.Health.encode]) and when (ms). */
+    var statusLast: String?
+        get() = prefs.getString("statusLast", null)
+        set(value) = prefs.edit().putString("statusLast", value).apply()
+
+    var statusAt: Long
+        get() = prefs.getLong("statusAt", 0)
+        set(value) = prefs.edit().putLong("statusAt", value).apply()
+
     var autostartOpened: Boolean
         get() = prefs.getBoolean("autostartOpened", false)
         set(value) = prefs.edit().putBoolean("autostartOpened", value).apply()

@@ -1,9 +1,13 @@
 package com.xern.xrnmoni.data
 
+import android.app.ActivityManager
 import android.content.Context
 import android.os.Build
+import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
+import androidx.core.app.NotificationManagerCompat
+import com.xern.xrnmoni.domain.Health
 import com.xern.xrnmoni.domain.TrackState
 import com.xern.xrnmoni.domain.Tracker
 import java.time.ZoneId
@@ -25,6 +29,7 @@ class Recorder(
     private val usage: UsageSource,
 ) {
     private val mutex = Mutex()
+    private var statusSent = false // this start of the app hasn't sent the parts' statuses yet
     private var failures = 0
     private var nextTry = 0L
 
@@ -56,6 +61,14 @@ class Recorder(
         val saved = clock.state
         val allowed = usage.allowed()
         prefs.usageAccess = allowed
+        // What the phone allows goes to the parents even when it allows nothing to be recorded.
+        val parts = health(allowed)
+        if (Health.due(parts, Health.decode(prefs.statusLast), prefs.statusAt, now, fresh = !statusSent)) {
+            outbox.add(Health.points(prefs.installId, parts, now - saved.offset), now)
+            prefs.statusLast = Health.encode(parts)
+            prefs.statusAt = now
+            statusSent = true
+        }
         if (!allowed) return // the history stays on the phone; it is read once access is on
         if (prefs.bootKey != key) {
             outbox.add(listOf(tracker.bootEvent(bootMs, key, saved.offset)), now)
@@ -70,6 +83,20 @@ class Recorder(
         }
         prefs.noteRead(now)
         outbox.trim(now)
+    }
+
+    /** Each part of what the phone lets xrnmoni do: "ok" or what's wrong ([Health]). */
+    private fun health(usageAllowed: Boolean): Map<String, String> {
+        val parts = linkedMapOf<String, String>()
+        parts["usage access"] = if (usageAllowed) "ok" else "off"
+        parts["notifications"] = if (NotificationManagerCompat.from(context).areNotificationsEnabled()) "ok" else "off"
+        val power = context.getSystemService(PowerManager::class.java)
+        val activity = context.getSystemService(ActivityManager::class.java)
+        val free = power?.isIgnoringBatteryOptimizations(context.packageName) == true && activity?.isBackgroundRestricted != true
+        parts["battery"] = if (free) "ok" else "restricted"
+        // Only where the phone says (Xiaomi's HyperOS and MIUI); elsewhere it isn't sent at all.
+        OemAutostart.enabled(context)?.let { parts["autostart"] = if (it) "ok" else "off" }
+        return parts
     }
 
     private fun send(now: Long, force: Boolean) {
