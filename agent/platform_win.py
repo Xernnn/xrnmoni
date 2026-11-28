@@ -35,6 +35,16 @@ ERROR_ALREADY_EXISTS = 183
 WM_CLOSE = 0x0010
 WM_QUERYENDSESSION = 0x0011
 WM_ENDSESSION = 0x0016
+WM_POWERBROADCAST = 0x0218
+PBT_APMSUSPEND = 0x0004            # about to suspend: some 2 s to act
+PBT_APMRESUMESUSPEND = 0x0007
+PBT_APMRESUMEAUTOMATIC = 0x0012
+PBT_POWERSETTINGCHANGE = 0x8013    # a registered power setting changed (lParam says which)
+# The display turning off or on. On Modern Standby machines that is how a lid closed shows up
+# to a desktop program: Windows may send PBT_APMSUSPEND there only on hibernation, and pauses
+# desktop programs soon after the screen goes off.
+GUID_CONSOLE_DISPLAY_STATE = "6fe69556-704a-47a0-8f24-c28d936fda47"
+DISPLAY_OFF, DISPLAY_ON, DISPLAY_DIMMED = 0, 1, 2
 CTRL_C_EVENT, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT = 0, 1, 2
 CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT = 5, 6
 
@@ -360,14 +370,35 @@ def _interrupt_main(reason):
         _thread.interrupt_main()
 
 
+_power = {"suspend": None, "resume": None}
+
+
+def watch_power(on_suspend=None, on_resume=None):
+    """The agent's callbacks for the hidden window's power notices: on_suspend when the
+    machine is about to suspend (or its display goes off), on_resume when it is back. They
+    run on the window's thread; on_suspend may take up to ~1.5 s (Windows waits ~2 s)."""
+    _power["suspend"], _power["resume"] = on_suspend, on_resume
+
+
+def _power_event(kind):
+    fn = _power.get(kind)
+    if fn:
+        try:
+            fn()
+        except Exception as e:
+            log.warning("%s handler failed: %s", kind, e)
+
+
 class _SessionEnd:
     """What the hidden window and the console handler do with each message, kept apart
-    from the Win32 plumbing so it can be tested anywhere."""
+    from the Win32 plumbing so it can be tested anywhere. `read_setting(lparam)` reads a
+    PBT_POWERSETTINGCHANGE's (setting GUID, value)."""
 
-    def __init__(self, on_end, exited, wait=5.0):
+    def __init__(self, on_end, exited, wait=5.0, read_setting=None):
         self.on_end = on_end
         self.exited = exited
         self.wait = wait
+        self.read_setting = read_setting
         self._stopping = False
         self._lock = threading.Lock()
 
@@ -381,8 +412,28 @@ class _SessionEnd:
         except Exception as e:
             log.warning("stop handler failed: %s", e)
 
-    def on_message(self, msg, wparam):
+    def on_power(self, wparam, lparam):
+        if wparam == PBT_APMSUSPEND:
+            _power_event("suspend")
+        elif wparam in (PBT_APMRESUMESUSPEND, PBT_APMRESUMEAUTOMATIC):
+            _power_event("resume")
+        elif wparam == PBT_POWERSETTINGCHANGE and self.read_setting:
+            try:
+                guid, value = self.read_setting(lparam)
+            except Exception as e:
+                _warn_once("power setting", e)
+                return 1
+            if guid == GUID_CONSOLE_DISPLAY_STATE:
+                if value == DISPLAY_OFF:
+                    _power_event("suspend")
+                elif value == DISPLAY_ON:
+                    _power_event("resume")
+        return 1   # TRUE: nothing here refuses a suspend
+
+    def on_message(self, msg, wparam, lparam=0):
         """Return the window procedure's result, or None for DefWindowProc."""
+        if msg == WM_POWERBROADCAST:
+            return self.on_power(wparam, lparam)
         if msg == WM_QUERYENDSESSION:
             return 1      # yes, the session may end; WM_ENDSESSION follows if it does
         if msg == WM_ENDSESSION:
@@ -419,9 +470,10 @@ def start_session_watch(on_end=_interrupt_main, wait=5.0):
     global _watching
     if _watching:   # one window per process: the class keeps the first window procedure
         return True
-    watch = _SessionEnd(on_end, _exited, wait)
     try:
-        _watching = _get_api().start_session_watch(watch)
+        api = _get_api()
+        watch = _SessionEnd(on_end, _exited, wait, read_setting=api.read_power_setting)
+        _watching = api.start_session_watch(watch)
     except Exception as e:
         _warn_once("session watch", e)
     return _watching
@@ -511,6 +563,9 @@ class _Win32:
         proto(u.GetLastInputInfo, w.BOOL, ctypes.POINTER(LASTINPUTINFO))
         proto(u.GetClassNameW, ctypes.c_int, w.HWND, w.LPWSTR, ctypes.c_int)
         proto(u.SystemParametersInfoW, w.BOOL, w.UINT, w.UINT, w.LPVOID, w.UINT)
+        self.RegisterPowerSettingNotification = getattr(u, "RegisterPowerSettingNotification", None)
+        if self.RegisterPowerSettingNotification:   # Vista and later
+            proto(self.RegisterPowerSettingNotification, w.HANDLE, w.HANDLE, ctypes.c_void_p, w.DWORD)
         proto(u.GetShellWindow, w.HWND)
         proto(u.IsZoomed, w.BOOL, w.HWND)
         proto(u.GetWindowRect, w.BOOL, w.HWND, ctypes.POINTER(w.RECT))
@@ -723,6 +778,31 @@ class _Win32:
         finally:
             self.wtsapi32.WTSFreeMemory(buf)
 
+    @staticmethod
+    def _guid_bytes(text):
+        import uuid
+        return uuid.UUID(text).bytes_le    # GUID's in-memory layout
+
+    def read_power_setting(self, lparam):
+        """A PBT_POWERSETTINGCHANGE's POWERBROADCAST_SETTING: GUID PowerSetting, DWORD
+        DataLength, then the data (a DWORD for the display state). (guid text, value)."""
+        import uuid
+        raw = ctypes.string_at(lparam, 20)
+        guid = str(uuid.UUID(bytes_le=raw[:16]))
+        length = int.from_bytes(raw[16:20], "little")
+        if length < 4:
+            return guid, None
+        return guid, int.from_bytes(ctypes.string_at(lparam + 20, 4), "little")
+
+    def register_display_notice(self, hwnd):
+        if not self.RegisterPowerSettingNotification:
+            return False
+        guid = (ctypes.c_ubyte * 16).from_buffer_copy(self._guid_bytes(GUID_CONSOLE_DISPLAY_STATE))
+        _keep.append(guid)
+        DEVICE_NOTIFY_WINDOW_HANDLE = 0
+        return bool(self.RegisterPowerSettingNotification(hwnd, ctypes.byref(guid),
+                                                          DEVICE_NOTIFY_WINDOW_HANDLE))
+
     # the hidden window
     def start_session_watch(self, watch):
         ready = threading.Event()
@@ -730,7 +810,7 @@ class _Win32:
 
         def wndproc(hwnd, msg, wparam, lparam):
             try:
-                r = watch.on_message(msg, wparam)
+                r = watch.on_message(msg, wparam, lparam)
             except Exception:
                 r = None
             if r is None:
@@ -749,6 +829,12 @@ class _Win32:
             result.append(bool(hwnd))
             if not hwnd:
                 log.warning("hidden window not created: %s", self._error())
+            else:
+                try:
+                    if not self.register_display_notice(hwnd):
+                        log.warning("display on/off notices not available")
+                except Exception as e:
+                    log.warning("display on/off notices not available: %s", e)
             ready.set()
             if not hwnd:
                 return
