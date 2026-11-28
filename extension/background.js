@@ -21,6 +21,17 @@ let current = null; // { url, title, domain, private, audible, start }
 // recorded (someone is watching it); a silent one isn't.
 let idleState = "active";
 
+// Recover the mirrored state when the service worker starts again. Every handler waits for
+// it: the alarm that woke the worker used to run first, find `current` empty and skip the
+// stretch it had kept, which was then lost if the browser closed before the next change.
+const ready = (async () => {
+  try {
+    const d = await chrome.storage.session.get("current");
+    if (d && d.current && !current) current = d.current;
+  } catch {}
+  try { idleState = await chrome.idle.queryState(IDLE_SECONDS); } catch {}
+})();
+
 function domainOf(url) {
   try { return new URL(url).hostname || null; } catch { return null; }
 }
@@ -91,6 +102,7 @@ function pageOf(tab) {
 
 // Re-evaluate what the user is actually looking at right now.
 async function reeval() {
+  await ready;
   let tab;
   try {
     const wins = await chrome.windows.getLastFocused({ populate: false });
@@ -123,6 +135,7 @@ async function reeval() {
 // Heartbeat: finalize the current chunk and immediately continue it, so long
 // sessions are recorded incrementally and survive SW termination.
 async function heartbeat() {
+  await ready;
   if (current && idleState === "idle" && !current.audible) { await stop(now()); return; }
   if (current) {
     const t = now();
@@ -143,6 +156,7 @@ chrome.tabs.onUpdated.addListener((id, info, tab) => {
 chrome.windows.onFocusChanged.addListener(reeval);
 chrome.idle.setDetectionInterval(IDLE_SECONDS);
 chrome.idle.onStateChanged.addListener(async (state) => {
+  await ready;
   idleState = state;
   if (state === "active") reeval();
   else if (state === "idle" && current && current.audible) return;   // watching: keep it
@@ -158,8 +172,4 @@ chrome.runtime.onInstalled.addListener(reeval);
 chrome.alarms.create("heartbeat", { periodInMinutes: HEARTBEAT_MIN });
 chrome.alarms.onAlarm.addListener((a) => { if (a.name === "heartbeat") heartbeat(); });
 
-// Recover mirrored state when the service worker respawns.
-chrome.storage.session.get("current").then((d) => {
-  if (d && d.current) current = d.current;
-  reeval();
-}).catch(reeval);
+ready.then(reeval);
