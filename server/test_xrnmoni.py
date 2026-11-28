@@ -672,7 +672,7 @@ class LoginTest(HubTest):
 
 
 class SessionTest(HubTest):
-    """The dashboard signs in once with the password and then carries the xrn_session cookie."""
+    """The dashboard signs in once with the password and then carries the xrnmoni_session cookie."""
 
     def sign_in(self, user="alex", password=RIGHT, headers=None):
         status, body, h = self.call("POST", "/api/session", auth=(user, password),
@@ -687,7 +687,7 @@ class SessionTest(HubTest):
     def test_a_session_is_made_only_from_the_password(self):
         status, cookie, h = self.sign_in()
         self.assertEqual(200, status)
-        self.assertTrue(cookie.startswith("xrn_session="))
+        self.assertTrue(cookie.startswith("xrnmoni_session="))
         for part in ("HttpOnly", "Secure", "SameSite=Strict", "Path=/", f"Max-Age={srv.SESSION_S}"):
             self.assertIn(part, h["Set-Cookie"])
         self.assertEqual(200, self.read_with(cookie)[0])
@@ -725,7 +725,21 @@ class SessionTest(HubTest):
         other.end_session(cookie)
         self.assertEqual(401, self.read_with(cookie)[0])
         made_there = other.make_session("alex")
-        self.assertEqual(200, self.read_with(f"xrn_session={made_there}")[0])
+        self.assertEqual(200, self.read_with(f"xrnmoni_session={made_there}")[0])
+
+    def test_its_cookie_has_a_name_of_its_own(self):
+        # The other xrn services on the same address keep their sign-in in xrn_session at Path=/.
+        # Signed with xrnmoni's own key under that name, signing in here signed the browser out of
+        # them (and theirs out of here), and signing out here emptied theirs.
+        _, cookie, _ = self.sign_in()
+        value = cookie.partition("=")[2]
+        self.assertEqual(401, self.read_with(f"xrn_session={value}")[0])
+        self.assertEqual(200, self.read_with(f"xrn_session=from-another-service; {cookie}")[0])
+        status, _, h = self.call("DELETE", "/api/session", auth=None,
+                                 headers={"Cookie": f"xrn_session=from-another-service; {cookie}", "X-Xrn-Client": "xrnmoni"})
+        self.assertEqual(200, status)
+        self.assertTrue(h["Set-Cookie"].startswith("xrnmoni_session=;"), h["Set-Cookie"])
+        self.assertNotIn("xrn_session", h["Set-Cookie"])
 
     def test_a_new_password_ends_every_session(self):
         import bcrypt
@@ -741,18 +755,18 @@ class SessionTest(HubTest):
     def test_a_cookie_made_up_or_run_out_signs_no_one_in(self):
         _, cookie, _ = self.sign_in()
         who, expires, mac = cookie.partition("=")[2].split(".")
-        for bad in (f"{who}.{expires}.{'0' * 64}", f"{who}.{int(expires) + 1}.{mac}", "xrn_session=", "garbage",
+        for bad in (f"{who}.{expires}.{'0' * 64}", f"{who}.{int(expires) + 1}.{mac}", "xrnmoni_session=", "garbage",
                     f"{base64.urlsafe_b64encode(b'guest').decode().rstrip('=')}.{expires}.{mac}"):
-            self.assertEqual(401, self.read_with(bad if bad.startswith("xrn") else f"xrn_session={bad}")[0], bad)
+            self.assertEqual(401, self.read_with(bad if bad.startswith("xrn") else f"xrnmoni_session={bad}")[0], bad)
         body = f"{who}.{int(time.time()) - 1}"
         old = f"{body}.{self.app.login.session_mac(body, self.app.login.password_tag('alex'))}"
-        self.assertEqual(401, self.read_with(f"xrn_session={old}")[0])
+        self.assertEqual(401, self.read_with(f"xrnmoni_session={old}")[0])
 
     def test_someone_who_cant_see_the_dashboard_gets_no_session(self):
         status, cookie, _ = self.sign_in("guest", GUEST)
         self.assertEqual((403, ""), (status, cookie))
         guest = srv.Login(self.users).make_session("guest")  # from another service on the same address
-        self.assertEqual(403, self.read_with(f"xrn_session={guest}")[0])
+        self.assertEqual(403, self.read_with(f"xrnmoni_session={guest}")[0])
 
     def test_a_sign_in_from_another_sites_page_is_refused(self):
         self.assertEqual(403, self.sign_in(headers={"Sec-Fetch-Site": "cross-site"})[0])
