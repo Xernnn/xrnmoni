@@ -46,7 +46,8 @@ def _init_x11():
 
     _display = _d.Display()
     root = _display.screen().root
-    for a in ("_NET_ACTIVE_WINDOW", "_NET_WM_NAME", "_NET_WM_PID", "UTF8_STRING"):
+    for a in ("_NET_ACTIVE_WINDOW", "_NET_WM_NAME", "_NET_WM_PID", "UTF8_STRING",
+              "_NET_WM_STATE", "_NET_WM_STATE_FULLSCREEN"):
         _atoms[a] = _display.intern_atom(a)
     _atoms["root"] = root
     NAME = "x11"
@@ -125,6 +126,17 @@ def _x11_active_window():
     return (app or "unknown"), (title or "")
 
 
+def _x11_fullscreen():
+    from Xlib import X
+
+    prop = _atoms["root"].get_full_property(_atoms["_NET_ACTIVE_WINDOW"], X.AnyPropertyType)
+    if not prop or not prop.value or not prop.value[0]:
+        return False
+    win = _display.create_resource_object("window", prop.value[0])
+    state = win.get_full_property(_atoms["_NET_WM_STATE"], X.AnyPropertyType)
+    return bool(state) and _atoms["_NET_WM_STATE_FULLSCREEN"] in list(state.value)
+
+
 def _x11_idle():
     # xprintidle prints idle time in milliseconds
     try:
@@ -185,6 +197,16 @@ def _hypr_active_window(instance=None):
         return (data.get("class") or "unknown"), (data.get("title") or "")
     except Exception:
         return None, None
+
+
+def hypr_fullscreen(data):
+    """Whether Hyprland's activewindow (JSON) is in fullscreen, not merely maximised."""
+    value = data.get("fullscreen") if isinstance(data, dict) else None
+    if isinstance(value, bool):   # before 0.42: a flag, with fullscreenMode 1 for maximised
+        return value and data.get("fullscreenMode", 0) == 0
+    if isinstance(value, int):    # 0.42 on: 0 none, 1 maximised, 2 fullscreen, 3 both
+        return bool(value & 2)
+    return False
 
 
 def parse_hypr_event(line):
@@ -673,6 +695,21 @@ def get_active_window():
             return events.window
         return _hypr_active_window()
     return None, None
+
+
+def is_fullscreen():
+    """True when the window in front is in fullscreen (a video or a game): watching, though
+    nobody touches anything. None when this desktop can't tell."""
+    mode = _detect()
+    try:
+        if mode == "hyprland":
+            return hypr_fullscreen(json.loads(_hypr_request(_HYPR["instance"], b"j/activewindow")
+                                              or b"{}"))
+        if mode == "x11":
+            return _x11_fullscreen()
+    except Exception:
+        return None
+    return None
 
 
 def describe():

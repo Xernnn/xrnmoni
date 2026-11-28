@@ -1,0 +1,162 @@
+"""Watching a video or playing a game with no keyboard or mouse is still using the screen.
+
+A child watching YouTube for two hours touches nothing, so on Windows (GetLastInputInfo) the
+agent called it idle after a minute and the browser's page time was cut out with it: the day
+showed "Idle 1h 59m" and a minute of YouTube. Now an audible tab in the browser in front, or
+a window covering its whole monitor, counts as being there.
+"""
+import http.client
+import json
+import threading
+import unittest
+
+from agent_helpers import config
+
+import agent
+from test_tracker import FakeBackend, T0, Clock
+
+ORIGIN = "chrome-extension://jiogollbnlahboaadnimlllpohpmgnaa"
+SECRET = "bridge-secret-for-tests"
+
+
+class Collect:
+    def __init__(self):
+        self.events = []
+
+    def put(self, event):
+        self.events.append(event)
+
+
+class WatchBackend(FakeBackend):
+    def __init__(self):
+        super().__init__()
+        self.fullscreen = False
+
+    def is_fullscreen(self):
+        return self.fullscreen
+
+
+class WatchingTest(unittest.TestCase):
+    def setUp(self):
+        self.events = []
+        self.backend = WatchBackend()
+        self.backend.window = ("chrome.exe", "Cat videos - YouTube - Google Chrome")
+        self.clock = Clock(T0)
+        self.tracker = agent.Tracker(config(poll_interval=2.0), self.events.extend,
+                                     self.backend, now=self.clock)
+
+    def run_for(self, seconds, audible_every=None, step=2.0):
+        """Tick for `seconds` with no input at all; the extension reports an audible tab
+        every `audible_every` seconds if given."""
+        end = self.clock.t + seconds
+        while self.clock.t < end:
+            self.tracker.tick()
+            self.clock.t += step
+            self.backend.idle += step
+            if audible_every and int(self.clock.t - T0) % audible_every == 0:
+                self.tracker.note_audible(self.clock.t)
+
+    def total(self, kind):
+        return sum(e["ts_end"] - e["ts_start"] for e in self.events if e["type"] == kind)
+
+    def test_half_an_hour_of_an_audible_tab_with_no_input_is_app_time(self):
+        self.run_for(1800, audible_every=30)
+        self.tracker.close()
+        self.assertEqual(self.total("idle"), 0)
+        self.assertAlmostEqual(self.total("app"), 1800, delta=2)
+        self.assertEqual(self.tracker.away_periods(T0), [])
+
+    def test_a_fullscreen_window_with_no_input_is_app_time(self):
+        self.backend.window = ("game.exe", "A game")
+        self.backend.fullscreen = True
+        self.run_for(1800)
+        self.tracker.close()
+        self.assertEqual(self.total("idle"), 0)
+        self.assertAlmostEqual(self.total("app"), 1800, delta=2)
+
+    def test_a_silent_page_left_open_is_idle_as_before(self):
+        self.run_for(600)
+        self.tracker.close()
+        self.assertGreater(self.total("idle"), 500)
+        self.assertLessEqual(self.total("app"), 62)
+
+    def test_idle_starts_a_threshold_after_the_watching_ends_not_back_when_input_stopped(self):
+        # 10 minutes of video with no input, then the sound stops: the idle that follows
+        # starts a minute after the last audible report, and the 10 minutes stay app time
+        self.run_for(600, audible_every=30)
+        self.run_for(300)
+        self.tracker.close()
+        idle = [e for e in self.events if e["type"] == "idle"]
+        self.assertTrue(idle)
+        self.assertGreaterEqual(min(e["ts_start"] for e in idle) - T0, 600 + 60 - 2)
+        self.assertGreaterEqual(self.total("app"), 600 + 60 - 4)
+        away = self.tracker.away_periods(T0)
+        self.assertGreaterEqual(away[0][0] - T0, 600 + 60 - 2)
+
+    def test_a_stale_audible_report_does_not_hold_idle_off(self):
+        self.tracker.note_audible(T0 - 300)
+        self.run_for(300)
+        self.tracker.close()
+        self.assertGreater(self.total("idle"), 200)
+
+    def test_the_clock_set_back_forgets_the_watching(self):
+        self.run_for(120, audible_every=30)
+        self.clock.t -= 3600
+        self.run_for(300)
+        self.tracker.close()
+        self.assertGreater(self.total("idle"), 200)
+
+
+class BridgeAudibleTest(unittest.TestCase):
+    """The extension's `audible` flag reaches the tracker, and the page time stays whole."""
+
+    def setUp(self):
+        self.backend = WatchBackend()
+        self.backend.window = ("chrome.exe", "Cat videos - YouTube - Google Chrome")
+        self.tracker = agent.Tracker(config(), lambda events: None, self.backend)
+        cfg = config(bridge_origins=[ORIGIN], bridge_secret=SECRET)
+        self.sender = Collect()
+        self.bridge = agent.BrowserBridge(cfg, self.sender, self.tracker)
+        threading.Thread(target=self.bridge.serve_forever, args=(0.05,), daemon=True).start()
+        self.addCleanup(self.bridge.server_close)
+        self.addCleanup(self.bridge.shutdown)
+
+    def post(self, body):
+        c = http.client.HTTPConnection("127.0.0.1", self.bridge.server_address[1], timeout=5)
+        c.request("POST", "/browser", json.dumps(body),
+                  {"Content-Type": "application/json", "Origin": ORIGIN,
+                   "X-Xrnmoni-Secret": SECRET})
+        r = c.getresponse()
+        data = r.read()
+        c.close()
+        return r.status, data
+
+    def page(self, now, **kw):
+        return dict({"url": "https://www.youtube.com/watch", "title": "Cat videos - YouTube",
+                     "ts_start": now - 30, "ts_end": now}, **kw)
+
+    def test_an_audible_post_keeps_the_agent_out_of_idle(self):
+        import time
+        now = time.time()
+        self.backend.idle = 600.0      # no input for ten minutes
+        self.assertEqual(self.post(self.page(now, audible=True))[0], 200)
+        self.tracker.tick()
+        self.assertEqual(self.tracker.cur["type"], "app")
+        self.assertEqual(self.post(self.page(now + 1, ts_start=now - 29, audible=True))[0], 200)
+        self.assertEqual(sum(e["ts_end"] - e["ts_start"] for e in self.sender.events), 30 + 30)
+
+    def test_a_silent_post_leaves_idle_alone(self):
+        import time
+        now = time.time()
+        self.backend.idle = 600.0
+        self.assertEqual(self.post(self.page(now, audible=False))[0], 200)
+        self.tracker.tick()
+        self.assertEqual(self.tracker.cur["type"], "idle")
+
+    def test_audible_must_be_true_or_false(self):
+        import time
+        self.assertEqual(self.post(self.page(time.time(), audible="yes"))[0], 400)
+
+
+if __name__ == "__main__":
+    unittest.main()
