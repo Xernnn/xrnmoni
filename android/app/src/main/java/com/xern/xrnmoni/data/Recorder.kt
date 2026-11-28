@@ -43,19 +43,24 @@ class Recorder(
     }
 
     private fun collect(now: Long) {
-        val allowed = usage.allowed()
-        prefs.usageAccess = allowed
-        if (!allowed) return // the history stays on the phone; it is read once access is on
-        val bootMs = now - SystemClock.elapsedRealtime()
+        val elapsed = SystemClock.elapsedRealtime()
+        val bootMs = now - elapsed
         val tracker = Tracker(prefs.installId, ZoneId.systemDefault(), usage::label, currentBoot = bootMs)
         val count = Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1)
         // Without a boot count, the boot time to the nearest 10 s stands for the boot, as on the desktop.
         val key = if (count >= 0) "count $count" else "time ${bootMs / 10_000}"
+        // The clock first, with or without usage access: a change moves the state with the history.
+        val clock = tracker.clock(track.read() ?: TrackState(cursor = now - FIRST_MS), now, elapsed, key)
+        outbox.add(clock.events, now)
+        track.write(clock.state)
+        val saved = clock.state
+        val allowed = usage.allowed()
+        prefs.usageAccess = allowed
+        if (!allowed) return // the history stays on the phone; it is read once access is on
         if (prefs.bootKey != key) {
-            outbox.add(listOf(tracker.bootEvent(bootMs, key)), now)
+            outbox.add(listOf(tracker.bootEvent(bootMs, key, saved.offset)), now)
             prefs.bootKey = key
         }
-        val saved = track.read() ?: TrackState(cursor = now - FIRST_MS)
         val begin = maxOf(saved.cursor, now - KEPT_MS)
         val end = now - LAG_MS
         if (end > begin) {
@@ -97,6 +102,12 @@ class Recorder(
             }
         } finally {
             sender.last?.let { prefs.posted(System.currentTimeMillis(), it.status) }
+            sender.skewMs?.let { skew ->
+                track.read()?.let { state ->
+                    val anchored = Tracker.anchor(state, skew)
+                    if (anchored != state) track.write(anchored)
+                }
+            }
         }
     }
 

@@ -76,12 +76,20 @@ class Sender(
     private val device: String,
     private val outbox: Outbox,
     private val log: (String) -> Unit = {},
+    private val clock: () -> Long = System::currentTimeMillis,
 ) {
     private val url = URL("$hub/api/events")
     private val json = Json { ignoreUnknownKeys = true; explicitNulls = false }
 
     /** The last post's outcome, for the status figures; null before any. */
     var last: Post? = null
+        private set
+
+    /**
+     * How far this phone's clock is ahead of the hub's (ms), from the Date of the last answer that
+     * took a batch; null before one. It finds a clock that was set where no run could see it.
+     */
+    var skewMs: Long? = null
         private set
 
     fun post(events: List<Event>): Post {
@@ -104,7 +112,10 @@ class Sender(
                 val text = runCatching {
                     (if (status < 400) c.inputStream else c.errorStream)?.use { it.readBytes().decodeToString() }
                 }.getOrNull().orEmpty()
-                answer(status, text, c.getHeaderField("Retry-After"))
+                answer(status, text, c.getHeaderField("Retry-After")).also {
+                    // The hub's Date is to the second; half a second is its middle.
+                    if (it is Post.Ok && c.date > 0) skewMs = clock() - (c.date + 500)
+                }
             } finally {
                 c.disconnect()
             }
