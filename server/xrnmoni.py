@@ -667,7 +667,8 @@ class Day:
             last = marks[i - 1] if i else earlier
             if last is None:
                 continue
-            near = marks[bisect.bisect_left(times, a - 60):i]  # an agent closes its stretch, then says it stops
+            # An agent closes its stretch, then says it stops: the shutdown comes just after.
+            near = marks[bisect.bisect_left(times, a - 60):bisect.bisect_right(times, a + 60)]
             if any(m[1] == "shutdown" and m[2] != STOPPED for m in [last, *near]):
                 continue
             out.append([round(a, 1), round(b, 1)])

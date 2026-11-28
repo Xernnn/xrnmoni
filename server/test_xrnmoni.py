@@ -1325,6 +1325,11 @@ class GapTest(HubTest):
                    ev("shutdown", T0 + 9600)])
         self.assertEqual([[T0 + 7800, T0 + 9000]], self.day()["gaps"])
 
+    def test_a_shutdown_said_a_few_seconds_after_the_last_stretch_still_counts(self):
+        self.post([ev("app", T0, T0 + 600, app="code"), ev("shutdown", T0 + 630, title="system"),
+                   ev("boot", T0 + 7200), ev("app", T0 + 7200, T0 + 7800, app="code"), ev("shutdown", T0 + 7805)])
+        self.assertEqual([], self.day()["gaps"])
+
     def test_the_gap_from_midnight_depends_on_what_came_before(self):
         self.post([ev("app", T0 - 600, T0 - 300, app="code"), ev("shutdown", T0 - 300),
                    ev("app", T0 + 3600, T0 + 4200, app="code"), ev("shutdown", T0 + 4200)])
