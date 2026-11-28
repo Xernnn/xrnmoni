@@ -1,12 +1,14 @@
 package com.xern.xrnmoni.data
 
 import android.app.ActivityManager
+import android.app.NotificationManager
 import android.content.Context
 import android.os.Build
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
 import androidx.core.app.NotificationManagerCompat
+import com.xern.xrnmoni.MoniApp
 import com.xern.xrnmoni.domain.Health
 import com.xern.xrnmoni.domain.TrackState
 import com.xern.xrnmoni.domain.Tracker
@@ -103,7 +105,11 @@ class Recorder(
     private fun health(usageAllowed: Boolean): Map<String, String> {
         val parts = linkedMapOf<String, String>()
         parts["usage access"] = if (usageAllowed) "ok" else "off"
-        parts["notifications"] = if (NotificationManagerCompat.from(context).areNotificationsEnabled()) "ok" else "off"
+        // The app's notifications, and its Recording channel on its own: either off hides that it records.
+        val channel = context.getSystemService(NotificationManager::class.java)?.getNotificationChannel(MoniApp.CHANNEL)
+        val shown = NotificationManagerCompat.from(context).areNotificationsEnabled() &&
+            channel?.importance != NotificationManager.IMPORTANCE_NONE
+        parts["notifications"] = if (shown) "ok" else "off"
         val power = context.getSystemService(PowerManager::class.java)
         val activity = context.getSystemService(ActivityManager::class.java)
         val free = power?.isIgnoringBatteryOptimizations(context.packageName) == true && activity?.isBackgroundRestricted != true
