@@ -48,14 +48,14 @@ async function load(tab, { session: saved = {}, woken = null } = {}) {
     Date: { now: () => clock },
     fetch: async (url, init) => {
       posts.push({ url, headers: init.headers, body: JSON.parse(init.body) });
-      return { status: 200 };
+      return { status: 200, json: async () => ({ ok: true, accepted: 1, hub: state.hub }) };
     },
   };
   vm.runInNewContext(SOURCE, context);
   if (woken) woken(events);
   await settle();
   return {
-    posts, events, state, opened,
+    posts, events, state, opened, local,
     advance(seconds) { clock += seconds * 1000; },
   };
 }
@@ -159,6 +159,15 @@ test("an alarm that wakes the worker posts the stretch it kept, not nothing", as
   });
   await settle();
   assert.deepEqual(ext.posts.map((p) => [p.body.url, p.body.duration]), [["https://news.example.com/today", 30]]);
+});
+
+test("the last post notes how the hub last answered the agent", async () => {
+  const ext = await load({ url: "https://news.example.com/today", title: "Today", incognito: false });
+  ext.state.hub = "refused";
+  ext.advance(15);
+  await ext.events.onStateChanged.fire("locked");
+  await settle();
+  assert.deepEqual([ext.local.lastPost.status, ext.local.lastPost.hub], ["200", "refused"]);
 });
 
 test("the toolbar button opens the options", async () => {

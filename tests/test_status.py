@@ -130,6 +130,57 @@ class BridgeTellsTheWatchTest(unittest.TestCase):
         self.assertEqual([(e["app"], e["title"]) for e in events], [("extension", "ok")])
 
 
+class HubStateTest(unittest.TestCase):
+    """The agent keeps how the hub last answered, and the bridge hands it to the extension:
+    its "Last post 200" was only ever the local agent's answer."""
+
+    def sender(self, reply):
+        server = FakeServer(reply)
+        self.addCleanup(server.close)
+        s = agent.Sender(config(server_url=server.url), agent.Spool(":memory:"))
+        s.put({"type": "boot", "ts_start": T0})
+        return s
+
+    def test_each_answer(self):
+        import contextlib, io
+        cases = [((200, {"ok": True, "inserted": 1}), "ok"),
+                 ((401, {"error": "bad token"}), "refused"),
+                 ((429, {"error": "locked out"}), "refused"),
+                 ((503, {"error": "down"}), "unreachable"),
+                 ((200, b"<html>Sign in to the Wi-Fi</html>"), "unreachable")]
+        for answer, want in cases:
+            with self.subTest(answer=answer[0]):
+                s = self.sender(lambda body, a=answer: a)
+                self.assertIsNone(s.hub)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    s.send_once()
+                self.assertEqual(s.hub, want)
+        s = agent.Sender(config(server_url="http://127.0.0.1:9"), agent.Spool(":memory:"))
+        s.put({"type": "boot", "ts_start": T0})
+        with contextlib.redirect_stdout(io.StringIO()):
+            s.send_once()
+        self.assertEqual(s.hub, "unreachable")
+
+    def test_the_bridge_answer_carries_it(self):
+        import http.client
+        import threading
+        origin, secret = "chrome-extension://jiogollbnlahboaadnimlllpohpmgnaa", "s" * 20
+        sender = agent.Sender(config(), agent.Spool(":memory:"))
+        sender.hub = "refused"
+        bridge = agent.BrowserBridge(config(bridge_origins=[origin], bridge_secret=secret), sender)
+        threading.Thread(target=bridge.serve_forever, args=(0.05,), daemon=True).start()
+        self.addCleanup(bridge.server_close)
+        self.addCleanup(bridge.shutdown)
+        now = time.time()
+        c = http.client.HTTPConnection("127.0.0.1", bridge.server_address[1], timeout=5)
+        c.request("POST", "/browser", json.dumps({"url": "https://example.com/", "title": "x",
+                                                  "ts_start": now - 5, "ts_end": now}),
+                  {"Origin": origin, "X-Xrnmoni-Secret": secret, "Content-Type": "application/json"})
+        r = c.getresponse()
+        self.assertEqual((r.status, json.loads(r.read())["hub"]), (200, "refused"))
+        c.close()
+
+
 class VersionTest(unittest.TestCase):
     def test_every_post_carries_the_agents_version(self):
         server = FakeServer()

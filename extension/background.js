@@ -44,9 +44,10 @@ async function settings() {
   try { return await chrome.storage.local.get(DEFAULTS); } catch { return DEFAULTS; }
 }
 
-// What the last post got, for the options page.
-async function note(status) {
-  try { await chrome.storage.local.set({ lastPost: { at: Date.now(), status } }); } catch {}
+// What the last post got, for the options page: the agent's answer, and how the hub last
+// answered the agent ("ok", "refused", "unreachable"), which the agent passes on.
+async function note(status, hub = null) {
+  try { await chrome.storage.local.set({ lastPost: { at: Date.now(), status, hub } }); } catch {}
 }
 
 async function post(interval) {
@@ -58,7 +59,9 @@ async function post(interval) {
       headers: { "Content-Type": "application/json", "X-Xrnmoni-Secret": bridgeSecret },
       body: JSON.stringify(interval),
     });
-    await note(String(r.status));
+    let hub = null;
+    try { hub = (await r.json()).hub || null; } catch {}
+    await note(String(r.status), hub);
   } catch (e) {
     // agent offline — drop it; the agent is the buffering layer, not us
     await note("agent offline");
