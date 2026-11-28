@@ -59,6 +59,7 @@ class HubTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)  # last: on Windows a folder with an open database can't go
         self.data = self.tmp.name
+        self.addCleanup(self.assert_nothing_open)  # just before: so a test that leaves one fails here too
         self.users = os.path.join(self.data, "users")
         with open(self.users, "w") as f:
             for name, pw in (("alex", RIGHT), ("guest", GUEST)):
@@ -79,7 +80,23 @@ class HubTest(unittest.TestCase):
     def tearDown(self):
         self.httpd.shutdown()
         self.httpd.server_close()
-        self.app.store.db.close()
+        self.app.close()
+
+    def assert_nothing_open(self):
+        """Every database a test opened is closed again. Windows can't delete a folder holding an
+        open file, so one left to the garbage collector failed only on Windows CI; /proc shows it
+        here too."""
+        if not os.path.isdir("/proc/self/fd"):
+            return
+        held = []
+        for fd in os.listdir("/proc/self/fd"):
+            try:
+                target = os.readlink(f"/proc/self/fd/{fd}")
+            except OSError:
+                continue
+            if target.startswith(self.data + os.sep):
+                held.append(target)
+        self.assertEqual([], held, "still open at the end of the test")
 
     def call(self, method, path, body=None, headers=None, auth=("alex", RIGHT), raw=False):
         data = body if raw else (json.dumps(body).encode() if body is not None else None)
@@ -748,7 +765,7 @@ class MonitorsTest(HubTest):
         again = srv.App(self.data, self.users)
         self.assertTrue(again.is_viewer("gran"))
         self.assertFalse(again.is_viewer("guest"))
-        again.store.db.close()
+        again.close()
 
     def test_the_owner_account_is_protected(self):
         self.assertEqual(400, self.add_monitor("alex")[0])          # can't re-add the owner as a monitor
@@ -759,7 +776,9 @@ class MonitorsTest(HubTest):
         self.assertEqual(400, self.add_monitor("has space", "longenough")[0])
         self.assertEqual(400, self.add_monitor("gran", "short")[0])
         self.assertEqual(400, self.call("POST", "/api/viewers", {"name": "gran"}, auth=("alex", RIGHT))[0])
-        self.assertEqual([], srv.App(self.data, self.users).monitors.read())
+        again = srv.App(self.data, self.users)
+        self.addCleanup(again.close)
+        self.assertEqual([], again.monitors.read())
 
     def test_another_site_cant_add_a_monitor(self):
         status, _ = self.add_monitor("eve", headers={"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"})
