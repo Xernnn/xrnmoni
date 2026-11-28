@@ -3,11 +3,14 @@
 // Everything shown comes from agents, and window and page titles are chosen by whatever app or
 // website was open, so text only ever goes in through textContent, never as HTML.
 import { dayBounds, hourMarks, parseKey, shiftKey, today, weekBounds, weekDays } from "./dates.js";
+import { ONLINE_S, clockJump, nowState, online as heard, problems } from "./live.js";
 
 const CLIENT = { "X-Xrn-Client": "xrnmoni" };
 const AWAY = { idle: "Idle", locked: "Locked", sleep: "Asleep" };
-const KNOWN = new Set(["app", "web", "idle", "locked", "sleep"]);
-const ONLINE_S = 120;
+// Time the device didn't account for: its agent wasn't recording, or nothing came at all.
+const GAPS = { stopped: "Not recording", nodata: "No data" };
+const KNOWN = new Set(["app", "web", "idle", "locked", "sleep", "stopped"]);
+const MARKS = { boot: "Start", shutdown: "Stop", clock: "Clock" };
 const SLOTS = 8;
 const SHOWN = 8;
 
@@ -26,6 +29,7 @@ let refreshTimer = 0;
 let $main = null;
 let $sheet = null;
 let notice = ""; // said once, on the next view drawn
+let downSince = 0; // when the hub stopped answering (this clock, seconds); 0 while it answers
 
 class Unauthorized extends Error {}
 
@@ -158,8 +162,33 @@ function colours(kind, names) {
 
 // ---- the server --------------------------------------------------------------------------------
 
+// The hub stopped answering (the network, or the proxy saying it's gone): said above every view,
+// with since when, until something answers again. A live redraw that fails keeps what's on screen,
+// and the dots and "now" ran on as if nothing had happened.
+const $banner = h("div", { class: "banner", role: "status", hidden: true });
+
+function hubAnswered(answered) {
+  if (answered) {
+    if (!downSince) return;
+    downSince = 0;
+    $banner.hidden = true;
+    refreshSoon();
+    return;
+  }
+  if (!downSince) downSince = Date.now() / 1000;
+  $banner.textContent = `Hub not answering since ${clock(downSince)}`;
+  $banner.hidden = false;
+}
+
 async function api(path, opts = {}) {
-  const res = await fetch(path, { credentials: "same-origin", ...opts, headers: { ...CLIENT, ...(opts.headers || {}) } });
+  let res;
+  try {
+    res = await fetch(path, { credentials: "same-origin", ...opts, headers: { ...CLIENT, ...(opts.headers || {}) } });
+  } catch (e) {
+    hubAnswered(false);
+    throw e;
+  }
+  hubAnswered(res.status !== 502 && res.status !== 504);
   if (res.status === 401) {
     showSignIn();
     throw new Unauthorized();
@@ -245,7 +274,8 @@ function showSignIn(message = "") {
           headers: { ...CLIENT, Authorization: `Basic ${btoa(String.fromCharCode(...bytes))}` },
         });
         if (res.ok) return start();
-        msg.textContent = { 401: "Wrong name or password", 403: "No access", 429: "Locked for 15 min" }[res.status] || `Error ${res.status}`;
+        msg.textContent = res.status === 429 ? waitText(res)
+          : { 401: "Wrong name or password", 403: "No access" }[res.status] || `Error ${res.status}`;
       } catch {
         msg.textContent = "Server unreachable";
       } finally {
@@ -255,6 +285,12 @@ function showSignIn(message = "") {
   }, h("img", { class: "tile", src: "icon.svg", alt: "xrnmoni" }), user, pass, button, msg);
   $app.replaceChildren(h("div", { class: "signin" }, form));
   user.focus();
+}
+
+// A 429's Retry-After, as the minutes left before this name may try again.
+function waitText(res) {
+  const s = Number(res.headers.get("Retry-After")) || 900;
+  return `Too many tries · ${Math.max(1, Math.ceil(s / 60))} min`;
 }
 
 async function signOut() {
@@ -309,7 +345,7 @@ function header() {
     plain ? null : h("div", { class: "filters" },
       dates, picker, segmented([["app", "Apps"], ["cat", "Categories"]], state.colour, (colour) => go({ colour }))),
     h("div", { class: "right" },
-      plain ? null : h("button", { type: "button", text: "CSV", onclick: exportCsv }),
+      plain ? null : h("button", { type: "button", text: "CSV", onclick: (e) => exportCsv(e.currentTarget) }),
       h("button", {
         class: "icon-btn", type: "button", "aria-label": "Theme", title: "Theme",
         onclick: () => {
@@ -327,7 +363,7 @@ async function render(live = false) {
   const mine = ++renderCount;
   if (!live || !$main) {
     $main = h("main", { class: "loading" });
-    $app.replaceChildren(header(), $main);
+    $app.replaceChildren(header(), $banner, $main);
     if ($sheet) $app.append($sheet);
   }
   let body;
@@ -370,13 +406,21 @@ function bar(fraction, colour) {
 }
 
 function online(info) {
-  return info && nowS() - info.last_seen < ONLINE_S;
+  return heard(info, nowS());
+}
+
+// "21:02", or "Sat 21:02" for a moment before today.
+function when(ts) {
+  const d = new Date(ts * 1000);
+  return d.toDateString() === new Date().toDateString() ? clock(ts) : `${d.toLocaleDateString([], { weekday: "short" })} ${clock(ts)}`;
 }
 
 function nowText(info) {
-  const n = info && info.now;
-  if (!n || !online(info)) return "";
+  if (info && info.silent) return `Not heard from since ${when(info.silent.since)}`;
+  const n = nowState(info, nowS());
+  if (!n) return "";
   if (n.type in AWAY) return AWAY[n.type];
+  if (n.type in GAPS) return GAPS[n.type];
   const what = n.type === "app" ? n.app : n.domain;
   const detail = n.domain && n.type === "app" ? n.domain : n.page || n.title;
   return [what, detail].filter(Boolean).join(" · ");
@@ -398,7 +442,7 @@ function topNames(lists) {
 async function dayView() {
   const [since, until] = dayBounds(state.date);
   const [day] = await Promise.all([getJSON(`api/day?since=${since}&until=${until}${deviceParam()}`), loadDevices()]);
-  const shown = day.devices.filter((d) => d.active || d.segments.length);
+  const shown = day.devices.filter((d) => d.active || d.segments.length || (d.gaps && d.gaps.length));
   const isToday = state.date === today();
   const quiet = isToday ? day.devices.filter((d) => !shown.includes(d)).map((d) => quietCard(d)) : [];
   if (!shown.length) return [h("div", { class: "empty", text: "No data" }), ...quiet];
@@ -418,12 +462,15 @@ async function dayView() {
 
 function deviceHead(d, isToday) {
   const info = devices.find((x) => x.device === d.device);
-  return h("div", { class: "dev-head" },
-    h("span", { class: `dot${online(info) ? " on" : ""}` }),
+  const silent = isToday && info && info.silent;
+  const head = h("div", { class: "dev-head" },
+    h("span", { class: `dot${silent ? " warn" : online(info) ? " on" : ""}`, "data-device": d.device }),
     h("span", { class: "name", text: d.device }),
     h("span", { class: "os", text: d.os || "" }),
-    h("span", { class: "now", text: isToday ? nowText(info) : "" }),
+    h("span", { class: `now${silent ? " warn" : ""}`, text: isToday ? nowText(info) : "" }),
     isToday ? ageSpan(info) : null);
+  const issues = isToday ? problems(info) : [];
+  return issues.length ? [head, h("div", { class: "chips" }, issues.map((t) => h("span", { class: "chip warn", text: t })))] : head;
 }
 
 // A device with nothing today: where it is, and when it was last heard from.
@@ -437,10 +484,14 @@ function deviceCard(d, ctx) {
   for (const [type, label] of Object.entries(AWAY)) {
     if (d.totals[type]) figs.append(fig(label, dur(d.totals[type]), `var(--${type})`));
   }
+  if (d.totals.stopped) figs.append(fig(GAPS.stopped, dur(d.totals.stopped), "var(--stopped)"));
+  if (d.nodata) figs.append(fig(GAPS.nodata, dur(d.nodata), "var(--nodata)"));
   for (const [type, secs] of Object.entries(d.totals)) {
     if (!KNOWN.has(type)) figs.append(fig(type, dur(secs)));
   }
   figs.append(fig("First", clock(d.first)), fig("Last", clock(d.last)));
+  const jump = clockJump(d.marks);
+  if (jump) figs.append(fig("Clock", jump, "var(--warn)"));
   const scope = { ...ctx, device: d.device };
   return h("section", { class: "card" }, head, figs, timeline(d, scope),
     h("div", { class: "cols" },
@@ -450,7 +501,7 @@ function deviceCard(d, ctx) {
 }
 
 function segmentColour(seg, ctx) {
-  if (seg[2] in AWAY) return `var(--${seg[2]})`;
+  if (seg[2] in AWAY || seg[2] in GAPS) return `var(--${seg[2]})`;
   if (state.colour === "cat") return (seg[4] && ctx.cats.get(seg[4])) || "var(--other)";
   return ctx.apps.get(seg[3]) || "var(--other)";
 }
@@ -464,13 +515,15 @@ function timeline(d, ctx) {
     return el;
   };
   const track = h("div", { class: "track" });
-  for (const seg of d.segments) {
-    const el = place(h("div"), seg[0], seg[1]);
-    el.style.background = segmentColour(seg, ctx);
+  // The stretches no event covers sit among the rest, so the pointer finds them too.
+  const segments = [...d.segments, ...(d.gaps || []).map(([a, b]) => [a, b, "nodata", "", null])].sort((a, b) => a[0] - b[0]);
+  for (const seg of segments) {
+    const el = place(h("div", { class: seg[2] in GAPS ? `gap ${seg[2]}` : null }), seg[0], seg[1]);
+    if (!(seg[2] in GAPS)) el.style.background = segmentColour(seg, ctx);
     track.append(el);
   }
-  for (const [t] of d.marks) {
-    const el = h("div", { class: "mark" });
+  for (const [t, kind] of d.marks) {
+    const el = h("div", { class: kind === "clock" ? "mark clock" : "mark" });
     el.style.left = `${pct(t)}%`;
     track.append(el);
   }
@@ -498,7 +551,7 @@ function timeline(d, ctx) {
     const rect = track.getBoundingClientRect();
     const t = ctx.since + ((e.clientX - rect.left) / rect.width) * span;
     const slack = (4 / rect.width) * span;
-    const list = onWeb ? d.web : d.segments;
+    const list = onWeb ? d.web : segments;
     let best = null;
     let gap = slack;
     for (const s of list) {
@@ -516,8 +569,9 @@ function timeline(d, ctx) {
     return best && { seg: best, web: onWeb };
   };
   const tipFor = (hit) => {
-    if (hit.mark) return [[clock(hit.mark[0]), hit.mark[1]]];
+    if (hit.mark) return [[clock(hit.mark[0]), MARKS[hit.mark[1]] || hit.mark[1]], hit.mark[2] ? [null, hit.mark[2]] : null];
     const s = hit.seg;
+    if (s[2] in GAPS) return [[dur(s[1] - s[0]), `${clock(s[0])}–${clock(s[1])}`], [null, GAPS[s[2]]], s[3] ? [null, s[3]] : null];
     const label = hit.web ? s[2] : s[2] in AWAY ? AWAY[s[2]] : s[3];
     const cat = hit.web ? s[3] : s[4];
     return [[dur(s[1] - s[0]), `${clock(s[0])}–${clock(s[1])}`], [null, label], cat ? [null, cat] : null];
@@ -596,9 +650,21 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") closeSheet();
 });
 
+// What a failed request says, in a word or two.
+function failure(e) {
+  if (e instanceof TypeError || e.message === "502" || e.message === "504") return "Server unreachable";
+  return e.message === "503" ? "Storage unreadable" : `Error ${e.message}`;
+}
+
 async function openDetail(kind, name, device, span) {
   const [since, until] = span || range();
-  const doc = await getJSON(`api/detail?since=${since}&until=${until}&${kind}=${encodeURIComponent(name)}${deviceParam(device)}`);
+  let doc;
+  try {
+    doc = await getJSON(`api/detail?since=${since}&until=${until}&${kind}=${encodeURIComponent(name)}${deviceParam(device)}`);
+  } catch (e) {
+    if (e instanceof Unauthorized) return;
+    doc = { error: failure(e), rows: [], total: 0 };
+  }
   const max = doc.rows.length ? doc.rows[0][2] : 1;
   const rows = doc.rows.map(([text, extra, secs]) => {
     const parts = [h("span", { class: "n", text: text || "—" }), h("span", { class: "d", text: dur(secs) })];
@@ -616,9 +682,9 @@ async function openDetail(kind, name, device, span) {
       h("div", { class: "t" },
         h("div", { class: "k", text: [label, device || "All devices", state.view === "week" && !span ? "Week" : dayLabel(state.date)].join(" · ") }),
         h("div", { class: "name", text: name || "Other" }),
-        h("div", { class: "v", text: dur(doc.total) })),
+        doc.error ? null : h("div", { class: "v", text: dur(doc.total) })),
       h("button", { class: "icon-btn", type: "button", "aria-label": "Close", text: "×", onclick: closeSheet })),
-    rows.length ? rows : h("div", { class: "none", text: "—" }));
+    doc.error ? h("div", { class: "error", text: doc.error }) : rows.length ? rows : h("div", { class: "none", text: "—" }));
   $app.append($sheet);
 }
 
@@ -749,6 +815,14 @@ async function rulesView() {
     msg.textContent = "";
   };
   const draw = () => {
+    if (!isOwner) {
+      // A monitor watches: the rules are shown, not offered for changing.
+      box.replaceChildren(...(rules.length ? rules.map((r) => h("div", { class: "rule ro" },
+        h("span", { class: "kind", text: r.kind === "site" ? "Site" : "App" }),
+        h("span", { class: "n", text: r.pattern, title: r.pattern }),
+        h("span", { class: "c", text: r.category, title: r.category }))) : [h("div", { class: "none", text: "—" })]));
+      return;
+    }
     datalist.replaceChildren(...known().map((c) => h("option", { value: c })));
     box.replaceChildren(...rules.map((r, i) => h("div", { class: "rule" },
       h("select", { "aria-label": "Kind", onchange: (e) => { r.kind = e.target.value; dirty(); } },
@@ -792,6 +866,7 @@ async function rulesView() {
   const add = h("button", { type: "button", text: "Add", onclick: () => { rules.push({ kind: "app", pattern: "", category: "" }); dirty(); draw(); } });
 
   const uncategorised = (kind, rows) => rows.filter((r) => !r[2] && r[0] && r[0] !== "?").slice(0, 15).map(([name, secs]) => {
+    if (!isOwner) return h("div", { class: "uncat" }, h("span", { class: "n", text: name, title: name }), h("span", { class: "d", text: dur(secs) }));
     const input = h("input", { placeholder: "Category", list: "cats", "aria-label": `Category for ${name}` });
     return h("div", { class: "uncat" },
       h("span", { class: "n", text: name, title: name }), h("span", { class: "d", text: dur(secs) }), input,
@@ -810,7 +885,7 @@ async function rulesView() {
   const sites = uncategorised("site", merge(recent.devices.map((d) => d.sites)));
   return [
     h("section", { class: "card" }, h("div", { class: "list" }, h("h3", { text: "Rules" })), box, datalist,
-      h("div", { class: "actions" }, add, save, msg)),
+      isOwner ? h("div", { class: "actions" }, add, save, msg) : null),
     apps.length || sites.length ? h("section", { class: "card" },
       h("div", { class: "cols" },
         h("div", { class: "list" }, h("h3", { text: "Apps without one · 7 days" }), apps.length ? apps : h("div", { class: "none", text: "—" })),
@@ -832,34 +907,52 @@ async function devicesView() {
   await loadDevices().catch(() => null);
 
   const box = h("div", { class: "tokens" });
-  const row = (t) => {
-    const revoke = h("button", { type: "button", text: "Revoke" });
-    revoke.addEventListener("click", async () => {
-      if (revoke.textContent !== "Revoke?") {
-        revoke.textContent = "Revoke?"; // a second click to be sure
+  // A button that asks again before it acts: [ask] on the first click, then DELETE [path].
+  const twice = (label, ask, path, done) => {
+    const button = h("button", { type: "button", text: label });
+    button.addEventListener("click", async () => {
+      if (button.textContent !== ask) {
+        button.textContent = ask; // a second click to be sure
         return;
       }
-      revoke.disabled = true;
-      const del = await fetch(`api/tokens/${encodeURIComponent(t.id)}`, { method: "DELETE", credentials: "same-origin", headers: CLIENT })
-        .catch(() => null);
+      button.disabled = true;
+      const del = await fetch(path, { method: "DELETE", credentials: "same-origin", headers: CLIENT }).catch(() => null);
       if (del && del.status === 401) return showSignIn();
       if (!del || !del.ok) {
-        revoke.disabled = false;
-        revoke.textContent = del ? `Error ${del.status}` : "Server unreachable";
+        button.disabled = false;
+        button.textContent = del ? `Error ${del.status}` : "Server unreachable";
         return;
       }
-      el.remove();
+      done();
     });
+    return button;
+  };
+  // Removing a device takes its tokens and everything it sent: the parents' test devices go before
+  // the child's are set up.
+  const remove = (device) => twice("Remove", `Remove ${device}?`, `api/devices/${encodeURIComponent(device)}`, () => render());
+  const row = (t) => {
+    const revoke = t.id ? twice("Revoke", "Revoke?", `api/tokens/${encodeURIComponent(t.id)}`, () => el.remove()) : null;
+    const info = devices.find((x) => x.device === t.device);
+    const issues = [...(info && info.silent ? [`Not heard from since ${when(info.silent.since)}`] : []), ...problems(info)];
     const el = h("div", { class: "token" },
-      h("span", { class: "dot" + (t.last_seen && nowS() - t.last_seen < ONLINE_S ? " on" : "") }),
-      h("span", { class: "n", text: t.device, title: t.device }),
+      h("span", { class: "dot" + (info && info.silent ? " warn" : t.last_seen && nowS() - t.last_seen < ONLINE_S ? " on" : "") }),
+      h("div", { class: "n" },
+        h("div", { class: "name", text: t.device, title: t.device }),
+        info && (info.version || issues.length) ? h("div", { class: "meta" },
+          info.version ? h("span", { text: info.version }) : null,
+          issues.map((x) => h("span", { class: "warn", text: x }))) : null),
       t.last_seen ? h("span", { class: "age", "data-seen": t.last_seen, text: ago(nowS() - t.last_seen) })
         : h("span", { class: "age", text: "—" }),
-      h("code", { class: "id", text: t.id }),
-      revoke);
+      h("code", { class: "id", text: t.id || "" }),
+      h("span", { class: "btns" }, revoke, info ? remove(t.device) : null));
     return el;
   };
-  box.replaceChildren(...(tokens.length ? tokens.map(row) : [h("div", { class: "none", text: "—" })]));
+  // Every token, then each device that posts without one of its own (its tokens revoked, or the
+  // old shared token).
+  const tokenless = devices.filter((d) => !tokens.some((t) => t.device === d.device))
+    .map((d) => ({ id: null, device: d.device, last_seen: d.last_seen }));
+  const all = [...tokens, ...tokenless];
+  box.replaceChildren(...(all.length ? all.map(row) : [h("div", { class: "none", text: "—" })]));
 
   const name = h("input", { placeholder: "Name", "aria-label": "Device name", maxlength: "64", required: true });
   const add = h("button", { class: "primary", type: "submit", text: "Add" });
@@ -1003,11 +1096,20 @@ async function peopleView() {
 
 // ---- export, tooltips, live updates ------------------------------------------------------------
 
-async function exportCsv() {
+async function exportCsv(button) {
   const [since, until] = range();
   const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
-  const res = await api(`api/export?since=${since}&until=${until}&tz=${encodeURIComponent(tz)}${deviceParam()}`);
-  const url = URL.createObjectURL(await res.blob());
+  let blob;
+  try {
+    const res = await api(`api/export?since=${since}&until=${until}&tz=${encodeURIComponent(tz)}${deviceParam()}`);
+    blob = await res.blob();
+  } catch (e) {
+    if (e instanceof Unauthorized || !button) return;
+    button.textContent = failure(e); // said on the button for a few seconds, then it's CSV again
+    setTimeout(() => (button.textContent = "CSV"), 4000);
+    return;
+  }
+  const url = URL.createObjectURL(blob);
   const name = `xrnmoni-${state.view === "week" ? `week-${weekDays(state.date)[0]}` : state.date}${state.device ? `-${state.device}` : ""}.csv`;
   const a = h("a", { href: url, download: name.replace(/[^\w.-]+/g, "_") });
   document.body.append(a);
@@ -1060,7 +1162,22 @@ async function watch() {
 }
 
 setInterval(() => {
+  // An address without a date follows today: a tab left open past midnight moves on to the new day.
+  if (signedIn && !new URLSearchParams(location.hash.slice(1)).has("d") && state.date !== today()) {
+    state = readHash();
+    render();
+    return;
+  }
   for (const el of document.querySelectorAll(".age[data-seen]")) el.textContent = ago(nowS() - Number(el.dataset.seen));
+  // The dots and "now" follow the clock as the ages do: with the hub gone, a device last heard from
+  // minutes ago isn't shown as there.
+  for (const dot of document.querySelectorAll(".dev-head .dot[data-device]")) {
+    const info = devices.find((x) => x.device === dot.dataset.device);
+    if (info && info.silent) continue;
+    dot.classList.toggle("on", !!online(info));
+    const now = dot.parentElement.querySelector(".now");
+    if (now && now.textContent) now.textContent = nowText(info);
+  }
 }, 1000);
 
 // The now line and the online dots move on even when no agent posts.

@@ -119,11 +119,17 @@ def events_for(plan, mix, day_start, until, rng):
             out.append({"id": uuid.uuid4().hex, "type": kind, "ts_start": t, "ts_end": e, "duration": e - t, **fields})
             t = e
 
-    first = True
+    first, prev = True, None
     for a, b, what in plan:
         start, end = day_start + a * 3600, min(day_start + b * 3600, until)
+        if prev is not None and start - prev < 1800:
+            start = prev  # an agent's stretches meet: one ends as the next begins
+        elif prev is not None:  # a longer break is the machine off, as the agent says
+            out.append({"id": uuid.uuid4().hex, "type": "shutdown", "ts_start": prev + 5, "title": "system"})
+            out.append({"id": uuid.uuid4().hex, "type": "boot", "ts_start": start - 60})
         if end <= start:
             continue
+        prev = end
         if what != "sleep" and first:
             out.append({"id": uuid.uuid4().hex, "type": "boot", "ts_start": start - 60})
         first = False
@@ -149,9 +155,19 @@ def events_for(plan, mix, day_start, until, rng):
     return out
 
 
+def trouble(day_start, rng):
+    """What goes wrong in the laptop's day, as an agent would say it: its agent ended (Task Manager)
+    for twenty-five minutes and said so when it ran again, and the clock was put forward."""
+    a, b = day_start + 9.5 * 3600, day_start + 9.9 * 3600
+    return (a, b), [{"id": uuid.uuid4().hex, "type": "stopped", "app": "agent", "title": "ended", "ts_start": a, "ts_end": b},
+                    {"id": uuid.uuid4().hex, "type": "clock", "title": "+1h 5m", "ts_start": day_start + 10.2 * 3600}]
+
+
 def fill(app, now):
     rng = random.Random(7)
     midnight = datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0)
+    # The day the trouble is on: today once it's past, else yesterday.
+    troubled = midnight if now > midnight.timestamp() + 10.5 * 3600 else midnight - timedelta(days=1)
     for back in range(13, -1, -1):
         day = midnight - timedelta(days=back)
         start = day.timestamp()
@@ -161,17 +177,25 @@ def fill(app, now):
                 cut = (now - 900 - start) / 3600
                 blocks = [(a, min(b, cut), w) for a, b, w in blocks if a < cut] + [(max(cut, 0), 24, "work")]
             events = events_for(blocks, mix, start, min(now, start + 86400), rng)
+            if device == "laptop" and day == troubled:
+                (a, b), said = trouble(start, rng)
+                events = [e for e in events if e.get("ts_end", e["ts_start"]) <= a or e["ts_start"] >= b] + said
             if device == "pc" and events:
                 last = max(e.get("ts_end", e["ts_start"]) for e in events)
                 if last < now - 300:
                     events.append({"id": uuid.uuid4().hex, "type": "shutdown", "ts_start": last + 30})
             rows = [srv.clean_event(e, now) for e in events]
-            app.store.insert(device, os_name, rows, now)
+            app.store.insert(device, os_name, rows, now, "1.2.0")
+    # The PC's browser had no extension posting when it was last on; the laptop's agent says all's well.
+    app.store.insert("pc", "windows", [srv.clean_event({"id": uuid.uuid4().hex, "type": "status", "app": "extension",
+                                                        "title": "no posts", "ts_start": now - 3600}, now)], now)
+    app.store.insert("laptop", "linux", [srv.clean_event({"id": uuid.uuid4().hex, "type": "status", "app": "bridge",
+                                                            "title": "ok", "ts_start": now - 3600}, now)], now)
     # The last post each device made: the laptop is on now, the PC was last heard of last night.
     with app.store.lock, app.store.db:
         for device in ("laptop", "pc"):
             app.store.db.execute(
-                "UPDATE devices SET last_seen = (SELECT MAX(ts_end) FROM events WHERE device=?) WHERE device=?",
+                "UPDATE devices SET last_seen = (SELECT MAX(ts_end) FROM events WHERE device=? AND type != 'status') WHERE device=?",
                 (device, device))
     app.categories.write(1, RULES)
 
