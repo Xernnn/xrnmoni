@@ -73,3 +73,20 @@ test("only real dates are taken", (t) => {
   const out = check(t, "UTC", `return ["2026-02-30", "2026-1-5", "x", "2026-02-28"].map((k) => d.parseKey(k) !== null);`);
   if (out) assert.deepEqual(out, [false, false, false, true]);
 });
+
+// ---- what a device card says about the device's state (web/live.js) -----------------------------
+
+const live = await import(pathToFileURL(path.join(here, "web", "live.js")).href);
+
+test("only the parts whose newest status isn't ok are shown, by their own names", () => {
+  const info = { statuses: [{ part: "extension", state: "no posts" }, { part: "usage access", state: "ok" },
+    { part: "battery", state: "restricted" }, { part: "something new", state: "off" }] };
+  assert.deepEqual(live.problems(info), ["Extension · no posts", "Battery · restricted", "something new · off"]);
+  assert.deepEqual(live.problems({}), []);
+  assert.deepEqual(live.problems(undefined), []);
+});
+
+test("the card names the day's last clock change", () => {
+  assert.equal(live.clockJump([[1, "boot"], [2, "clock", "+2d 3h"], [3, "clock", "-45m"]]), "-45m");
+  assert.equal(live.clockJump([[1, "boot"]]), "");
+});

@@ -24,6 +24,9 @@
   --locked: #4b4a45;
   --idle: #6e6d66;
   --good: #0ca30c;
+  --warn: #e0a030;
+  --stopped: #a8742a;
+  --nodata: #6b5a3a;
   --tip: #2c2c2a;
   font: 13px/1.45 "MiSans Latin", "MiSans", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
 }
@@ -54,6 +57,9 @@
   --locked: #c9c8c0;
   --idle: #a9a89f;
   --good: #008300;
+  --warn: #b06d00;
+  --stopped: #d39a45;
+  --nodata: #e3cfa6;
   --tip: #ffffff;
 }
 
@@ -109,6 +115,11 @@ main.loading { opacity: 0.55; }
 .age { color: var(--muted); font-variant-numeric: tabular-nums; margin-left: auto; white-space: nowrap; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--axis); flex: none; }
 .dot.on { background: var(--good); }
+.dot.warn { background: var(--warn); }
+.dev-head .now.warn, .meta .warn { color: var(--warn); }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.chip { padding: 1px 8px; border-radius: 999px; font-size: 12px; background: var(--surface-2); }
+.chip.warn { color: var(--warn); box-shadow: inset 0 0 0 1px var(--warn); background: transparent; }
 
 .figs { display: flex; flex-wrap: wrap; gap: 6px 22px; margin: 12px 0 14px; }
 .fig .k { color: var(--muted); font-size: 11px; display: flex; align-items: center; gap: 5px; }
@@ -120,6 +131,9 @@ main.loading { opacity: 0.55; }
 .webtrack { position: relative; height: 6px; margin-top: 3px; background: var(--track); border-radius: 3px; overflow: hidden; cursor: pointer; }
 .track > div, .webtrack > div { position: absolute; top: 0; bottom: 0; }
 .track > .mark { width: 2px; background: var(--ink-2); opacity: 0.7; }
+.track > .mark.clock { width: 3px; background: var(--warn); opacity: 1; }
+.track > .gap.stopped { background: repeating-linear-gradient(135deg, var(--stopped) 0 4px, transparent 4px 7px); }
+.track > .gap.nodata { background: repeating-linear-gradient(135deg, var(--nodata) 0 2px, transparent 2px 6px); }
 .nowline { position: absolute; top: -4px; height: 39px; width: 2px; margin-left: -1px; background: var(--ink); border-radius: 1px; pointer-events: none; }
 .ticks { position: relative; height: 16px; margin-top: 3px; }
 .ticks span { position: absolute; transform: translateX(-50%); font-size: 10px; color: var(--muted); font-variant-numeric: tabular-nums; }
@@ -188,7 +202,9 @@ tr.total td { font-weight: 600; border-bottom: 0; }
 
 .tokens { display: grid; gap: 2px; }
 .token { display: grid; grid-template-columns: 8px minmax(0, 1fr) auto 72px auto; align-items: center; gap: 10px; min-height: 34px; }
-.token .n { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.token .n { min-width: 0; }
+.token .n .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.token .meta { display: flex; flex-wrap: wrap; gap: 2px 10px; color: var(--muted); font-size: 12px; }
 .token .age { margin-left: 0; }
 .token .id, .files .sum { color: var(--muted); font: 11px/1.4 ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
 .made { margin-top: 12px; padding: 10px 12px; border-radius: 8px; background: var(--surface-2); }
