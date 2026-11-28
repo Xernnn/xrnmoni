@@ -949,6 +949,16 @@ class DeviceTokenTest(HubTest):
         self.assertEqual(403, status)
         self.assertEqual(2, len(self.app.tokens.read()))
 
+    def test_an_empty_post_says_whether_a_token_is_right(self):
+        # What an installer or a phone's setup screen sends to say "token accepted" or "refused".
+        status, doc = self.post([], device="anything")
+        self.assertEqual(200, status, doc)
+        self.assertEqual((True, 0), (doc["ok"], doc["inserted"]))
+        self.assertIn("laptop", [d["device"] for d in self.get("/api/devices")["devices"]])
+        self.assertEqual(401, self.post([], token="xrnmoni_00000000_" + "A" * 43)[0])
+        self.app.tokens.revoke(self.pc_token[8:16])
+        self.assertEqual(401, self.post([], token=self.pc_token)[0])
+
     def test_a_revoked_token_posts_nothing_more(self):
         laptop_id = self.token[8:16]
         self.assertEqual(200, self.call("DELETE", f"/api/tokens/{laptop_id}")[0])
