@@ -1129,6 +1129,12 @@ async function watch() {
 }
 
 setInterval(() => {
+  // An address without a date follows today: a tab left open past midnight moves on to the new day.
+  if (signedIn && !new URLSearchParams(location.hash.slice(1)).has("d") && state.date !== today()) {
+    state = readHash();
+    render();
+    return;
+  }
   for (const el of document.querySelectorAll(".age[data-seen]")) el.textContent = ago(nowS() - Number(el.dataset.seen));
   // The dots and "now" follow the clock as the ages do: with the hub gone, a device last heard from
   // minutes ago isn't shown as there.
