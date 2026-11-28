@@ -1100,6 +1100,30 @@ class DayTest(HubTest):
         self.assertEqual({"app": 300, "web": 300, "locked": 300}, laptop["totals"])
         self.assertEqual(300, laptop["active"])
 
+    def stored(self, events, at):
+        """[events] as if they had reached the hub at [at]."""
+        self.app.store.insert("laptop", "windows", [srv.clean_event(e, at) for e in events], at)
+
+    def test_an_away_stretch_sent_long_after_cant_erase_what_was_shown(self):
+        # The device's token is in a file the child can read. Two hours of a game already on the
+        # dashboard, then one "sleep" over them posted two hours later: Active fell to nothing.
+        self.stored([ev("app", T0 + i * 60, T0 + (i + 1) * 60, app="game.exe") for i in range(120)], T0 + 7200)
+        self.stored([ev("sleep", T0, T0 + 7200)], T0 + 4 * 3600)
+        laptop = self.day()["laptop"]
+        self.assertEqual(7200, laptop["active"])
+        self.assertEqual([["game.exe", 7200, None]], laptop["apps"])
+        self.assertNotIn("sleep", laptop["totals"])
+
+    def test_an_away_stretch_that_comes_with_the_app_time_still_wins(self):
+        # An agent dates idle back to the last input, over app time it posted a minute before, and
+        # one back from days offline sends its app and sleep time together.
+        self.stored([ev("app", T0, T0 + 600, app="zen")], T0 + 600)
+        self.stored([ev("idle", T0 + 300, T0 + 900)], T0 + 900)
+        self.stored([ev("app", T0 + 3600, T0 + 4200, app="zen"), ev("sleep", T0 + 3900, T0 + 4200)], T0 + 9 * 3600)
+        laptop = self.day()["laptop"]
+        self.assertEqual(600, laptop["active"])
+        self.assertEqual({"app": 600, "idle": 600, "sleep": 300}, laptop["totals"])
+
     def test_first_and_last_are_when_someone_was_there(self):
         # A night asleep made the day start at midnight.
         self.post([ev("sleep", T0 - 3600, T0 + 8 * 3600), ev("app", T0 + 8 * 3600, T0 + 9 * 3600, app="code"),

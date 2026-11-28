@@ -54,6 +54,7 @@ lists (the agents' installers, put there by hand) and, by default, the users fil
 """
 import argparse
 import base64
+import bisect
 import csv
 import fnmatch
 import hashlib
@@ -99,6 +100,7 @@ AWAY = ("sleep", "locked", "idle")  # time nobody was at the device, strongest f
 PRIVATE = "Private"  # what agents send for a private window's title and a private tab's page
 DEVICE_NAME = re.compile(r"[^\x00-\x1f\x7f]{1,64}")
 MERGE_GAP_S = 5  # pieces of the same thing this close are one stretch on the timeline
+LATE_AWAY_S = 600  # an away stretch received this much later than app time over it doesn't erase it
 TOP = 50
 RETAIN_DAYS = 400
 PRUNE_EVERY_S = 86400
@@ -414,13 +416,13 @@ class Store:
                    WHERE device=? ORDER BY ts_start DESC LIMIT 50""", (device,)).fetchall()
 
     def rows(self, device, since, until):
-        """(type, app, title, url, domain, start, end) of each event of [device] that reaches into
-        [since, until), earliest first. An event that began before [since] counts too: reads start
-        as far back as the device's longest event."""
+        """(type, app, title, url, domain, start, end, received) of each event of [device] that
+        reaches into [since, until), earliest first. An event that began before [since] counts too:
+        reads start as far back as the device's longest event."""
         with self.lock:
             low = since - self.spans.get(device, 0.0) - 1
             return self.db.execute(
-                """SELECT type, app, title, url, domain, ts_start, ts_end FROM events
+                """SELECT type, app, title, url, domain, ts_start, ts_end, created_at FROM events
                    WHERE device=? AND ts_start >= ? AND ts_start < ? AND ts_end >= ?
                    ORDER BY ts_start, id""", (device, low, until, since)).fetchall()
 
@@ -490,6 +492,45 @@ def away_layer(pieces):
     return out
 
 
+def without(start, end, cuts):
+    """[start, end) less every (a, b) in [cuts], as a list of what's left."""
+    out, at = [], start
+    for a, b in sorted(cuts):
+        if b <= at:
+            continue
+        if a >= end:
+            break
+        if a > at:
+            out.append((at, a))
+        at = max(at, b)
+    if at < end:
+        out.append((at, end))
+    return out
+
+
+def unerased(aways, active):
+    """[aways] (start, end, kind, received) less the app and page time in [active] (start, end,
+    received) that reached the hub more than LATE_AWAY_S before them. An agent dates idle back to the
+    last input, over time it sent a minute before, and one back from days offline sends its app and
+    sleep time together, so an away stretch normally wins. But the device's token sits in a file the
+    child can read, and one made-up "sleep" posted hours later wiped hours already shown."""
+    active = sorted(active)
+    starts = [a[0] for a in active]
+    longest = max((b - a for a, b, _ in active), default=0.0)
+    out = []
+    for start, end, kind, received in aways:
+        cuts = []
+        if received is not None:
+            i = bisect.bisect_left(starts, start - longest)
+            while i < len(active) and active[i][0] < end:
+                a, b, got = active[i]
+                if b > start and got is not None and got < received - LATE_AWAY_S:
+                    cuts.append((a, b))
+                i += 1
+        out.extend((x, y, kind) for x, y in (without(start, end, cuts) if cuts else [(start, end)]))
+    return out
+
+
 def add(table, key, seconds):
     table[key] = table.get(key, 0.0) + seconds
 
@@ -513,8 +554,9 @@ class Day:
         self.details = {}  # the titles or pages behind [want] = ("app"|"site"|"category", name)
         self.segments, self.web, self.marks = [], [], []
         self.first = self.last = None
-        apps, webs, aways = [], [], []
-        for kind, app, title, url, domain, start, end in rows:
+        apps, webs, aways, received = [], [], [], []
+        for kind, app, title, url, domain, start, end, *got in rows:
+            got = got[0] if got else None
             if end <= start:
                 if since <= start < until:
                     self.marks.append([round(start, 1), kind])
@@ -524,17 +566,19 @@ class Day:
                 continue
             if kind == "app":
                 apps.append((s, e, (app or "?", title or "")))
+                received.append((s, e, got))
             elif kind == "web":
                 # A private tab comes with no address: its time is the site "Private".
                 site = domain or (PRIVATE if title == PRIVATE and not url else "?")
                 webs.append((s, e, (site, title or "", url or "")))
+                received.append((s, e, got))
             elif kind in AWAY:
-                aways.append((s, e, kind))
+                aways.append((s, e, kind, got))
             else:
                 add(self.totals, kind, e - s)
         apps.sort(key=lambda p: p[0])
         webs.sort(key=lambda p: p[0])
-        self.sweep(one_layer(apps), one_layer(webs), away_layer(aways), category, want)
+        self.sweep(one_layer(apps), one_layer(webs), away_layer(unerased(aways, received)), category, want)
 
     def sweep(self, apps, webs, aways, category, want):
         cuts = sorted({t for layer in (apps, webs, aways) for p in layer for t in p[:2]})
