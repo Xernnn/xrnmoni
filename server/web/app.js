@@ -756,6 +756,14 @@ async function rulesView() {
     msg.textContent = "";
   };
   const draw = () => {
+    if (!isOwner) {
+      // A monitor watches: the rules are shown, not offered for changing.
+      box.replaceChildren(...(rules.length ? rules.map((r) => h("div", { class: "rule ro" },
+        h("span", { class: "kind", text: r.kind === "site" ? "Site" : "App" }),
+        h("span", { class: "n", text: r.pattern, title: r.pattern }),
+        h("span", { class: "c", text: r.category, title: r.category }))) : [h("div", { class: "none", text: "—" })]));
+      return;
+    }
     datalist.replaceChildren(...known().map((c) => h("option", { value: c })));
     box.replaceChildren(...rules.map((r, i) => h("div", { class: "rule" },
       h("select", { "aria-label": "Kind", onchange: (e) => { r.kind = e.target.value; dirty(); } },
@@ -799,6 +807,7 @@ async function rulesView() {
   const add = h("button", { type: "button", text: "Add", onclick: () => { rules.push({ kind: "app", pattern: "", category: "" }); dirty(); draw(); } });
 
   const uncategorised = (kind, rows) => rows.filter((r) => !r[2] && r[0] && r[0] !== "?").slice(0, 15).map(([name, secs]) => {
+    if (!isOwner) return h("div", { class: "uncat" }, h("span", { class: "n", text: name, title: name }), h("span", { class: "d", text: dur(secs) }));
     const input = h("input", { placeholder: "Category", list: "cats", "aria-label": `Category for ${name}` });
     return h("div", { class: "uncat" },
       h("span", { class: "n", text: name, title: name }), h("span", { class: "d", text: dur(secs) }), input,
@@ -817,7 +826,7 @@ async function rulesView() {
   const sites = uncategorised("site", merge(recent.devices.map((d) => d.sites)));
   return [
     h("section", { class: "card" }, h("div", { class: "list" }, h("h3", { text: "Rules" })), box, datalist,
-      h("div", { class: "actions" }, add, save, msg)),
+      isOwner ? h("div", { class: "actions" }, add, save, msg) : null),
     apps.length || sites.length ? h("section", { class: "card" },
       h("div", { class: "cols" },
         h("div", { class: "list" }, h("h3", { text: "Apps without one · 7 days" }), apps.length ? apps : h("div", { class: "none", text: "—" })),

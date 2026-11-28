@@ -800,6 +800,16 @@ class MonitorsTest(HubTest):
         self.assertEqual(403, self.add_monitor("eve", auth=("gran", self.GRAN))[0])
         self.assertEqual(403, self.call("DELETE", "/api/viewers/gran", auth=("gran", self.GRAN))[0])
 
+    def test_a_monitor_cant_change_the_category_rules(self):
+        # The People page promised a monitor changes nothing, but the rules took their PUT.
+        self.add_monitor()
+        rule = {"rules": [{"kind": "app", "pattern": "*", "category": "Homework"}]}
+        status, raw, _ = self.call("PUT", "/api/categories", rule, {"If-Match": "*"}, auth=("gran", self.GRAN))
+        self.assertEqual(403, status, raw)
+        self.assertEqual([], self.get("/api/categories")["rules"])
+        self.assertEqual(200, self.call("GET", "/api/categories", auth=("gran", self.GRAN))[0])
+        self.assertEqual(200, self.call("PUT", "/api/categories", rule, {"If-Match": "*"})[0])
+
     def test_the_people_list_names_the_owner_and_each_monitor(self):
         self.add_monitor("gran")
         people = self.get("/api/viewers")
