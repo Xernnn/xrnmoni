@@ -281,6 +281,44 @@ def elapsed_seconds():
         return time.time()
 
 
+def _modern_standby(api):
+    """True on a Modern Standby (S0ix, "AoAc") machine, None when Windows won't say."""
+    try:
+        return api.modern_standby()
+    except Exception as e:
+        _warn_once("power capabilities", e)
+        return None
+
+
+def awake_seconds():
+    """Seconds the machine has been awake (QueryUnbiasedInterruptTime: sleep and hibernation
+    left out). With elapsed_seconds the agent tells the agent being paused (both moved) from
+    a suspend (only the elapsed one did). None on Modern Standby machines, or when Windows
+    won't say: there Windows itself pauses desktop programs while the screen is off and this
+    clock runs on, and a lid closed must not look like the agent being stopped."""
+    try:
+        api = _get_api()
+    except Exception as e:
+        _warn_once("Win32 API", e)
+        return None
+    if _modern_standby(api) is not False:
+        return None
+    try:
+        return api.unbiased_ticks() / 1e7
+    except Exception as e:
+        _warn_once("unbiased interrupt time", e)
+        return None
+
+
+_stop_reason = None
+
+
+def stop_reason(signum=None):
+    """Why the agent was asked to stop: "system" when Windows ends the session (logoff,
+    shutdown), "stopped" for anything else (windows\\stop.ps1, taskkill, a closed console)."""
+    return _stop_reason or "stopped"
+
+
 def is_locked():
     """True when the session is locked (or switched away from), False when it is in use,
     None when Windows can't tell us."""
@@ -309,7 +347,9 @@ def _interrupt_main(reason):
     """Stop the agent the way Ctrl-C or SIGTERM would: its own handler (SIGTERM if it
     installed one, else KeyboardInterrupt) runs in the main thread and writes what it has.
     Windows sends no signals to a windowed process, so this is the only way to reach it."""
+    global _stop_reason
     log.info("stopping: %s", reason)
+    _stop_reason = "system" if reason == "session end" else "stopped"
     sig = signal.SIGTERM if callable(signal.getsignal(signal.SIGTERM)) else signal.SIGINT
     try:
         _thread.interrupt_main(sig)
@@ -480,6 +520,12 @@ class _Win32:
         proto(u.TranslateMessage, w.BOOL, ctypes.POINTER(w.MSG))
         proto(u.DispatchMessageW, LRESULT, ctypes.POINTER(w.MSG))
         proto(k.GetTickCount, w.DWORD)
+        proto(k.QueryUnbiasedInterruptTime, w.BOOL, ctypes.POINTER(ctypes.c_uint64))
+        try:  # optional: without it the agent just can't tell a pause from a suspend
+            self.powrprof = ctypes.WinDLL("powrprof", use_last_error=True)
+            proto(self.powrprof.GetPwrCapabilities, w.BOOLEAN, ctypes.c_void_p)
+        except (OSError, AttributeError):
+            self.powrprof = None
         proto(k.GetTickCount64, ctypes.c_uint64)
         proto(k.OpenProcess, w.HANDLE, w.DWORD, w.BOOL, w.DWORD)
         proto(k.CloseHandle, w.BOOL, w.HANDLE)
@@ -625,6 +671,23 @@ class _Win32:
 
     def tick_count64(self):
         return self.kernel32.GetTickCount64()   # ms since boot, sleep included; never wraps
+
+    def unbiased_ticks(self):
+        """100 ns units since boot, sleep and hibernation left out."""
+        t = ctypes.c_uint64()
+        if not self.kernel32.QueryUnbiasedInterruptTime(ctypes.byref(t)):
+            raise self._error()
+        return t.value
+
+    def modern_standby(self):
+        """SYSTEM_POWER_CAPABILITIES.AoAc: the BOOLEAN at byte 20 of the structure (76 bytes;
+        read into a larger buffer)."""
+        if self.powrprof is None:
+            raise OSError("powrprof.dll not loaded")
+        buf = (ctypes.c_ubyte * 128)()
+        if not self.powrprof.GetPwrCapabilities(buf):
+            raise self._error()
+        return bool(buf[20])
 
     def session_locked(self):
         buf, size = ctypes.c_void_p(), self.w.DWORD()

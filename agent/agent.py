@@ -157,6 +157,8 @@ class Spool:
         self._db.execute(
             "CREATE TABLE IF NOT EXISTS outbox ("
             " seq INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, event TEXT NOT NULL)")
+        # what the agent was doing at its last tick, and whether it stopped cleanly
+        self._db.execute("CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT)")
 
     def add(self, events, now=None):
         # the age cap counts from here: how long an event has waited, not how old it is
@@ -192,6 +194,19 @@ class Spool:
     def __len__(self):
         with self._lock:
             return self._db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0]
+
+    def get_state(self, key):
+        with self._lock:
+            row = self._db.execute("SELECT value FROM state WHERE key = ?", (key,)).fetchone()
+        try:
+            return json.loads(row[0]) if row else None
+        except ValueError:
+            return None
+
+    def set_state(self, key, value):
+        with self._lock:
+            self._db.execute("INSERT OR REPLACE INTO state (key, value) VALUES (?, ?)",
+                             (key, json.dumps(value)))
 
     def close(self):
         with self._lock:
@@ -563,6 +578,63 @@ def elapsed_clock(platform=backend):
     return time.time()
 
 
+def awake_clock(platform=backend):
+    """Seconds that stop while the machine is suspended (and stay put when the clock is
+    set), or None where that can't be trusted. With elapsed_clock it tells a suspend (only
+    the elapsed clock moved) from the agent being paused or starved while the machine was
+    awake (both moved). Windows: QueryUnbiasedInterruptTime, but not on Modern Standby
+    machines, where Windows pauses desktop programs while the clock runs on (the backend's
+    awake_seconds says None there). Linux: CLOCK_MONOTONIC."""
+    ticks = getattr(platform, "awake_seconds", None)
+    if ticks:
+        return ticks()
+    if hasattr(time, "CLOCK_BOOTTIME"):
+        return time.monotonic()
+    return None
+
+
+def same_boot(saved, boot_id, boot_at):
+    """Whether a saved tick is from the boot running now: the kernel's boot id where there
+    is one, else the boot time (the clock minus the elapsed clock) to within a minute."""
+    if saved.get("boot_id") and boot_id:
+        return saved["boot_id"] == boot_id
+    at = saved.get("boot_at")
+    return _number(at) and abs(at - boot_at) < 60
+
+
+def stopped_events(start, end, why):
+    """`stopped` intervals (the device on, the agent not recording) in CHUNK pieces."""
+    return [{"id": new_id(), "type": "stopped", "app": "agent", "title": why,
+             "ts_start": a, "ts_end": b, "duration": b - a} for a, b in pieces(start, end)]
+
+
+def recover(saved, now, boot_id, boot_at, limit):
+    """What to send at start for the time since the last run, from its saved last tick:
+
+    - the open interval's unsent part, up to that tick, when it didn't stop cleanly (a crash
+      or End task lost it; it was what the machine was doing);
+    - in the same boot, a `stopped` interval from that tick to now: "ended" when it didn't
+      stop cleanly, "stopped" when it was stopped by hand (a logoff or shutdown, "system",
+      is no gap: nobody was there);
+    - in another boot, nothing more: the machine went off, and its boot says when it came back.
+    """
+    if not isinstance(saved, dict) or not _number(saved.get("wall")) or saved["wall"] > now:
+        return []
+    out = []
+    wall, clean = saved["wall"], saved.get("clean")
+    part = saved.get("open")
+    if clean is None and isinstance(part, dict) and _number(part.get("start")) \
+            and part.get("type") in ("app", "idle", "locked") and part["start"] < wall:
+        for a, b in pieces(part["start"], wall):
+            e = {"id": new_id(), "type": part["type"], "ts_start": a, "ts_end": b, "duration": b - a}
+            if part["type"] == "app":
+                e["app"], e["title"] = part.get("app"), part.get("title")
+            out.append(e)
+    if same_boot(saved, boot_id, boot_at) and now - wall > limit and clean != "system":
+        out += stopped_events(wall, now, "ended" if clean is None else "stopped")
+    return out
+
+
 class Tracker:
     """Samples the foreground window, idle time, lock and sleep and turns them into
     intervals: app, idle, locked, sleep.
@@ -573,9 +645,10 @@ class Tracker:
 
     If the loop wakes to find more wall time gone than it slept (poll_interval + 10 s),
     the machine was suspended or the agent stopped: the open interval ends where it was
-    last seen and the gap is recorded as "sleep", instead of counting it as app time.
-    A jump of the wall clock alone (the time was set) ends the interval the same way
-    without inventing a sleep.
+    last seen and the gap is recorded as "sleep", instead of counting it as app time, or as
+    "stopped" ("paused") when the awake clock ran through it too (the machine was on, the
+    agent wasn't running). A jump of the wall clock alone (the time was set) ends the
+    interval the same way without inventing either.
 
     Watching counts as input: while the browser in front plays sound (the extension's
     `audible` reports, note_audible) or the window in front covers its whole monitor (a
@@ -583,15 +656,18 @@ class Tracker:
     afk_threshold seconds is not idle. Idle then starts afk_threshold after the watching
     ended, as if that had been the last input."""
 
-    def __init__(self, cfg, put_many, backend, now=time.time, clock=None):
+    def __init__(self, cfg, put_many, backend, now=time.time, clock=None, awake=None,
+                 on_tick=None):
         self.cfg = cfg
         self.put_many = put_many
         self.backend = backend
         self.now = now
         self.clock = clock or (lambda: elapsed_clock(backend))
+        self.awake = awake or (lambda: awake_clock(backend))
+        self.on_tick = on_tick   # (now, elapsed, open part or None) after every tick
         # the open interval; "start" is where its unsent part begins
         self.cur = None  # {"type", "app", "title", "start"}
-        self.last = None  # (wall, elapsed) at the previous tick
+        self.last = None  # (wall, elapsed, awake) at the previous tick
         self.wake = threading.Event()
         self._away = []   # closed (start, end) idle/locked/sleep periods, last day
         self._lock = threading.Lock()
@@ -643,17 +719,20 @@ class Tracker:
                 periods.append((self.cur["since"], math.inf))
         return periods
 
-    def _check_gap(self, now, elapsed):
+    def _check_gap(self, now, elapsed, awake):
         if self.last is None:
             return
-        last_wall, last_elapsed = self.last
+        last_wall, last_elapsed, last_awake = self.last
         limit = self.cfg.poll_interval + 10
         if self.cur and self.cur["type"] == "sleep":
             return  # logind said we were going to sleep; that interval covers the gap
         if now - last_wall > limit and elapsed - last_elapsed > limit:
             self._close(last_wall)
-            self._open("sleep", last_wall)
-            self._close(now)
+            if awake is not None and last_awake is not None and awake - last_awake > limit:
+                self.put_many(stopped_events(last_wall, now, "paused"))
+            else:
+                self._open("sleep", last_wall)
+                self._close(now)
         elif now - last_wall > limit or now < last_wall:
             self._close(last_wall)
 
@@ -695,8 +774,12 @@ class Tracker:
     def tick(self):
         now = self.now()
         elapsed = self.clock()
-        self._check_gap(now, elapsed)
-        self.last = (now, elapsed)
+        try:
+            awake = self.awake()
+        except Exception:
+            awake = None
+        self._check_gap(now, elapsed, awake)
+        self.last = (now, elapsed, awake)
         cur, want = self.cur, self._want(now)
         if want is None:
             self._close(now)
@@ -711,6 +794,9 @@ class Tracker:
             end = cur["start"] + (now - cur["start"]) // CHUNK * CHUNK
             self._emit(cur, end)
             cur["start"] = end
+        if self.on_tick:
+            part = {k: cur[k] for k in ("type", "app", "title", "start")} if cur else None
+            self.on_tick(now, elapsed, part)
 
     def close(self):
         self._close(self.now())
@@ -731,20 +817,67 @@ def describe_backend(platform):
     return describe() if describe else platform.NAME
 
 
+def stop_reason(platform, signum):
+    """Why the agent is stopping, for its shutdown event and the next start: "system" when
+    the session or the machine is ending, else "stopped" (by hand: the stop script, a
+    service stop, Ctrl-C). The backend may know better (Windows' session-end message)."""
+    fn = getattr(platform, "stop_reason", None)
+    try:
+        why = fn(signum) if fn else None
+    except Exception:
+        why = None
+    return why if why in ("system", "stopped") else "stopped"
+
+
+class TickState:
+    """The agent's last tick in the spool (every tick, so a kill loses at most that much),
+    and how it stopped. The next start reads it back (recover)."""
+
+    KEY = "last_tick"
+
+    def __init__(self, spool, boot_id, boot_at):
+        self.spool, self.boot_id, self.boot_at = spool, boot_id, boot_at
+
+    def saved(self):
+        return self.spool.get_state(self.KEY)
+
+    def tick(self, now, elapsed, part, clean=None):
+        self.spool.set_state(self.KEY, {"wall": now, "boot_id": self.boot_id,
+                                        "boot_at": self.boot_at, "open": part, "clean": clean})
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default=os.path.join(os.path.dirname(__file__), "config.toml"))
     args = ap.parse_args()
     cfg = Config(args.config)
 
-    sender = Sender(cfg, Spool(cfg.spool_path, cfg.spool_max_rows, cfg.spool_max_days))
+    spool = Spool(cfg.spool_path, cfg.spool_max_rows, cfg.spool_max_days)
+    sender = Sender(cfg, spool)
     sender.start()
 
     # report real boot time once
     boot_id = getattr(backend, "boot_id", lambda: None)()
     sender.put(boot_event(cfg.device, getattr(backend, "boot_time", psutil.boot_time)(), boot_id))
 
-    tracker = Tracker(cfg, sender.put_many, backend)
+    # the time since the last run: what a crash lost, and a gap while this boot went on
+    start = time.time()
+    state = TickState(spool, boot_id, start - elapsed_clock(backend))
+    try:
+        missed = recover(state.saved(), start, boot_id, state.boot_at, cfg.poll_interval + 10)
+    except Exception as e:
+        missed = []
+        log(f"[agent] last run's state unreadable: {e!r}")
+    if missed:
+        sender.put_many(missed)
+        gap = [e for e in missed if e["type"] == "stopped"]
+        if gap:
+            log(f"[agent] not running for {gap[-1]['ts_end'] - gap[0]['ts_start']:.0f} s "
+                f"before this start ({gap[0]['title']})")
+    state.tick(start, None, None)
+
+    tracker = Tracker(cfg, sender.put_many, backend,
+                      on_tick=lambda now, elapsed, part: state.tick(now, elapsed, part))
     bridge = BrowserBridge(cfg, sender, tracker)
     threading.Thread(target=bridge.serve_forever, daemon=True).start()
     if not cfg.bridge_secret:
@@ -755,7 +888,10 @@ def main():
     if configure:  # Linux: idle threshold for the Wayland notification, wake-ups on changes
         configure(afk_threshold=cfg.afk_threshold, on_change=tracker.wake.set)
 
+    signals = []
+
     def on_signal(signum, frame):
+        signals.append(signum)
         stop.set()
         tracker.wake.set()
 
@@ -773,8 +909,16 @@ def main():
     try:
         tracker.run(stop)
     finally:
-        tracker.close()
-        sender.put({"type": "shutdown", "ts_start": time.time()})
+        tracker.close()   # the open interval is in the spool now, so it isn't saved again
+        end = time.time()
+        why = None
+        if stop.is_set():   # a stop, not a crash: say why, so the next start knows
+            why = stop_reason(backend, signals[0] if signals else None)
+            sender.put({"type": "shutdown", "title": why, "ts_start": end})
+        try:
+            state.tick(end, None, None, clean=why)
+        except Exception as e:
+            log(f"[agent] could not save the stop: {e!r}")
         sender.stop()
 
 

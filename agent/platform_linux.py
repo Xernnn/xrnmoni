@@ -737,6 +737,29 @@ def sleep_started():
     return watcher.sleep_since if watcher else None
 
 
+def _systemctl(*args):
+    try:
+        out = subprocess.run(["systemctl", *args], capture_output=True, text=True, timeout=2)
+        return out.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def stop_reason(signum=None, systemctl=_systemctl):
+    """Why a SIGTERM came: "system" while the machine shuts down or the graphical session
+    ends (the unit is PartOf graphical-session.target), else "stopped" (systemctl --user
+    stop, kill). Ctrl-C and a closed terminal are "stopped"."""
+    import signal as _signal
+    if signum != _signal.SIGTERM:
+        return "stopped"
+    if systemctl("is-system-running") == "stopping":
+        return "system"
+    session = systemctl("--user", "is-active", "graphical-session.target")
+    if session is not None and session != "active":
+        return "system"
+    return "stopped"
+
+
 def boot_id(path="/proc/sys/kernel/random/boot_id"):
     """The kernel's name for this boot: the same on every read until the next boot, which the
     boot time isn't quite. None if it can't be read."""
