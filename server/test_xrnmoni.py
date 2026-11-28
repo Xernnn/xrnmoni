@@ -9,6 +9,7 @@ import http.client
 import importlib.util
 import io
 import json
+import math
 import os
 import socket
 import sqlite3
@@ -59,6 +60,7 @@ class HubTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)  # last: on Windows a folder with an open database can't go
         self.data = self.tmp.name
+        self.addCleanup(self.assert_nothing_open)  # just before: so a test that leaves one fails here too
         self.users = os.path.join(self.data, "users")
         with open(self.users, "w") as f:
             for name, pw in (("alex", RIGHT), ("guest", GUEST)):
@@ -79,7 +81,23 @@ class HubTest(unittest.TestCase):
     def tearDown(self):
         self.httpd.shutdown()
         self.httpd.server_close()
-        self.app.store.db.close()
+        self.app.close()
+
+    def assert_nothing_open(self):
+        """Every database a test opened is closed again. Windows can't delete a folder holding an
+        open file, so one left to the garbage collector failed only on Windows CI; /proc shows it
+        here too."""
+        if not os.path.isdir("/proc/self/fd"):
+            return
+        held = []
+        for fd in os.listdir("/proc/self/fd"):
+            try:
+                target = os.readlink(f"/proc/self/fd/{fd}")
+            except OSError:
+                continue
+            if target.startswith(self.data + os.sep):
+                held.append(target)
+        self.assertEqual([], held, "still open at the end of the test")
 
     def call(self, method, path, body=None, headers=None, auth=("alex", RIGHT), raw=False):
         data = body if raw else (json.dumps(body).encode() if body is not None else None)
@@ -97,8 +115,10 @@ class HubTest(unittest.TestCase):
             with e:
                 return e.code, e.read(), e.headers
 
-    def post(self, events, token=None, device="laptop", os_name="linux", headers=None):
+    def post(self, events, token=None, device="laptop", os_name="linux", headers=None, version=None):
         body = {"device": device, "os": os_name, "events": events}
+        if version is not None:
+            body["version"] = version
         status, raw, _ = self.call("POST", "/api/events", body, headers, auth="Bearer " + (token or self.token))
         return status, (json.loads(raw) if raw.startswith(b"{") else raw)
 
@@ -345,6 +365,21 @@ class StorageTest(HubTest):
         store.insert("pc", None, [srv.clean_event(ev("app", T0 + 900, T0 + 960, app="x"), time.time())], time.time())
         self.assertEqual(5, len(store.rows("pc", T0 - 3600, T0 + 3600)))
 
+    def test_a_hub_from_before_statuses_finds_them_in_its_events(self):
+        folder = os.path.join(self.data, "v2")
+        os.makedirs(folder)
+        store = srv.Store(os.path.join(folder, "xrnmoni.db"))
+        store.insert("pc", "windows", [srv.clean_event(ev("status", T0, app="extension", title="no posts"), time.time())], time.time())
+        with store.lock, store.db:  # as the last hub left it: no versions, no statuses table
+            store.db.execute("ALTER TABLE devices DROP COLUMN version")
+            store.db.execute("DROP TABLE statuses")
+            store.db.execute("PRAGMA user_version=2")
+        store.db.close()
+        store = srv.Store(os.path.join(folder, "xrnmoni.db"))
+        self.addCleanup(store.db.close)
+        self.assertEqual([{"part": "extension", "state": "no posts", "ts": T0}], store.statuses("pc"))
+        self.assertIsNone(store.devices()[0]["version"])
+
     def test_an_event_that_began_the_day_before_is_found(self):
         self.post([ev("sleep", T0 - 5 * 3600, T0 + 3600), ev("app", T0 + 3600, T0 + 3700, app="code")])
         self.assertEqual(["sleep", "app"], [r[0] for r in self.app.store.rows("laptop", T0, T0 + 86400)])
@@ -525,8 +560,68 @@ class LoginTest(HubTest):
                 self.assertEqual(401, self.call("GET", "/api/devices", auth=("alex", wrong))[0])
             status, _, headers = self.call("GET", "/api/devices")
             self.assertEqual(429, status)
-            self.assertEqual(str(srv.FAIL_WINDOW_S), headers["Retry-After"])
-            self.assertEqual(429, self.post([])[0])  # and its agent, until the window passes
+            self.assertLessEqual(int(headers["Retry-After"]), srv.FAIL_WINDOW_S)
+            self.assertGreater(int(headers["Retry-After"]), srv.FAIL_WINDOW_S - 60)
+
+    def lock_alex(self, addr="203.0.113.90"):
+        for n in range(srv.FAIL_LIMIT):
+            self.assertEqual(401, self.guess(addr, n))
+        self.assertEqual(429, self.guess(addr, 99))
+
+    def test_a_childs_wrong_passwords_dont_stop_the_devices_posting(self):
+        # Every device at home shares the home's one public address behind the proxy. Ten wrong
+        # passwords typed on the sign-in page there used to turn away every device's right token too,
+        # for as long as someone kept typing.
+        addr = "203.0.113.90"
+        self.lock_alex(addr)
+        status, raw, _ = self.call("POST", "/api/events", {"device": "laptop", "events": []},
+                                   auth="Bearer " + self.token, headers={"X-Forwarded-For": addr})
+        self.assertEqual(200, status, raw)
+
+    def test_wrong_passwords_for_one_name_dont_lock_out_another(self):
+        self.app.viewers.add("guest")
+        addr = "203.0.113.91"
+        self.lock_alex(addr)
+        self.assertEqual(200, self.call("GET", "/api/devices", auth=("guest", GUEST),
+                                        headers={"X-Forwarded-For": addr})[0])
+        self.assertEqual(200, self.call("GET", "/api/devices", headers={"X-Forwarded-For": "203.0.113.92"})[0])
+
+    def test_wrong_tokens_dont_lock_out_the_parents(self):
+        addr = "203.0.113.93"
+        for n in range(srv.FAIL_LIMIT + 2):
+            made_up = f"xrnmoni_{n:08x}_{'A' * 43}"
+            self.assertIn(self.call("POST", "/api/events", {"events": []}, auth="Bearer " + made_up,
+                                    headers={"X-Forwarded-For": addr})[0], (401, 429))
+        self.assertEqual(429, self.call("POST", "/api/events", {"events": []}, auth="Bearer xrnmoni_ffffffff_" + "B" * 43,
+                                        headers={"X-Forwarded-For": addr})[0])
+        self.assertEqual(200, self.call("GET", "/api/devices", headers={"X-Forwarded-For": addr})[0])
+
+    def test_one_address_trying_many_names_meets_the_address_limit(self):
+        addr = "203.0.113.94"
+        with unittest.mock.patch.object(srv, "FAIL_LIMIT", 2), unittest.mock.patch.object(srv, "ADDRESS_FAIL_LIMIT", 5):
+            for n in range(5):
+                self.assertEqual(401, self.guess(addr, n, user=f"name{n}"))
+            self.assertEqual(429, self.guess(addr, 9, user="name9"))
+            self.assertEqual(429, self.guess(addr, 9, user="alex"))
+            # ...but it is a limit on guessing, not on devices.
+            self.assertEqual(200, self.post([], headers={"X-Forwarded-For": addr})[0])
+
+    def test_a_signed_in_browser_keeps_working_while_its_name_is_locked(self):
+        addr = "203.0.113.95"
+        status, raw, h = self.call("POST", "/api/session", headers={"X-Xrn-Client": "xrnmoni", "X-Forwarded-For": addr})
+        self.assertEqual(200, status, raw)
+        cookie = h["Set-Cookie"].split(";")[0]
+        self.lock_alex(addr)
+        self.assertEqual(200, self.call("GET", "/api/devices", auth=None,
+                                        headers={"Cookie": cookie, "X-Xrn-Client": "xrnmoni", "X-Forwarded-For": addr})[0])
+
+    def test_a_run_out_cookie_is_asked_to_sign_in_not_told_to_wait(self):
+        # The page took the 429 for "Server unreachable" and never offered the sign-in again.
+        addr = "203.0.113.96"
+        self.lock_alex(addr)
+        status = self.call("GET", "/api/devices", auth=None,
+                           headers={"Cookie": "xrnmoni_session=x.1.y", "X-Xrn-Client": "xrnmoni", "X-Forwarded-For": addr})[0]
+        self.assertEqual(401, status)
 
     def test_guesses_sent_all_at_once_are_counted_before_they_are_checked(self):
         real, checked, answers = self.app.login.check_basic, [], []
@@ -595,7 +690,7 @@ class LoginTest(HubTest):
 
 
 class SessionTest(HubTest):
-    """The dashboard signs in once with the password and then carries the xrn_session cookie."""
+    """The dashboard signs in once with the password and then carries the xrnmoni_session cookie."""
 
     def sign_in(self, user="alex", password=RIGHT, headers=None):
         status, body, h = self.call("POST", "/api/session", auth=(user, password),
@@ -610,7 +705,7 @@ class SessionTest(HubTest):
     def test_a_session_is_made_only_from_the_password(self):
         status, cookie, h = self.sign_in()
         self.assertEqual(200, status)
-        self.assertTrue(cookie.startswith("xrn_session="))
+        self.assertTrue(cookie.startswith("xrnmoni_session="))
         for part in ("HttpOnly", "Secure", "SameSite=Strict", "Path=/", f"Max-Age={srv.SESSION_S}"):
             self.assertIn(part, h["Set-Cookie"])
         self.assertEqual(200, self.read_with(cookie)[0])
@@ -648,7 +743,21 @@ class SessionTest(HubTest):
         other.end_session(cookie)
         self.assertEqual(401, self.read_with(cookie)[0])
         made_there = other.make_session("alex")
-        self.assertEqual(200, self.read_with(f"xrn_session={made_there}")[0])
+        self.assertEqual(200, self.read_with(f"xrnmoni_session={made_there}")[0])
+
+    def test_its_cookie_has_a_name_of_its_own(self):
+        # The other xrn services on the same address keep their sign-in in xrn_session at Path=/.
+        # Signed with xrnmoni's own key under that name, signing in here signed the browser out of
+        # them (and theirs out of here), and signing out here emptied theirs.
+        _, cookie, _ = self.sign_in()
+        value = cookie.partition("=")[2]
+        self.assertEqual(401, self.read_with(f"xrn_session={value}")[0])
+        self.assertEqual(200, self.read_with(f"xrn_session=from-another-service; {cookie}")[0])
+        status, _, h = self.call("DELETE", "/api/session", auth=None,
+                                 headers={"Cookie": f"xrn_session=from-another-service; {cookie}", "X-Xrn-Client": "xrnmoni"})
+        self.assertEqual(200, status)
+        self.assertTrue(h["Set-Cookie"].startswith("xrnmoni_session=;"), h["Set-Cookie"])
+        self.assertNotIn("xrn_session", h["Set-Cookie"])
 
     def test_a_new_password_ends_every_session(self):
         import bcrypt
@@ -664,18 +773,18 @@ class SessionTest(HubTest):
     def test_a_cookie_made_up_or_run_out_signs_no_one_in(self):
         _, cookie, _ = self.sign_in()
         who, expires, mac = cookie.partition("=")[2].split(".")
-        for bad in (f"{who}.{expires}.{'0' * 64}", f"{who}.{int(expires) + 1}.{mac}", "xrn_session=", "garbage",
+        for bad in (f"{who}.{expires}.{'0' * 64}", f"{who}.{int(expires) + 1}.{mac}", "xrnmoni_session=", "garbage",
                     f"{base64.urlsafe_b64encode(b'guest').decode().rstrip('=')}.{expires}.{mac}"):
-            self.assertEqual(401, self.read_with(bad if bad.startswith("xrn") else f"xrn_session={bad}")[0], bad)
+            self.assertEqual(401, self.read_with(bad if bad.startswith("xrn") else f"xrnmoni_session={bad}")[0], bad)
         body = f"{who}.{int(time.time()) - 1}"
         old = f"{body}.{self.app.login.session_mac(body, self.app.login.password_tag('alex'))}"
-        self.assertEqual(401, self.read_with(f"xrn_session={old}")[0])
+        self.assertEqual(401, self.read_with(f"xrnmoni_session={old}")[0])
 
     def test_someone_who_cant_see_the_dashboard_gets_no_session(self):
         status, cookie, _ = self.sign_in("guest", GUEST)
         self.assertEqual((403, ""), (status, cookie))
         guest = srv.Login(self.users).make_session("guest")  # from another service on the same address
-        self.assertEqual(403, self.read_with(f"xrn_session={guest}")[0])
+        self.assertEqual(403, self.read_with(f"xrnmoni_session={guest}")[0])
 
     def test_a_sign_in_from_another_sites_page_is_refused(self):
         self.assertEqual(403, self.sign_in(headers={"Sec-Fetch-Site": "cross-site"})[0])
@@ -723,6 +832,16 @@ class MonitorsTest(HubTest):
         self.assertEqual(403, self.add_monitor("eve", auth=("gran", self.GRAN))[0])
         self.assertEqual(403, self.call("DELETE", "/api/viewers/gran", auth=("gran", self.GRAN))[0])
 
+    def test_a_monitor_cant_change_the_category_rules(self):
+        # The People page promised a monitor changes nothing, but the rules took their PUT.
+        self.add_monitor()
+        rule = {"rules": [{"kind": "app", "pattern": "*", "category": "Homework"}]}
+        status, raw, _ = self.call("PUT", "/api/categories", rule, {"If-Match": "*"}, auth=("gran", self.GRAN))
+        self.assertEqual(403, status, raw)
+        self.assertEqual([], self.get("/api/categories")["rules"])
+        self.assertEqual(200, self.call("GET", "/api/categories", auth=("gran", self.GRAN))[0])
+        self.assertEqual(200, self.call("PUT", "/api/categories", rule, {"If-Match": "*"})[0])
+
     def test_the_people_list_names_the_owner_and_each_monitor(self):
         self.add_monitor("gran")
         people = self.get("/api/viewers")
@@ -748,7 +867,7 @@ class MonitorsTest(HubTest):
         again = srv.App(self.data, self.users)
         self.assertTrue(again.is_viewer("gran"))
         self.assertFalse(again.is_viewer("guest"))
-        again.store.db.close()
+        again.close()
 
     def test_the_owner_account_is_protected(self):
         self.assertEqual(400, self.add_monitor("alex")[0])          # can't re-add the owner as a monitor
@@ -759,7 +878,9 @@ class MonitorsTest(HubTest):
         self.assertEqual(400, self.add_monitor("has space", "longenough")[0])
         self.assertEqual(400, self.add_monitor("gran", "short")[0])
         self.assertEqual(400, self.call("POST", "/api/viewers", {"name": "gran"}, auth=("alex", RIGHT))[0])
-        self.assertEqual([], srv.App(self.data, self.users).monitors.read())
+        again = srv.App(self.data, self.users)
+        self.addCleanup(again.close)
+        self.assertEqual([], again.monitors.read())
 
     def test_another_site_cant_add_a_monitor(self):
         status, _ = self.add_monitor("eve", headers={"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"})
@@ -846,6 +967,23 @@ class DeviceTokenTest(HubTest):
         self.assertEqual(403, status)
         self.assertEqual(2, len(self.app.tokens.read()))
 
+    def test_a_post_is_answered_with_the_hubs_time(self):
+        # The phone compares its own clock with this Date to see the clock was changed on it.
+        status, _, headers = self.call("POST", "/api/events", {"events": []}, auth="Bearer " + self.token)
+        self.assertEqual(200, status)
+        from email.utils import parsedate_to_datetime
+        self.assertAlmostEqual(time.time(), parsedate_to_datetime(headers["Date"]).timestamp(), delta=5)
+
+    def test_an_empty_post_says_whether_a_token_is_right(self):
+        # What an installer or a phone's setup screen sends to say "token accepted" or "refused".
+        status, doc = self.post([], device="anything")
+        self.assertEqual(200, status, doc)
+        self.assertEqual((True, 0), (doc["ok"], doc["inserted"]))
+        self.assertIn("laptop", [d["device"] for d in self.get("/api/devices")["devices"]])
+        self.assertEqual(401, self.post([], token="xrnmoni_00000000_" + "A" * 43)[0])
+        self.app.tokens.revoke(self.pc_token[8:16])
+        self.assertEqual(401, self.post([], token=self.pc_token)[0])
+
     def test_a_revoked_token_posts_nothing_more(self):
         laptop_id = self.token[8:16]
         self.assertEqual(200, self.call("DELETE", f"/api/tokens/{laptop_id}")[0])
@@ -867,6 +1005,35 @@ class DeviceTokenTest(HubTest):
         for t in threads:
             t.join()
         self.assertEqual(set(made), {t["id"] for t in self.app.tokens.read()} - {self.token[8:16], self.pc_token[8:16]})
+
+
+class RemoveDeviceTest(HubTest):
+    """The parents try xrnmoni on their own devices first, then remove those before the child's."""
+
+    def test_the_owner_removes_a_device_its_tokens_and_everything_it_sent(self):
+        self.post([ev("app", T0, T0 + 600, app="code"), ev("status", T0, app="extension", title="no posts")], version="1.2.0")
+        self.post([ev("app", T0, T0 + 60, app="game.exe")], token=self.pc_token)
+        status, raw, _ = self.call("DELETE", "/api/devices/laptop")
+        self.assertEqual(200, status, raw)
+        self.assertEqual(["pc"], [d["device"] for d in self.get("/api/devices")["devices"]])
+        self.assertEqual([("pc",)], self.rows("SELECT DISTINCT device FROM events"))
+        self.assertEqual([], self.app.store.statuses("laptop"))
+        self.assertEqual(["pc"], [t["device"] for t in self.get("/api/tokens")["tokens"]])
+        self.assertEqual(401, self.post([])[0])
+        self.assertEqual(404, self.call("DELETE", "/api/devices/laptop")[0])
+
+    def test_a_name_with_spaces_is_found(self):
+        token = self.app.tokens.add("Sam's laptop")
+        self.post([ev("app", T0, T0 + 60, app="code")], token=token)
+        self.assertEqual(200, self.call("DELETE", "/api/devices/Sam%27s%20laptop")[0])
+        self.assertNotIn("Sam's laptop", [d["device"] for d in self.get("/api/devices")["devices"]])
+
+    def test_only_the_owner_removes_one(self):
+        self.post([ev("app", T0, T0 + 60, app="code")])
+        self.app.viewers.add("guest")
+        self.assertEqual(403, self.call("DELETE", "/api/devices/laptop", auth=("guest", GUEST))[0])
+        self.assertEqual(403, self.call("DELETE", "/api/devices/laptop", headers={"Sec-Fetch-Site": "cross-site"})[0])
+        self.assertEqual(["laptop"], [d["device"] for d in self.get("/api/devices")["devices"]])
 
 
 class DownloadsTest(HubTest):
@@ -987,6 +1154,30 @@ class DayTest(HubTest):
         self.assertEqual({"app": 300, "web": 300, "locked": 300}, laptop["totals"])
         self.assertEqual(300, laptop["active"])
 
+    def stored(self, events, at):
+        """[events] as if they had reached the hub at [at]."""
+        self.app.store.insert("laptop", "windows", [srv.clean_event(e, at) for e in events], at)
+
+    def test_an_away_stretch_sent_long_after_cant_erase_what_was_shown(self):
+        # The device's token is in a file the child can read. Two hours of a game already on the
+        # dashboard, then one "sleep" over them posted two hours later: Active fell to nothing.
+        self.stored([ev("app", T0 + i * 60, T0 + (i + 1) * 60, app="game.exe") for i in range(120)], T0 + 7200)
+        self.stored([ev("sleep", T0, T0 + 7200)], T0 + 4 * 3600)
+        laptop = self.day()["laptop"]
+        self.assertEqual(7200, laptop["active"])
+        self.assertEqual([["game.exe", 7200, None]], laptop["apps"])
+        self.assertNotIn("sleep", laptop["totals"])
+
+    def test_an_away_stretch_that_comes_with_the_app_time_still_wins(self):
+        # An agent dates idle back to the last input, over app time it posted a minute before, and
+        # one back from days offline sends its app and sleep time together.
+        self.stored([ev("app", T0, T0 + 600, app="zen")], T0 + 600)
+        self.stored([ev("idle", T0 + 300, T0 + 900)], T0 + 900)
+        self.stored([ev("app", T0 + 3600, T0 + 4200, app="zen"), ev("sleep", T0 + 3900, T0 + 4200)], T0 + 9 * 3600)
+        laptop = self.day()["laptop"]
+        self.assertEqual(600, laptop["active"])
+        self.assertEqual({"app": 600, "idle": 600, "sleep": 300}, laptop["totals"])
+
     def test_first_and_last_are_when_someone_was_there(self):
         # A night asleep made the day start at midnight.
         self.post([ev("sleep", T0 - 3600, T0 + 8 * 3600), ev("app", T0 + 8 * 3600, T0 + 9 * 3600, app="code"),
@@ -1094,6 +1285,113 @@ class DayTest(HubTest):
         self.assertEqual([None], ended)  # well before its 30 s, and unanswered
 
 
+class GapTest(HubTest):
+    """What the parent sees when a device stopped recording, went quiet, or says something is off."""
+
+    def day(self, since=T0, until=T0 + 86400, device="laptop"):
+        doc = self.get(f"/api/day?since={since}&until={until}")
+        return {d["device"]: d for d in doc["devices"]}[device]
+
+    def stored(self, events, at, device="laptop", os_name="windows", version=None):
+        self.app.store.insert(device, os_name, [srv.clean_event(e, at) for e in events], at, version)
+
+    def device(self, name="laptop"):
+        return {d["device"]: d for d in self.get("/api/devices")["devices"]}[name]
+
+    def test_a_stopped_stretch_is_not_recording_and_never_erases_activity(self):
+        self.post([ev("app", T0, T0 + 600, app="code"), ev("stopped", T0 + 300, T0 + 1800, app="agent", title="ended"),
+                   ev("shutdown", T0 + 1800)])
+        laptop = self.day()
+        self.assertEqual(600, laptop["active"])
+        self.assertEqual(1200, laptop["totals"]["stopped"])
+        self.assertIn([T0 + 600, T0 + 1800, "stopped", "ended", None], laptop["segments"])
+        self.assertEqual([], laptop["gaps"])
+
+    def test_unaccounted_time_inside_a_day_is_no_data(self):
+        self.post([ev("app", T0, T0 + 600, app="code"), ev("app", T0 + 1800, T0 + 2400, app="code"),
+                   ev("shutdown", T0 + 2400)])
+        laptop = self.day(T0 - 3600)
+        self.assertEqual([[T0 + 600, T0 + 1800]], laptop["gaps"])  # not the hour before its first event
+        self.assertEqual(1200, laptop["nodata"])
+
+    def test_a_few_minutes_without_events_are_not_no_data(self):
+        self.post([ev("app", T0, T0 + 600, app="code"), ev("app", T0 + 800, T0 + 900, app="code"), ev("shutdown", T0 + 900)])
+        self.assertEqual([], self.day()["gaps"])
+
+    def test_time_after_a_shutdown_is_not_no_data_but_after_a_stop_by_hand_it_is(self):
+        self.post([ev("app", T0, T0 + 600, app="code"), ev("shutdown", T0 + 600),
+                   ev("boot", T0 + 7200), ev("app", T0 + 7200, T0 + 7800, app="code"),
+                   ev("shutdown", T0 + 7800, title="stopped"), ev("app", T0 + 9000, T0 + 9600, app="code"),
+                   ev("shutdown", T0 + 9600)])
+        self.assertEqual([[T0 + 7800, T0 + 9000]], self.day()["gaps"])
+
+    def test_a_shutdown_said_a_few_seconds_after_the_last_stretch_still_counts(self):
+        self.post([ev("app", T0, T0 + 600, app="code"), ev("shutdown", T0 + 630, title="system"),
+                   ev("boot", T0 + 7200), ev("app", T0 + 7200, T0 + 7800, app="code"), ev("shutdown", T0 + 7805)])
+        self.assertEqual([], self.day()["gaps"])
+
+    def test_the_gap_from_midnight_depends_on_what_came_before(self):
+        self.post([ev("app", T0 - 600, T0 - 300, app="code"), ev("shutdown", T0 - 300),
+                   ev("app", T0 + 3600, T0 + 4200, app="code"), ev("shutdown", T0 + 4200)])
+        self.assertEqual([], self.day()["gaps"])
+        self.post([ev("app", T0 + 86400 - 600, T0 + 86400 - 300, app="code"),
+                   ev("app", T0 + 86400 + 3600, T0 + 86400 + 4200, app="code"), ev("shutdown", T0 + 86400 + 4200)])
+        self.assertEqual([[T0 + 86400, T0 + 86400 + 3600]], self.day(T0 + 86400, T0 + 2 * 86400)["gaps"])
+
+    def test_a_device_not_heard_from_says_since_when_and_its_day_ends_in_no_data(self):
+        now = time.time()
+        self.stored([ev("app", now - 4000, now - 3600, app="game.exe")], now - 3600)
+        silent = self.device()["silent"]
+        self.assertAlmostEqual(now - 3600, silent["since"], delta=2)
+        gaps = self.day(now - 7200, now + 600)["gaps"]
+        self.assertEqual(1, len(gaps))
+        self.assertAlmostEqual(now - 3600, gaps[0][0], delta=2)
+        self.assertAlmostEqual(time.time(), gaps[0][1], delta=5)
+
+    def test_a_device_heard_from_lately_or_asleep_or_locked_is_not_silent(self):
+        now = time.time()
+        self.stored([ev("app", now - 400, now - 300, app="code")], now - 300)
+        self.assertIsNone(self.device()["silent"])
+        self.assertEqual([], self.day(now - 3600, now + 600)["gaps"])
+        for name, last in (("asleep", ev("sleep", now - 3700, now - 3600)), ("locked", ev("locked", now - 3700, now - 3600)),
+                           ("off", ev("shutdown", now - 3700)), ("stopped", ev("shutdown", now - 3700, title="stopped"))):
+            self.stored([ev("app", now - 4000, now - 3700, app="code"), last], now - 3600, device=name)
+            self.assertEqual(name == "stopped", self.device(name)["silent"] is not None, name)
+
+    def test_a_phone_is_given_longer(self):
+        now = time.time()
+        self.stored([ev("app", now - 1500, now - 1200, app="com.example.game")], now - 1200, device="phone", os_name="android")
+        self.assertIsNone(self.device("phone")["silent"])
+        self.stored([ev("app", now - 4000, now - 3600, app="com.example.game")], now - 3600, device="tablet", os_name="android")
+        self.assertIsNotNone(self.device("tablet")["silent"])
+
+    def test_each_parts_newest_status_is_kept_and_none_is_a_mark(self):
+        self.post([ev("status", T0 + 100, app="extension", title="no posts"),
+                   ev("status", T0 + 50, app="usage access", title="off"), ev("app", T0, T0 + 600, app="code")])
+        self.post([ev("status", T0 + 200, app="extension", title="ok")])
+        self.post([ev("status", T0 + 150, app="extension", title="no posts")])  # older, sent late
+        statuses = {s["part"]: s["state"] for s in self.device()["statuses"]}
+        self.assertEqual({"extension": "ok", "usage access": "off"}, statuses)
+        self.assertEqual([], self.day()["marks"])
+        again = srv.App(self.data, self.users)  # kept across a restart
+        self.addCleanup(again.close)
+        self.assertEqual({"extension", "usage access"}, {s["part"] for s in again.store.statuses("laptop")})
+
+    def test_a_clock_change_is_a_mark_with_its_jump(self):
+        self.post([ev("app", T0, T0 + 600, app="code"), ev("clock", T0 + 600, title="+2d 3h"), ev("boot", T0 + 10)])
+        self.assertEqual([[T0 + 10, "boot"], [T0 + 600, "clock", "+2d 3h"]], self.day()["marks"])
+
+    def test_each_device_keeps_the_version_it_last_sent(self):
+        self.post([], version="1.2.0")
+        self.assertEqual("1.2.0", self.device()["version"])
+        self.post([])
+        self.assertEqual("1.2.0", self.device()["version"])
+        self.post([], version=["not", "text"])
+        self.post([], version="9" * 100)
+        self.assertEqual("9" * 40, self.device()["version"])
+        self.assertIsNone(self.device("pc")["version"] if "pc" in [d["device"] for d in self.get("/api/devices")["devices"]] else None)
+
+
 class CategoryTest(HubTest):
     def put_rules(self, rules, match):
         headers = {"If-Match": match} if match else {}
@@ -1182,6 +1480,28 @@ class ExportTest(HubTest):
         self.assertEqual([f"a{i}" for i in range(10)], apps)
 
 
+    def test_each_page_starts_where_the_last_ended(self):
+        # The cursor wasn't a bound the index could use, so each page read the range from its start:
+        # on a year of events the last page cost many times the first, with the store's lock held.
+        self.post([ev("app", T0 + i, T0 + i + 1, app="code") for i in range(6000)])
+        store, steps = self.app.store, [0]
+
+        def counted(after):
+            steps[0] = 0
+            store.db.set_progress_handler(lambda: steps.__setitem__(0, steps[0] + 1) or 0, 100)
+            try:
+                rows = store.page(["laptop"], T0 - 1, T0 + 86400, after, 500)
+            finally:
+                store.db.set_progress_handler(None, 0)
+            return rows, steps[0]
+        first, cost_first = counted((-math.inf, 0))
+        last_start = (T0 + 5499, 10 ** 9)  # past every row that began then
+        last, cost_last = counted(last_start)
+        self.assertEqual(500, len(first))
+        self.assertEqual(T0 + 5500, last[0][8])
+        self.assertLess(cost_last, cost_first * 3)
+
+
 class WebTest(HubTest):
     def page(self, path="/"):
         status, body, headers = self.call("GET", path, auth=None)
@@ -1204,11 +1524,33 @@ class WebTest(HubTest):
     def test_every_path_the_page_uses_is_relative(self):
         web = os.path.join(HERE, "web")
         for name in os.listdir(web):
+            if name.endswith(".png"):
+                continue
             with open(os.path.join(web, name), encoding="utf-8") as f:
                 text = f.read().replace('<base href="/xrnmoni/">', "")
             for absolute in ('"/api', "'/api", "`/api", 'fetch("/', 'href="/', 'src="/', "url(/"):
                 self.assertNotIn(absolute, text, name)
         self.assertEqual(200, self.call("GET", "/xrnmoni/app.js", auth=None)[0])
+
+    def test_it_can_be_added_to_a_home_screen(self):
+        # The guide for the other parent says "Add to Home Screen"; with no manifest or touch icon
+        # a phone put a screenshot of the page there, and the CSP refused a manifest anyway.
+        html, headers = self.page()
+        self.assertIn('<link rel="manifest" href="manifest.webmanifest">', html)
+        self.assertIn('<link rel="apple-touch-icon" href="apple-touch-icon.png">', html)
+        self.assertIn("manifest-src 'self'", headers["Content-Security-Policy"])
+        status, body, h = self.call("GET", "/xrnmoni/manifest.webmanifest", auth=None)
+        self.assertEqual((200, "application/manifest+json"), (status, h["Content-Type"]))
+        manifest = json.loads(body)
+        self.assertEqual(("xrnmoni", "standalone", "./"), (manifest["name"], manifest["display"], manifest["start_url"]))
+        for icon in [*manifest["icons"], {"src": "apple-touch-icon.png", "type": "image/png"}]:
+            status, body, h = self.call("GET", "/xrnmoni/" + icon["src"], auth=None)
+            self.assertEqual((200, icon["type"]), (status, h["Content-Type"]), icon)
+            if icon["type"] == "image/png":
+                self.assertEqual(b"\x89PNG", body[:4])
+                width, height = struct.unpack(">II", body[16:24])
+                want = icon.get("sizes", "180x180").split("x")
+                self.assertEqual((int(want[0]), int(want[1])), (width, height), icon)
 
     def test_the_page_runs_only_its_own_files(self):
         html, headers = self.page()
