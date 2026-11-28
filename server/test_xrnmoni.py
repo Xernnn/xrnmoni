@@ -9,6 +9,7 @@ import http.client
 import importlib.util
 import io
 import json
+import math
 import os
 import socket
 import sqlite3
@@ -1472,6 +1473,28 @@ class ExportTest(HubTest):
             _, body, _ = self.call("GET", f"/api/export?since={T0 - 1}&until={T0 + 3600}")
         apps = [r.split(",")[5] for r in body.decode().strip().splitlines()[1:]]
         self.assertEqual([f"a{i}" for i in range(10)], apps)
+
+
+    def test_each_page_starts_where_the_last_ended(self):
+        # The cursor wasn't a bound the index could use, so each page read the range from its start:
+        # on a year of events the last page cost many times the first, with the store's lock held.
+        self.post([ev("app", T0 + i, T0 + i + 1, app="code") for i in range(6000)])
+        store, steps = self.app.store, [0]
+
+        def counted(after):
+            steps[0] = 0
+            store.db.set_progress_handler(lambda: steps.__setitem__(0, steps[0] + 1) or 0, 100)
+            try:
+                rows = store.page(["laptop"], T0 - 1, T0 + 86400, after, 500)
+            finally:
+                store.db.set_progress_handler(None, 0)
+            return rows, steps[0]
+        first, cost_first = counted((-math.inf, 0))
+        last_start = (T0 + 5499, 10 ** 9)  # past every row that began then
+        last, cost_last = counted(last_start)
+        self.assertEqual(500, len(first))
+        self.assertEqual(T0 + 5500, last[0][8])
+        self.assertLess(cost_last, cost_first * 3)
 
 
 class WebTest(HubTest):

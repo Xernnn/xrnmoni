@@ -472,13 +472,16 @@ class Store:
         """Up to [limit] events of [devices] starting in [since, until), oldest first, after the
         (ts_start, id) [after]: an export reads in pages, so posts aren't held up behind it."""
         marks = ",".join("?" * len(devices))
+        # The cursor's time is the range's start as well, so the index starts each page there,
+        # not at [since]: with only the OR below, the last page of a year read the whole year.
+        low = max(since, after[0])
         with self.lock:
             return self.db.execute(
                 f"""SELECT id, uid, device, type, app, title, url, domain, ts_start, ts_end, duration
                     FROM events WHERE device IN ({marks}) AND ts_start >= ? AND ts_start < ?
                     AND (ts_start > ? OR (ts_start = ? AND id > ?))
                     ORDER BY ts_start, id LIMIT ?""",
-                (*devices, since, until, after[0], after[0], after[1], limit)).fetchall()
+                (*devices, low, until, after[0], after[0], after[1], limit)).fetchall()
 
     def newest(self, devices, since, until, limit):
         marks = ",".join("?" * len(devices))
