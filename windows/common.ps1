@@ -178,3 +178,37 @@ function Get-XrnExtensionId([string]$Folder) {
     $hash = $sha.ComputeHash([Convert]::FromBase64String($manifest.key))
     -join ($hash[0..15] | ForEach-Object { [string][char](97 + ($_ -shr 4)) + [char](97 + ($_ -band 15)) })
 }
+
+function Test-XrnToken([string]$Hub, [string]$Token, [string]$Device) {
+    # Ask the hub whether it takes this device token: an empty batch posted with it, as the
+    # agent posts. 'accepted' (200 and the hub's own answer), 'refused' (401 or 403: a wrong
+    # or revoked token), 'locked out' (429: too many wrong tries from this address) or
+    # 'unreachable' (no answer, or one that isn't the hub's: a wrong address, a proxy).
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $json = ConvertTo-Json -Compress @{ device = $Device; os = 'windows'; events = @() }
+    $bytes = [Text.Encoding]::UTF8.GetBytes($json)
+    try {
+        $r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 15 -Method Post -Uri "$($Hub.TrimEnd('/'))/api/events" `
+            -Headers @{ Authorization = "Bearer $Token" } -ContentType 'application/json; charset=utf-8' -Body $bytes
+        $reply = $null
+        try { $reply = $r.Content | ConvertFrom-Json } catch {}
+        if ($reply -and $reply.ok -eq $true) { return 'accepted' }
+        return 'unreachable'
+    } catch {
+        $code = 0
+        if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode }
+        if ($code -eq 401 -or $code -eq 403) { return 'refused' }
+        if ($code -eq 429) { return 'locked out' }
+        return 'unreachable'
+    }
+}
+
+function Show-XrnToken([string]$Result) {
+    # The one line that says how Test-XrnToken went.
+    switch ($Result) {
+        'accepted'   { Write-Host '  token accepted by the hub' -ForegroundColor Green }
+        'refused'    { Write-Host '  token refused by the hub: make a new one on the dashboard (Devices) and run install.ps1 -Reconfigure' -ForegroundColor Red }
+        'locked out' { Write-Host '  the hub refuses this address for 15 minutes after too many wrong tokens: wait, then check again' -ForegroundColor Red }
+        default      { Write-Host '  hub not reachable: check the address and this PC''s internet; the agent keeps what it records until it is' -ForegroundColor Yellow }
+    }
+}

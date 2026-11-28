@@ -153,6 +153,35 @@ class PerUserInstallTest(unittest.TestCase):
         self.assertIn("-AsSecureString", text)   # the token isn't echoed while typed
 
 
+class TokenCheckTest(unittest.TestCase):
+    """install.ps1 and status.ps1 ask the hub whether it takes the token, not just whether it
+    answers: a mistyped token used to install "fine" and status.bat said "hub answers: yes"."""
+
+    def test_the_check_posts_an_empty_batch_with_the_token(self):
+        common = read("common.ps1")
+        body = common[common.index("function Test-XrnToken"):]
+        body = body[:body.index("\n}\n") + 3]
+        self.assertIn("/api/events", body)
+        self.assertIn('Authorization = "Bearer $Token"', body)
+        self.assertIn("events = @()", body)
+        self.assertIn("-Method Post", body)
+        for code in ("401", "403", "429"):
+            self.assertIn(code, body)
+        self.assertIn("$reply.ok -eq $true", body)   # the hub's own answer, not a portal's 200
+
+    def test_install_stops_on_a_refused_token_after_writing_the_config(self):
+        text = read("install.ps1")
+        check = text.index("$check = Test-XrnToken $url $token $device")
+        self.assertLess(text.index("Write-XrnConfig $values"), check)
+        self.assertLess(check, text.index("Register-XrnTask $XrnAgentTask"))
+        self.assertRegex(text[check:check + 300], r"if \(\$check -eq 'refused'\) \{ Fail ")
+
+    def test_status_checks_the_token_not_only_healthz(self):
+        text = read("status.ps1")
+        self.assertIn("Test-XrnToken $hub (Read-XrnConfigValue 'token')", text)
+        self.assertNotIn("/healthz", "".join(line for _, line in code_lines(os.path.join(WINDOWS, "status.ps1"))))
+
+
 class BrowserBridgeTest(unittest.TestCase):
     """The agent takes the extension's posts only with bridge_secret and from bridge_origins,
     so the installer has to write both, or website time is never recorded."""
