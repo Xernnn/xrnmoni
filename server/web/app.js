@@ -245,7 +245,8 @@ function showSignIn(message = "") {
           headers: { ...CLIENT, Authorization: `Basic ${btoa(String.fromCharCode(...bytes))}` },
         });
         if (res.ok) return start();
-        msg.textContent = { 401: "Wrong name or password", 403: "No access", 429: "Locked for 15 min" }[res.status] || `Error ${res.status}`;
+        msg.textContent = res.status === 429 ? waitText(res)
+          : { 401: "Wrong name or password", 403: "No access" }[res.status] || `Error ${res.status}`;
       } catch {
         msg.textContent = "Server unreachable";
       } finally {
@@ -255,6 +256,12 @@ function showSignIn(message = "") {
   }, h("img", { class: "tile", src: "icon.svg", alt: "xrnmoni" }), user, pass, button, msg);
   $app.replaceChildren(h("div", { class: "signin" }, form));
   user.focus();
+}
+
+// A 429's Retry-After, as the minutes left before this name may try again.
+function waitText(res) {
+  const s = Number(res.headers.get("Retry-After")) || 900;
+  return `Too many tries · ${Math.max(1, Math.ceil(s / 60))} min`;
 }
 
 async function signOut() {

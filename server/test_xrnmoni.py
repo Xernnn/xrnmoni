@@ -542,8 +542,68 @@ class LoginTest(HubTest):
                 self.assertEqual(401, self.call("GET", "/api/devices", auth=("alex", wrong))[0])
             status, _, headers = self.call("GET", "/api/devices")
             self.assertEqual(429, status)
-            self.assertEqual(str(srv.FAIL_WINDOW_S), headers["Retry-After"])
-            self.assertEqual(429, self.post([])[0])  # and its agent, until the window passes
+            self.assertLessEqual(int(headers["Retry-After"]), srv.FAIL_WINDOW_S)
+            self.assertGreater(int(headers["Retry-After"]), srv.FAIL_WINDOW_S - 60)
+
+    def lock_alex(self, addr="203.0.113.90"):
+        for n in range(srv.FAIL_LIMIT):
+            self.assertEqual(401, self.guess(addr, n))
+        self.assertEqual(429, self.guess(addr, 99))
+
+    def test_a_childs_wrong_passwords_dont_stop_the_devices_posting(self):
+        # Every device at home shares the home's one public address behind the proxy. Ten wrong
+        # passwords typed on the sign-in page there used to turn away every device's right token too,
+        # for as long as someone kept typing.
+        addr = "203.0.113.90"
+        self.lock_alex(addr)
+        status, raw, _ = self.call("POST", "/api/events", {"device": "laptop", "events": []},
+                                   auth="Bearer " + self.token, headers={"X-Forwarded-For": addr})
+        self.assertEqual(200, status, raw)
+
+    def test_wrong_passwords_for_one_name_dont_lock_out_another(self):
+        self.app.viewers.add("guest")
+        addr = "203.0.113.91"
+        self.lock_alex(addr)
+        self.assertEqual(200, self.call("GET", "/api/devices", auth=("guest", GUEST),
+                                        headers={"X-Forwarded-For": addr})[0])
+        self.assertEqual(200, self.call("GET", "/api/devices", headers={"X-Forwarded-For": "203.0.113.92"})[0])
+
+    def test_wrong_tokens_dont_lock_out_the_parents(self):
+        addr = "203.0.113.93"
+        for n in range(srv.FAIL_LIMIT + 2):
+            made_up = f"xrnmoni_{n:08x}_{'A' * 43}"
+            self.assertIn(self.call("POST", "/api/events", {"events": []}, auth="Bearer " + made_up,
+                                    headers={"X-Forwarded-For": addr})[0], (401, 429))
+        self.assertEqual(429, self.call("POST", "/api/events", {"events": []}, auth="Bearer xrnmoni_ffffffff_" + "B" * 43,
+                                        headers={"X-Forwarded-For": addr})[0])
+        self.assertEqual(200, self.call("GET", "/api/devices", headers={"X-Forwarded-For": addr})[0])
+
+    def test_one_address_trying_many_names_meets_the_address_limit(self):
+        addr = "203.0.113.94"
+        with unittest.mock.patch.object(srv, "FAIL_LIMIT", 2), unittest.mock.patch.object(srv, "ADDRESS_FAIL_LIMIT", 5):
+            for n in range(5):
+                self.assertEqual(401, self.guess(addr, n, user=f"name{n}"))
+            self.assertEqual(429, self.guess(addr, 9, user="name9"))
+            self.assertEqual(429, self.guess(addr, 9, user="alex"))
+            # ...but it is a limit on guessing, not on devices.
+            self.assertEqual(200, self.post([], headers={"X-Forwarded-For": addr})[0])
+
+    def test_a_signed_in_browser_keeps_working_while_its_name_is_locked(self):
+        addr = "203.0.113.95"
+        status, raw, h = self.call("POST", "/api/session", headers={"X-Xrn-Client": "xrnmoni", "X-Forwarded-For": addr})
+        self.assertEqual(200, status, raw)
+        cookie = h["Set-Cookie"].split(";")[0]
+        self.lock_alex(addr)
+        self.assertEqual(200, self.call("GET", "/api/devices", auth=None,
+                                        headers={"Cookie": cookie, "X-Xrn-Client": "xrnmoni", "X-Forwarded-For": addr})[0])
+
+    def test_a_run_out_cookie_is_asked_to_sign_in_not_told_to_wait(self):
+        # The page took the 429 for "Server unreachable" and never offered the sign-in again.
+        addr = "203.0.113.96"
+        self.lock_alex(addr)
+        status = self.call("GET", "/api/devices", auth=None,
+                           headers={"Cookie": "xrnmoni_session=x.1.y", "X-Xrn-Client": "xrnmoni", "X-Forwarded-For": addr})[0]
+        self.assertEqual(401, status)
 
     def test_guesses_sent_all_at_once_are_counted_before_they_are_checked(self):
         real, checked, answers = self.app.login.check_basic, [], []
