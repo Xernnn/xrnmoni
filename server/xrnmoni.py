@@ -113,7 +113,9 @@ MAX_HELD = 8  # wrong logins held for FAIL_DELAY_S at once; any more are answere
 FAIL_LIMIT = 10  # different wrong passwords for one name from one address within FAIL_WINDOW_S, then 429
 ADDRESS_FAIL_LIMIT = 50  # wrong passwords from one address for all names together: trying many names
 FAIL_WINDOW_S = 15 * 60
-SESSION_COOKIE = "xrn_session"
+# Its own name: the other xrn services on the same address keep theirs in xrn_session, signed with
+# their own key, and one cookie for both signed the browser out of each whenever it signed in to the other.
+SESSION_COOKIE = "xrnmoni_session"
 SESSION_S = 30 * 86400
 SIGNED_OUT = "signed-out.json"
 USER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
@@ -1002,7 +1004,7 @@ def basic_login(header):
 
 
 def session_token(cookie_header):
-    """The xrn_session cookie's value in a Cookie header, or ""."""
+    """The sign-in cookie's value in a Cookie header, or ""."""
     token = ""
     for part in (cookie_header or "").split(";"):
         name, _, value = part.strip().partition("=")
@@ -1012,7 +1014,7 @@ def session_token(cookie_header):
 
 
 def session_cookie(value, max_age, secure=True):
-    # Path=/: other xrn services on the same address share this sign-in when they share the users file.
+    # Path=/, so it holds with or without the proxy's prefix; the name is this hub's alone.
     return (f"{SESSION_COOKIE}={value}; Path=/; Max-Age={max_age}; HttpOnly; "
             f"{'Secure; ' if secure else ''}SameSite=Strict")
 
@@ -1079,7 +1081,7 @@ class SignedOut:
 
 
 class Login:
-    """Basic auth against an htpasswd file of bcrypt hashes, the xrn_session cookie made from it,
+    """Basic auth against an htpasswd file of bcrypt hashes, the sign-in cookie made from it,
     and the count of wrong logins per address."""
 
     def __init__(self, users_path):
