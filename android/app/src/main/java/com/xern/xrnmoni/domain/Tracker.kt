@@ -256,6 +256,14 @@ class Tracker(
         /** A DEVICE_STARTUP this close to the boot time is this boot's. */
         const val BOOT_SLACK_MS = 5 * 60_000L
 
+        /**
+         * When to run after the screen goes off (ms after it): the first reads the screen going off,
+         * ends what was in front and opens the sleep; the second, past the sleep's first whole minute
+         * and the read lag, sends that minute. So within about a minute the hub's newest event from
+         * a phone put down is a sleep, and its silence overnight isn't taken for xrnmoni stopping.
+         */
+        val SCREEN_OFF_ROUNDS_MS = longArrayOf(5_000, 67_000)
+
         /** A clock that moves this much against the time since boot was set; less is drift and network time. */
         const val CLOCK_SLACK_MS = 60_000L
 
