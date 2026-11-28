@@ -345,7 +345,7 @@ function header() {
     plain ? null : h("div", { class: "filters" },
       dates, picker, segmented([["app", "Apps"], ["cat", "Categories"]], state.colour, (colour) => go({ colour }))),
     h("div", { class: "right" },
-      plain ? null : h("button", { type: "button", text: "CSV", onclick: exportCsv }),
+      plain ? null : h("button", { type: "button", text: "CSV", onclick: (e) => exportCsv(e.currentTarget) }),
       h("button", {
         class: "icon-btn", type: "button", "aria-label": "Theme", title: "Theme",
         onclick: () => {
@@ -650,9 +650,21 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") closeSheet();
 });
 
+// What a failed request says, in a word or two.
+function failure(e) {
+  if (e instanceof TypeError || e.message === "502" || e.message === "504") return "Server unreachable";
+  return e.message === "503" ? "Storage unreadable" : `Error ${e.message}`;
+}
+
 async function openDetail(kind, name, device, span) {
   const [since, until] = span || range();
-  const doc = await getJSON(`api/detail?since=${since}&until=${until}&${kind}=${encodeURIComponent(name)}${deviceParam(device)}`);
+  let doc;
+  try {
+    doc = await getJSON(`api/detail?since=${since}&until=${until}&${kind}=${encodeURIComponent(name)}${deviceParam(device)}`);
+  } catch (e) {
+    if (e instanceof Unauthorized) return;
+    doc = { error: failure(e), rows: [], total: 0 };
+  }
   const max = doc.rows.length ? doc.rows[0][2] : 1;
   const rows = doc.rows.map(([text, extra, secs]) => {
     const parts = [h("span", { class: "n", text: text || "—" }), h("span", { class: "d", text: dur(secs) })];
@@ -670,9 +682,9 @@ async function openDetail(kind, name, device, span) {
       h("div", { class: "t" },
         h("div", { class: "k", text: [label, device || "All devices", state.view === "week" && !span ? "Week" : dayLabel(state.date)].join(" · ") }),
         h("div", { class: "name", text: name || "Other" }),
-        h("div", { class: "v", text: dur(doc.total) })),
+        doc.error ? null : h("div", { class: "v", text: dur(doc.total) })),
       h("button", { class: "icon-btn", type: "button", "aria-label": "Close", text: "×", onclick: closeSheet })),
-    rows.length ? rows : h("div", { class: "none", text: "—" }));
+    doc.error ? h("div", { class: "error", text: doc.error }) : rows.length ? rows : h("div", { class: "none", text: "—" }));
   $app.append($sheet);
 }
 
@@ -1084,11 +1096,20 @@ async function peopleView() {
 
 // ---- export, tooltips, live updates ------------------------------------------------------------
 
-async function exportCsv() {
+async function exportCsv(button) {
   const [since, until] = range();
   const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
-  const res = await api(`api/export?since=${since}&until=${until}&tz=${encodeURIComponent(tz)}${deviceParam()}`);
-  const url = URL.createObjectURL(await res.blob());
+  let blob;
+  try {
+    const res = await api(`api/export?since=${since}&until=${until}&tz=${encodeURIComponent(tz)}${deviceParam()}`);
+    blob = await res.blob();
+  } catch (e) {
+    if (e instanceof Unauthorized || !button) return;
+    button.textContent = failure(e); // said on the button for a few seconds, then it's CSV again
+    setTimeout(() => (button.textContent = "CSV"), 4000);
+    return;
+  }
+  const url = URL.createObjectURL(blob);
   const name = `xrnmoni-${state.view === "week" ? `week-${weekDays(state.date)[0]}` : state.date}${state.device ? `-${state.device}` : ""}.csv`;
   const a = h("a", { href: url, download: name.replace(/[^\w.-]+/g, "_") });
   document.body.append(a);
