@@ -14,7 +14,10 @@ import javax.crypto.spec.GCMParameterSpec
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
-/** What the setup screen shows. Times in ms, 0 for never; [lastPost] is an HTTP status, 0 unreachable, -1 none yet. */
+/**
+ * What the setup screen shows. Times in ms, 0 for never; [lastPost] is an HTTP status, 0 unreachable,
+ * -1 none yet; [lastOkAt] is when the hub last took a post.
+ */
 data class Status(
     val hub: String,
     val hasToken: Boolean,
@@ -24,6 +27,7 @@ data class Status(
     val queued: Int,
     val lastReadAt: Long,
     val usageAccess: Boolean,
+    val lastOkAt: Long = 0,
 )
 
 /**
@@ -81,7 +85,9 @@ class Prefs(context: Context, private val queued: () -> Int) {
     }
 
     fun posted(at: Long, status: Int) {
-        prefs.edit().putLong("lastPostAt", at).putInt("lastPost", status).apply()
+        val edit = prefs.edit().putLong("lastPostAt", at).putInt("lastPost", status)
+        if (status in 200..299) edit.putLong("lastOkAt", at)
+        edit.apply()
     }
 
     fun noteRead(at: Long) {
@@ -102,6 +108,7 @@ class Prefs(context: Context, private val queued: () -> Int) {
         queued = queued(),
         lastReadAt = prefs.getLong("lastReadAt", 0),
         usageAccess = usageAccess,
+        lastOkAt = prefs.getLong("lastOkAt", 0),
     )
 }
 

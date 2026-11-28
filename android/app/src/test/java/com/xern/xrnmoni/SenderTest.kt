@@ -101,6 +101,20 @@ class SenderTest {
         assertNull(other.skewMs)
     }
 
+    @Test fun anEmptyBatchIsTheTokenCheck() {
+        reply = { it, body ->
+            if (it.requestHeaders.getFirst("Authorization") == "Bearer $token") {
+                it.answer(200, """{"ok":true,"inserted":0,"duplicates":0,"rejected":[]}""")
+            } else {
+                it.answer(401, "bad or missing token")
+            }
+        }
+        assertEquals(Post.Ok(200), sender().post(emptyList()))
+        assertEquals(0, requests.single().second["events"]!!.jsonArray.size)
+        val wrong = Sender(hub, "xrnmoni_0123abcd_" + "B".repeat(43), "Phone 7", outbox)
+        assertEquals(Post.Unauthorized, wrong.post(emptyList()))
+    }
+
     @Test fun eventsTheHubRejectsGoWithTheBatch() {
         reply = { it, _ -> it.answer(200, """{"ok":true,"inserted":1,"duplicates":0,"rejected":[{"index":0,"id":null,"error":"bad type"}]}""") }
         outbox.add(listOf(event(1), event(2)))
