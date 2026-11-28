@@ -966,6 +966,13 @@ class DeviceTokenTest(HubTest):
         self.assertEqual(403, status)
         self.assertEqual(2, len(self.app.tokens.read()))
 
+    def test_a_post_is_answered_with_the_hubs_time(self):
+        # The phone compares its own clock with this Date to see the clock was changed on it.
+        status, _, headers = self.call("POST", "/api/events", {"events": []}, auth="Bearer " + self.token)
+        self.assertEqual(200, status)
+        from email.utils import parsedate_to_datetime
+        self.assertAlmostEqual(time.time(), parsedate_to_datetime(headers["Date"]).timestamp(), delta=5)
+
     def test_an_empty_post_says_whether_a_token_is_right(self):
         # What an installer or a phone's setup screen sends to say "token accepted" or "refused".
         status, doc = self.post([], device="anything")
