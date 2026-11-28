@@ -80,7 +80,7 @@ class MainActivity : ComponentActivity(), SetupActions {
         if (token.isEmpty() && !app.prefs.status.value.hasToken) return "No token"
         app.prefs.save(address, token.ifEmpty { null })
         app.recorder.reset()
-        app.scope.launch { app.recorder.tick(force = true) }
+        app.scope.launch { app.recorder.check() }
         return null
     }
 

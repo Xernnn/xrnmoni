@@ -47,6 +47,20 @@ class Recorder(
         }
     }
 
+    /**
+     * A round right after Save that always asks the hub: with nothing to send it posts an empty
+     * batch, which the hub answers 200 for a token it knows and 401 for one it doesn't, so the setup
+     * screen can say "Token accepted" or "Token refused" at once.
+     */
+    suspend fun check() = mutex.withLock {
+        withContext(Dispatchers.IO) {
+            val now = System.currentTimeMillis()
+            runCatching { collect(now) }
+            runCatching { send(now, force = true, check = true) }
+            prefs.publish()
+        }
+    }
+
     private fun collect(now: Long) {
         val elapsed = SystemClock.elapsedRealtime()
         val bootMs = now - elapsed
@@ -99,7 +113,7 @@ class Recorder(
         return parts
     }
 
-    private fun send(now: Long, force: Boolean) {
+    private fun send(now: Long, force: Boolean, check: Boolean = false) {
         val token = prefs.token ?: return
         val hub = hubAddress(prefs.hub, local = com.xern.xrnmoni.BuildConfig.DEBUG) ?: return
         if (prefs.tokenRefused || (!force && now < nextTry)) return
@@ -111,6 +125,9 @@ class Recorder(
             repeat(MAX_BATCHES) {
                 when (val sent = sender.sendOnce()) {
                     Sent.Empty -> {
+                        if (check && sender.last == null && sender.post(emptyList()) == Post.Unauthorized) {
+                            prefs.tokenRefused = true
+                        }
                         failures = 0
                         needsNetwork = false
                         return
