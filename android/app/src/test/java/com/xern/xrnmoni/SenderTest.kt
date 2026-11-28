@@ -85,6 +85,21 @@ class SenderTest {
         assertEquals(Sent.Empty, sender().sendOnce())
     }
 
+    @Test fun anAnswerThatTookTheBatchSaysHowFarThePhonesClockIsOff() {
+        val ahead = 2 * 86_400_000L
+        outbox.add(listOf(event(1)))
+        val sender = Sender(hub, token, "Phone 7", outbox, clock = { System.currentTimeMillis() + ahead })
+        assertEquals(Sent.Some, sender.sendOnce())
+        val skew = sender.skewMs!!
+        assertTrue("skew $skew", skew in ahead - 5_000..ahead + 5_000)
+        // An answer that didn't take the batch says nothing about the clock.
+        reply = { it, _ -> it.answer(503, "busy") }
+        outbox.add(listOf(event(2)))
+        val other = Sender(hub, token, "Phone 7", outbox)
+        other.sendOnce()
+        assertNull(other.skewMs)
+    }
+
     @Test fun eventsTheHubRejectsGoWithTheBatch() {
         reply = { it, _ -> it.answer(200, """{"ok":true,"inserted":1,"duplicates":0,"rejected":[{"index":0,"id":null,"error":"bad type"}]}""") }
         outbox.add(listOf(event(1), event(2)))
