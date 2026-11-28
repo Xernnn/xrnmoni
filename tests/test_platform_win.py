@@ -33,6 +33,15 @@ class FakeWin32:
         self.ticks64 = 0
         self.lock = False    # True / False / None, or an exception
         self.raise_on = set()
+        self.classes = {}    # hwnd -> window class
+        self.shell = 0
+        self.zoomed = set()
+        self.rects = {}      # hwnd -> (left, top, right, bottom)
+        self.monitor = (0, 0, 1920, 1080)
+        self.pads = {}       # slot -> (buttons, lt, rt, lx, ly, rx, ry)
+        self.saver = False   # a screensaver running
+        self.unbiased = 0    # 100 ns units, sleep left out
+        self.aoac = False    # Modern Standby, or an exception
 
     def _maybe_raise(self, name):
         if name in self.raise_on:
@@ -87,6 +96,38 @@ class FakeWin32:
             raise self.lock
         return self.lock
 
+    def window_class(self, hwnd):
+        return self.classes.get(hwnd, "Chrome_WidgetWin_1")
+
+    def shell_window(self):
+        return self.shell
+
+    def screensaver_running(self):
+        return self.saver
+
+    def is_zoomed(self, hwnd):
+        return hwnd in self.zoomed
+
+    def window_rect(self, hwnd):
+        self._maybe_raise("window_rect")
+        return self.rects[hwnd]
+
+    def monitor_rect(self, hwnd):
+        return self.monitor
+
+    def unbiased_ticks(self):
+        self._maybe_raise("unbiased_ticks")
+        return self.unbiased
+
+    def modern_standby(self):
+        if isinstance(self.aoac, BaseException):
+            raise self.aoac
+        return self.aoac
+
+    def xinput_state(self, slot):
+        self._maybe_raise("xinput_state")
+        return self.pads.get(slot)
+
 
 def denied():
     return PermissionError(13, "Access is denied")
@@ -98,6 +139,7 @@ class Base(unittest.TestCase):
         self._old = platform_win._api
         platform_win._api = self.api
         platform_win._warned.clear()
+        platform_win._gamepads = platform_win._Gamepads()
 
     def tearDown(self):
         platform_win._api = self._old
@@ -240,6 +282,98 @@ class IdleTest(Base):
         self.assertEqual(platform_win.get_idle_seconds(), 0.0)
 
 
+class GamepadTest(Base):
+    """A game played with a controller is input, though GetLastInputInfo never sees it."""
+
+    REST = (0, 0, 0, 300, -500, 120, 80)   # sticks resting a little off centre
+
+    def setUp(self):
+        super().setUp()
+        self.api.last_input, self.api.ticks = 0, 600_000   # no keyboard or mouse for 10 min
+        self.api.ticks64 = 600_000
+
+    def idle_after(self, seconds, pad):
+        self.api.ticks += seconds * 1000
+        self.api.ticks64 += seconds * 1000
+        self.api.pads[0] = pad
+        return platform_win.get_idle_seconds()
+
+    def test_a_button_press_is_input(self):
+        self.assertEqual(self.idle_after(0, self.REST), 600.0)  # first seen: no input yet
+        self.assertEqual(self.idle_after(2, (0x1000, 0, 0, 300, -500, 120, 80)), 0.0)  # A
+        self.assertEqual(self.idle_after(2, self.REST), 0.0)    # let go: a change too
+        self.assertEqual(self.idle_after(30, self.REST), 30.0)
+
+    def test_moving_a_stick_or_pulling_a_trigger_is_input(self):
+        self.idle_after(0, self.REST)
+        self.assertEqual(self.idle_after(2, (0, 0, 0, 30000, -500, 120, 80)), 0.0)
+        self.idle_after(60, (0, 0, 0, 30000, -500, 120, 80))
+        self.assertEqual(self.idle_after(2, (0, 0, 200, 30000, -500, 120, 80)), 0.0)
+
+    def test_a_resting_stick_jittering_inside_its_dead_zone_is_not_input(self):
+        self.idle_after(0, self.REST)
+        for jitter in ((0, 0, 0, 900, -1200, 40, 300), (0, 0, 10, -600, 200, 500, -90), self.REST):
+            idle = self.idle_after(20, jitter)
+        self.assertEqual(idle, 660.0)
+
+    def test_no_controller_or_no_xinput_leaves_the_keyboard_and_mouse_idle(self):
+        self.assertEqual(self.idle_after(0, None), 600.0)
+        self.api.raise_on.add("xinput_state")
+        self.assertEqual(platform_win.get_idle_seconds(), 600.0)
+
+
+class FullscreenTest(Base):
+    """A window covering its whole monitor (a video or game in fullscreen) is watched."""
+
+    def setUp(self):
+        super().setUp()
+        self.window(70, 700, "Cat videos - YouTube - Google Chrome", "chrome.exe")
+        self.api.foreground = 70
+
+    def test_a_window_covering_the_monitor_is_fullscreen(self):
+        self.api.rects[70] = (0, 0, 1920, 1080)
+        self.assertIs(platform_win.is_fullscreen(), True)
+
+    def test_on_a_second_monitor_too(self):
+        self.api.monitor = (1920, 0, 4480, 1440)
+        self.api.rects[70] = (1920, 0, 4480, 1440)
+        self.assertIs(platform_win.is_fullscreen(), True)
+
+    def test_a_maximised_window_is_not(self):
+        self.api.rects[70] = (-8, -8, 1928, 1040)     # its frame reaches past the monitor
+        self.assertIs(platform_win.is_fullscreen(), False)
+        self.api.rects[70] = (0, 0, 1920, 1080)       # even one that fills it, if zoomed
+        self.api.zoomed.add(70)
+        self.assertIs(platform_win.is_fullscreen(), False)
+
+    def test_an_ordinary_window_is_not(self):
+        self.api.rects[70] = (100, 100, 1200, 800)
+        self.assertIs(platform_win.is_fullscreen(), False)
+
+    def test_the_desktop_and_the_taskbar_are_not(self):
+        self.api.rects[70] = (0, 0, 1920, 1080)
+        for cls in ("Progman", "WorkerW"):
+            self.api.classes[70] = cls
+            self.assertIs(platform_win.is_fullscreen(), False)
+        self.api.classes.pop(70)
+        self.api.shell = 70
+        self.assertIs(platform_win.is_fullscreen(), False)
+
+    def test_a_screensaver_is_not(self):
+        self.window(71, 710, "", "Bubbles.scr")
+        self.api.foreground = 71
+        self.api.rects[71] = (0, 0, 1920, 1080)
+        self.api.saver = True
+        self.assertIs(platform_win.is_fullscreen(), False)
+
+    def test_no_window_or_a_failing_call(self):
+        self.api.foreground = 0
+        self.assertIs(platform_win.is_fullscreen(), False)
+        self.api.foreground = 70
+        self.api.raise_on.add("window_rect")
+        self.assertIsNone(platform_win.is_fullscreen())
+
+
 class LockTest(Base):
     def test_session_lock_state(self):
         self.api.foreground = 0
@@ -365,6 +499,39 @@ class ElapsedTest(Base):
         self.assertIsInstance(platform_win.elapsed_seconds(), float)
 
 
+class AwakeTest(Base):
+    """The clock that stops in sleep, which tells the agent being paused from a suspend."""
+
+    def test_awake_seconds_is_the_unbiased_interrupt_time(self):
+        self.api.unbiased = 3600 * 10_000_000 + 5_000_000
+        self.assertEqual(3600.5, platform_win.awake_seconds())
+
+    def test_none_on_modern_standby_or_when_windows_wont_say(self):
+        # On Modern Standby Windows pauses desktop programs while this clock runs on, so a
+        # closed lid would look like the agent being stopped.
+        self.api.unbiased = 10_000_000
+        self.api.aoac = True
+        self.assertIsNone(platform_win.awake_seconds())
+        self.api.aoac = OSError(1, "GetPwrCapabilities failed")
+        self.assertIsNone(platform_win.awake_seconds())
+        self.api.aoac = False
+        self.api.raise_on.add("unbiased_ticks")
+        self.assertIsNone(platform_win.awake_seconds())
+
+
+class StopReasonTest(unittest.TestCase):
+    def tearDown(self):
+        platform_win._stop_reason = None
+
+    def test_session_end_is_system_and_the_rest_is_stopped(self):
+        self.assertEqual("stopped", platform_win.stop_reason())
+        with unittest.mock.patch.object(platform_win._thread, "interrupt_main"):
+            for reason, want in (("session end", "system"), ("close", "stopped"),
+                                 ("console closed", "stopped")):
+                platform_win._interrupt_main(reason)
+                self.assertEqual(want, platform_win.stop_reason())
+
+
 class BootTimeTest(Base):
     def test_boot_time_is_the_clock_minus_the_64_bit_tick_count(self):
         # psutil's is the clock minus the uptime in whole seconds, so it moved by up to a
@@ -394,6 +561,14 @@ class RealWin32Test(unittest.TestCase):
         self.assertIsInstance(idle, float)
         self.assertGreaterEqual(idle, 0.0)
         self.assertIn(platform_win.is_locked(), (True, False, None))
+        self.assertIn(platform_win.is_fullscreen(), (True, False, None))
+        for slot in range(4):
+            state = platform_win._get_api().xinput_state(slot)
+            self.assertTrue(state is None or len(state) == 7)
+        self.assertIn(platform_win._get_api().modern_standby(), (True, False))
+        self.assertGreater(platform_win._get_api().unbiased_ticks(), 0)
+        awake = platform_win.awake_seconds()
+        self.assertTrue(awake is None or 0 < awake <= platform_win.elapsed_seconds() + 1)
         import psutil
         self.assertLess(abs(platform_win.boot_time() - psutil.boot_time()), 5)
         self.assertGreater(platform_win.elapsed_seconds(), 0.0)

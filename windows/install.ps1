@@ -270,6 +270,12 @@ $values = [ordered]@{
 Write-XrnConfig $values
 Write-Host "Wrote $XrnConfig"
 
+# Does the hub take this token? A typo here used to install "fine" and record into a spool the
+# hub refused for ever, which only agent.log showed.
+$check = Test-XrnToken $url $token $device
+Show-XrnToken $check
+if ($check -eq 'refused') { Fail 'Not starting with a token the hub refuses.' }
+
 # --- 5. Start at logon -----------------------------------------------------------------------
 Step 'Start at logon'
 function Register-XrnTask([string]$Name, [string]$Execute, [string]$Arguments, [string]$Description) {

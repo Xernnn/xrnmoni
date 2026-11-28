@@ -16,7 +16,21 @@ const HEARTBEAT_MIN = 0.5;    // 30s: chunk long sessions + keep SW warm
 
 // In-memory current interval; mirrored to session storage so a service-worker
 // restart loses at most one heartbeat chunk.
-let current = null; // { url, title, domain, private, start }
+let current = null; // { url, title, domain, private, audible, start }
+// chrome.idle's last word. While the machine is idle a tab that plays sound is still
+// recorded (someone is watching it); a silent one isn't.
+let idleState = "active";
+
+// Recover the mirrored state when the service worker starts again. Every handler waits for
+// it: the alarm that woke the worker used to run first, find `current` empty and skip the
+// stretch it had kept, which was then lost if the browser closed before the next change.
+const ready = (async () => {
+  try {
+    const d = await chrome.storage.session.get("current");
+    if (d && d.current && !current) current = d.current;
+  } catch {}
+  try { idleState = await chrome.idle.queryState(IDLE_SECONDS); } catch {}
+})();
 
 function domainOf(url) {
   try { return new URL(url).hostname || null; } catch { return null; }
@@ -30,9 +44,10 @@ async function settings() {
   try { return await chrome.storage.local.get(DEFAULTS); } catch { return DEFAULTS; }
 }
 
-// What the last post got, for the options page.
-async function note(status) {
-  try { await chrome.storage.local.set({ lastPost: { at: Date.now(), status } }); } catch {}
+// What the last post got, for the options page: the agent's answer, and how the hub last
+// answered the agent ("ok", "refused", "unreachable"), which the agent passes on.
+async function note(status, hub = null) {
+  try { await chrome.storage.local.set({ lastPost: { at: Date.now(), status, hub } }); } catch {}
 }
 
 async function post(interval) {
@@ -44,7 +59,9 @@ async function post(interval) {
       headers: { "Content-Type": "application/json", "X-Xrnmoni-Secret": bridgeSecret },
       body: JSON.stringify(interval),
     });
-    await note(String(r.status));
+    let hub = null;
+    try { hub = (await r.json()).hub || null; } catch {}
+    await note(String(r.status), hub);
   } catch (e) {
     // agent offline — drop it; the agent is the buffering layer, not us
     await note("agent offline");
@@ -57,11 +74,13 @@ function now() { return Date.now() / 1000; }
 // from a new interval.
 function newId() { return crypto.randomUUID().replaceAll("-", ""); }
 
-// What is sent for one stretch of a page.
+// What is sent for one stretch of a page. `audible` is whether the tab plays sound now:
+// the agent doesn't call the machine idle while it does.
 function interval(page, startTs, endTs) {
   const out = { id: newId(), url: page.url, title: page.title, domain: page.domain };
   if (page.private) out.private = true;
-  return Object.assign(out, { ts_start: startTs, ts_end: endTs, duration: endTs - startTs });
+  return Object.assign(out, { audible: !!page.audible, ts_start: startTs, ts_end: endTs,
+    duration: endTs - startTs });
 }
 
 async function stop(endTs) {
@@ -79,12 +98,14 @@ async function start(page, startTs) {
 
 // The tab as it is recorded: a private window's tabs are all one "Private" page.
 function pageOf(tab) {
-  if (tab.incognito) return { url: null, title: PRIVATE, domain: null, private: true };
-  return { url: tab.url, title: tab.title || "", domain: domainOf(tab.url), private: false };
+  const audible = !!tab.audible;
+  if (tab.incognito) return { url: null, title: PRIVATE, domain: null, private: true, audible };
+  return { url: tab.url, title: tab.title || "", domain: domainOf(tab.url), private: false, audible };
 }
 
 // Re-evaluate what the user is actually looking at right now.
 async function reeval() {
+  await ready;
   let tab;
   try {
     const wins = await chrome.windows.getLastFocused({ populate: false });
@@ -97,21 +118,32 @@ async function reeval() {
 
   const page = pageOf(tab);
   const t = now();
+  if (idleState !== "active" && !(idleState === "idle" && page.audible)) {
+    await stop(t);   // nobody there: no page time, unless a tab plays sound while idle
+    return;
+  }
   if (!current || current.url !== page.url || !current.private !== !page.private) {
     await stop(t);
     await start(page, t);
-  } else if (current.title !== page.title) {
+    if (page.audible) await heartbeat();   // tell the agent at once that sound plays
+  } else if (current.title !== page.title || !current.audible !== !page.audible) {
+    const started = page.audible && !current.audible;
     current.title = page.title; // same page, title updated (e.g. SPA)
+    current.audible = page.audible;
     await saveCurrent();
+    if (started) await heartbeat();
   }
 }
 
 // Heartbeat: finalize the current chunk and immediately continue it, so long
 // sessions are recorded incrementally and survive SW termination.
 async function heartbeat() {
+  await ready;
+  if (current && idleState === "idle" && !current.audible) { await stop(now()); return; }
   if (current) {
     const t = now();
-    if (t > current.start) {
+    // an audible tab posts even a moment: that is how the agent hears the sound started
+    if (t > current.start || (current.audible && t >= current.start)) {
       await post(interval(current, current.start, t));
       current.start = t;
       await saveCurrent();
@@ -122,12 +154,15 @@ async function heartbeat() {
 // ---- events ----------------------------------------------------------------
 chrome.tabs.onActivated.addListener(reeval);
 chrome.tabs.onUpdated.addListener((id, info, tab) => {
-  if ((info.url || info.status === "complete") && tab.active) reeval();
+  if ((info.url || info.status === "complete" || info.audible !== undefined) && tab.active) reeval();
 });
 chrome.windows.onFocusChanged.addListener(reeval);
 chrome.idle.setDetectionInterval(IDLE_SECONDS);
 chrome.idle.onStateChanged.addListener(async (state) => {
+  await ready;
+  idleState = state;
   if (state === "active") reeval();
+  else if (state === "idle" && current && current.audible) return;   // watching: keep it
   else await stop(now());   // idle or locked
 });
 
@@ -140,8 +175,4 @@ chrome.runtime.onInstalled.addListener(reeval);
 chrome.alarms.create("heartbeat", { periodInMinutes: HEARTBEAT_MIN });
 chrome.alarms.onAlarm.addListener((a) => { if (a.name === "heartbeat") heartbeat(); });
 
-// Recover mirrored state when the service worker respawns.
-chrome.storage.session.get("current").then((d) => {
-  if (d && d.current) current = d.current;
-  reeval();
-}).catch(reeval);
+ready.then(reeval);

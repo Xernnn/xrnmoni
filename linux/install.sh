@@ -62,6 +62,50 @@ with open(path, "w", encoding="utf-8") as f:
 PY
 fi
 
+# Does the hub take the token? An empty batch posted with it, as the agent posts. A typo used to
+# install "fine" and record into a spool the hub refused for ever, which only the journal showed.
+# Exit 3 when the hub refuses it; an unreachable hub is only reported (the agent keeps what it
+# records until it answers). Skipped while the config still has the example's token.
+check_token() {
+  "$venv/bin/python" - "$config" <<'PY'
+import json, sys, tomllib, urllib.error, urllib.request
+with open(sys.argv[1], "rb") as f:
+    cfg = tomllib.load(f)
+url, token = str(cfg.get("server_url", "")), str(cfg.get("token", ""))
+if not url or not token or token == "change-me":
+    sys.exit(0)
+body = json.dumps({"device": str(cfg.get("device") or ""), "os": "linux", "events": []}).encode()
+req = urllib.request.Request(url.rstrip("/") + "/api/events", data=body, method="POST",
+                             headers={"Authorization": f"Bearer {token}",
+                                      "Content-Type": "application/json"})
+try:
+    with urllib.request.urlopen(req, timeout=15) as r:
+        reply = json.loads(r.read() or b"null")
+except urllib.error.HTTPError as e:
+    if e.code in (401, 403):
+        print("token refused by the hub")
+        sys.exit(3)
+    if e.code == 429:
+        print("the hub refuses this address for 15 minutes after too many wrong tokens")
+        sys.exit(3)
+    print(f"hub not reachable (it said {e.code})")
+    sys.exit(0)
+except (OSError, ValueError) as e:
+    print(f"hub not reachable ({e})")
+    sys.exit(0)
+if isinstance(reply, dict) and reply.get("ok") is True:
+    print("token accepted by the hub")
+else:
+    print("hub not reachable (something else answers at that address)")
+PY
+}
+
+if ! check_token; then
+  echo "Not starting with a token the hub refuses: make a new one on the dashboard (Devices)," >&2
+  echo "then run linux/install.sh --token <token> again." >&2
+  exit 1
+fi
+
 # systemd reads % as a specifier and the paths are quoted in ExecStart
 esc() { local s=${1//%/%%}; printf '%s' "${s//\"/\\\"}"; }
 template=$(<"$repo/linux/$unit")
