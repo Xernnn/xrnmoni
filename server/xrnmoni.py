@@ -1400,6 +1400,11 @@ class App:
         self.changes = Changes()
         self.pages = {}  # web file -> (stamp, ETag, bytes)
 
+    def close(self):
+        """Closes the database. An App dropped without this is held in a reference cycle until the
+        garbage collector runs, and on Windows its open file keeps its folder from being deleted."""
+        self.store.db.close()
+
     def is_viewer(self, user):
         return user in self.viewers or user in self.monitors.names() or self.is_owner(user)
 
