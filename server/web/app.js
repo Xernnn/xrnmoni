@@ -3,7 +3,7 @@
 // Everything shown comes from agents, and window and page titles are chosen by whatever app or
 // website was open, so text only ever goes in through textContent, never as HTML.
 import { dayBounds, hourMarks, parseKey, shiftKey, today, weekBounds, weekDays } from "./dates.js";
-import { ONLINE_S, clockJump, online as heard, problems } from "./live.js";
+import { ONLINE_S, clockJump, nowState, online as heard, problems } from "./live.js";
 
 const CLIENT = { "X-Xrn-Client": "xrnmoni" };
 const AWAY = { idle: "Idle", locked: "Locked", sleep: "Asleep" };
@@ -391,9 +391,10 @@ function when(ts) {
 
 function nowText(info) {
   if (info && info.silent) return `Not heard from since ${when(info.silent.since)}`;
-  const n = info && info.now;
-  if (!n || !online(info)) return "";
+  const n = nowState(info, nowS());
+  if (!n) return "";
   if (n.type in AWAY) return AWAY[n.type];
+  if (n.type in GAPS) return GAPS[n.type];
   const what = n.type === "app" ? n.app : n.domain;
   const detail = n.domain && n.type === "app" ? n.domain : n.page || n.title;
   return [what, detail].filter(Boolean).join(" · ");
