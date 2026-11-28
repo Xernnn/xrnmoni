@@ -391,4 +391,22 @@ class TrackerTest {
         assertEquals("+1h 5m", Tracker.jumpLabel(65 * 60_000L))
         assertEquals("+2d", Tracker.jumpLabel(2 * 86_400_000L + 10_000))
     }
+
+    @Test fun theRoundsAfterTheScreenGoesOffSendTheSleep() {
+        // Chat until the screen goes off at 10:00:20; the rounds the service runs after that, each
+        // reading up to its time less the read lag, as the Recorder does.
+        val off = at(10, 0, 20)
+        val usage = listOf(Usage(at(10, 0), ACTIVITY_RESUMED, "com.example.chat"), Usage(off, SCREEN_NON_INTERACTIVE, "android"))
+        var s = tracker.run(state(at(9, 59)), usage, at(9, 59), off - 1_000).state
+        val sent = mutableListOf<Event>()
+        for (after in Tracker.SCREEN_OFF_ROUNDS_MS) {
+            val end = off + after - com.xern.xrnmoni.data.Recorder.LAG_MS
+            val step = tracker.run(s, usage, s.cursor, end)
+            sent += step.events
+            s = step.state
+        }
+        assertEquals(listOf("app", "Chat", secs(at(10, 0)), secs(off)), shape(sent).first())
+        assertEquals("sleep", sent.last().type)
+        assertEquals(secs(off), sent.last().start, 0.0)
+    }
 }
