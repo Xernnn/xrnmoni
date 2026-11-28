@@ -26,7 +26,7 @@
   --good: #0ca30c;
   --warn: #e0a030;
   --stopped: #a8742a;
-  --nodata: #6b5a3a;
+  --nodata: #6e6d66;
   --tip: #2c2c2a;
   font: 13px/1.45 "MiSans Latin", "MiSans", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
 }
@@ -59,7 +59,7 @@
   --good: #008300;
   --warn: #b06d00;
   --stopped: #d39a45;
-  --nodata: #e3cfa6;
+  --nodata: #b5b4ac;
   --tip: #ffffff;
 }
 
