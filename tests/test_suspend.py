@@ -60,6 +60,47 @@ class NoticeTest(unittest.TestCase):
         self.assertTrue(self.sender.wake.is_set())
 
 
+class PowerNoticesTest(unittest.TestCase):
+    """One sleep point per suspend, and the display going off ends watching."""
+
+    def setUp(self):
+        self.server = FakeServer()
+        self.addCleanup(self.server.close)
+        self.sender = agent.Sender(config(server_url=self.server.url), agent.Spool(":memory:"))
+        self.tracker = agent.Tracker(config(), self.sender.put_many, FakeBackend())
+        self.clock = Clock(T0)
+        self.power = agent.PowerNotices(self.sender, self.tracker, now=self.clock)
+
+    def points(self):
+        self.sender.flush(2.0)
+        return [e for e in self.server.events() if e["type"] == "sleep"]
+
+    def test_display_off_then_suspend_is_one_point(self):
+        self.power.display_off()
+        self.clock.t += 30
+        self.power.suspend()
+        self.assertEqual([(e["ts_start"], e["ts_end"]) for e in self.points()], [(T0, T0)])
+        self.assertEqual(self.tracker._display_off_at, T0)
+
+    def test_each_suspend_after_a_resume_gets_its_own(self):
+        self.power.suspend()
+        self.power.resume()
+        self.clock.t += 600
+        self.power.display_off()
+        self.power.display_on()
+        self.clock.t += 600
+        self.power.suspend()
+        self.assertEqual(len(self.points()), 3)
+        self.assertIsNone(self.tracker._display_off_at)
+
+    def test_display_off_doesnt_hold_up_the_window_thread(self):
+        self.sender._send_lock.acquire()          # a post in flight
+        self.addCleanup(self.sender._send_lock.release)
+        started = time.monotonic()
+        self.power.display_off()
+        self.assertLess(time.monotonic() - started, 0.2)
+
+
 class WakeAfterNoticeTest(unittest.TestCase):
     """The sleep interval sent on the wake stays: the point and it overlap, which the hub
     takes (separate ids, sleep wins), and a real suspend is still sleep, not "paused"."""
@@ -104,6 +145,19 @@ class WindowsPowerTest(unittest.TestCase):
         self.assertEqual(self.msg(platform_win.PBT_APMRESUMEAUTOMATIC), 1)
         self.assertEqual(self.msg(platform_win.PBT_APMRESUMESUSPEND), 1)
         self.assertEqual(self.calls, ["suspend", "resume", "resume"])
+
+    def test_the_display_has_its_own_notices_when_the_agent_takes_them(self):
+        platform_win.watch_power(on_suspend=lambda: self.calls.append("suspend"),
+                                 on_resume=lambda: self.calls.append("resume"),
+                                 on_display_off=lambda: self.calls.append("off"),
+                                 on_display_on=lambda: self.calls.append("on"))
+        display = platform_win.GUID_CONSOLE_DISPLAY_STATE
+        self.settings = {1: (display, platform_win.DISPLAY_OFF), 3: (display, platform_win.DISPLAY_ON)}
+        self.msg(platform_win.PBT_POWERSETTINGCHANGE, 1)
+        self.msg(platform_win.PBT_APMSUSPEND)
+        self.msg(platform_win.PBT_APMRESUMEAUTOMATIC)
+        self.msg(platform_win.PBT_POWERSETTINGCHANGE, 3)
+        self.assertEqual(self.calls, ["off", "suspend", "resume", "on"])
 
     def test_the_display_going_off_is_a_suspend_notice_and_on_a_resume(self):
         display = platform_win.GUID_CONSOLE_DISPLAY_STATE

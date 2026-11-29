@@ -668,6 +668,11 @@ AWAY = ("idle", "locked", "sleep")  # no app or page time is counted in these
 # An audible-tab report from the extension holds idle off for this long. The extension
 # reports every 30 s while a tab plays, so this allows two missed reports.
 AUDIBLE_FRESH = 90.0
+# Watching stands in for input only this long after the last real input: a child asleep with
+# autoplay running, or a game left at its pause menu, isn't hours of use. After that it is
+# idle, dated from when the cap ran out.
+AUDIBLE_CAP = 2 * 3600.0
+FULLSCREEN_CAP = 3600.0
 
 
 def next_midnight(ts):
@@ -776,7 +781,9 @@ class Tracker:
     `audible` reports, note_audible) or the window in front covers its whole monitor (a
     video or game in fullscreen; the backend's optional is_fullscreen), no input for
     afk_threshold seconds is not idle. Idle then starts afk_threshold after the watching
-    ended, as if that had been the last input."""
+    ended, as if that had been the last input. Watching holds for at most AUDIBLE_CAP
+    (sound) or FULLSCREEN_CAP (fullscreen) after the last real input, and not at all while
+    the display is off (display_off): then it is idle, or locked."""
 
     def __init__(self, cfg, put_many, backend, now=time.time, clock=None, awake=None,
                  on_tick=None):
@@ -795,6 +802,7 @@ class Tracker:
         self._lock = threading.Lock()
         self._audible_at = None   # when the extension last said its tab in front plays sound
         self._watched_at = None   # the last tick at which watching stood in for input
+        self._display_off_at = None   # when the display went off (Windows' notice), until on
 
     def _emit(self, cur, end):
         events = []
@@ -826,11 +834,21 @@ class Tracker:
         self._audible_at = at
         self.wake.set()
 
-    def _watching(self, now):
+    def display_off(self, at):
+        """The display went off (window thread): nobody is watching it, whatever plays."""
+        self._display_off_at = at
+        self.wake.set()
+
+    def display_on(self):
+        self._display_off_at = None
+        self.wake.set()
+
+    def _watching(self, now, idle):
+        """Whether watching stands in for input, `idle` seconds after the last real input."""
         audible = self._audible_at
-        if audible is not None and 0 <= now - audible <= AUDIBLE_FRESH:
+        if audible is not None and 0 <= now - audible <= AUDIBLE_FRESH and idle < AUDIBLE_CAP:
             return True
-        return bool(self._probe("is_fullscreen"))
+        return idle < FULLSCREEN_CAP and bool(self._probe("is_fullscreen"))
 
     def away_periods(self, after):
         """Idle, locked and sleep periods ending after `after`, the open one included
@@ -880,10 +898,15 @@ class Tracker:
             idle = 0.0
         if self._watched_at is not None and now < self._watched_at:
             self._watched_at = None          # the clock was set back
-        if idle >= self.cfg.afk_threshold and self._watching(now):
+        off = self._display_off_at
+        if off is not None and (now < off or now - idle > off + 1):
+            off = self._display_off_at = None   # input since: the display is on (notice missed)
+        if off is None and idle >= self.cfg.afk_threshold and self._watching(now, idle):
             self._watched_at = now
         if self._watched_at is not None:
             idle = min(idle, now - self._watched_at)
+        if off is not None:
+            return "idle", min(off, now - idle), None, None   # the display is off: nobody there
         if idle >= self.cfg.afk_threshold:
             return "idle", now - idle, None, None  # since input (or watching) stopped
         try:
@@ -997,6 +1020,49 @@ def on_resume(sender, tracker):
     sender.wake.set()
 
 
+class PowerNotices:
+    """The power notices, as the agent's hidden window or logind gives them.
+
+    One `sleep` point per suspend: Windows may say the display went off and then that it
+    suspends, and each used to post a point. The display going off also ends watching (the
+    tracker is idle, or locked, until it is on again), and posts its point without holding
+    up the window's thread: a suspend notice that follows must answer within about 2 s."""
+
+    def __init__(self, sender, tracker, now=time.time):
+        self.sender, self.tracker, self.now = sender, tracker, now
+        self._said = False
+        self._lock = threading.Lock()
+
+    def _point(self):
+        """Put the sleep point unless one went since the last resume; True if it did now."""
+        with self._lock:
+            first, self._said = not self._said, True
+        if first:
+            at = self.now()
+            self.sender.put({"type": "sleep", "ts_start": at, "ts_end": at, "duration": 0.0})
+        self.tracker.wake.set()
+        return first
+
+    def suspend(self):
+        self._point()
+        return self.sender.flush(SUSPEND_FLUSH_S)
+
+    def display_off(self):
+        self.tracker.display_off(self.now())
+        if self._point():
+            threading.Thread(target=self.sender.flush, args=(SUSPEND_FLUSH_S,), daemon=True,
+                             name="display-off-flush").start()
+
+    def resume(self):
+        with self._lock:
+            self._said = False
+        on_resume(self.sender, self.tracker)
+
+    def display_on(self):
+        self.tracker.display_on()
+        self.resume()
+
+
 def stop_reason(platform, signum):
     """Why the agent is stopping, for its shutdown event and the next start: "system" when
     the session or the machine is ending, else "stopped" (by hand: the stop script, a
@@ -1074,9 +1140,10 @@ def main():
     if configure:  # Linux: idle threshold for the Wayland notification, wake-ups on changes
         configure(afk_threshold=cfg.afk_threshold, on_change=tracker.wake.set)
     watch_power = getattr(backend, "watch_power", None)
-    if watch_power:  # the notices before a suspend and after the wake
-        watch_power(on_suspend=lambda: on_suspend(sender, tracker),
-                    on_resume=lambda: on_resume(sender, tracker))
+    if watch_power:  # the notices before a suspend and after the wake, and the display's
+        power = PowerNotices(sender, tracker)
+        watch_power(on_suspend=power.suspend, on_resume=power.resume,
+                    on_display_off=power.display_off, on_display_on=power.display_on)
 
     signals = []
 
