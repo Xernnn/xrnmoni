@@ -412,6 +412,15 @@ class TrackerTest {
         assertEquals(0L, Tracker.anchor(set, 1_500).offset)
     }
 
+    @Test fun networkTimePuttingRightAClockMinutesFastEndsWithNoOffset() {
+        // The clock ran 2 minutes fast; network time sets it right, which the tracker can't tell from
+        // a person setting it back 2 minutes. The hub's clock, at the next post, puts the offset right.
+        val first = tracker.clock(state(at(10, 2)), at(10, 2), elapsed = 7_200_000, boot = "count 5")
+        val corrected = tracker.clock(first.state, at(10, 1), elapsed = 7_260_000, boot = "count 5")
+        assertEquals(-120_000L, corrected.state.offset)
+        assertEquals(0L, Tracker.anchor(corrected.state, 700).offset)
+    }
+
     @Test fun clockChangesAreLabelledByTheirTwoLargestUnits() {
         assertEquals("+2d 3h", Tracker.jumpLabel(2 * 86_400_000L + 3 * 3_600_000L + 4 * 60_000L))
         assertEquals("-45m", Tracker.jumpLabel(-45 * 60_000L))
