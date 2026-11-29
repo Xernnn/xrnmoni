@@ -146,5 +146,17 @@ class SenderTest(unittest.TestCase):
         self.assertEqual((body["device"], body["os"]), ("test-pc", agent.OS_NAME))
 
 
+
+
+class SyncTest(unittest.TestCase):
+    def test_the_spool_syncs_normally_not_on_every_tick(self):
+        import os, shutil, tempfile
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        spool = agent.Spool(os.path.join(d, "spool.sqlite"))
+        self.addCleanup(spool.close)
+        self.assertEqual(spool._db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+        self.assertEqual(spool._db.execute("PRAGMA synchronous").fetchone()[0], 1)   # NORMAL
+
 if __name__ == "__main__":
     unittest.main()
