@@ -178,6 +178,18 @@ class CollectorTest {
         assertEquals(1, phone.asked) // once a boot
     }
 
+    @Test fun aClockSetAMonthAheadDropsNothingThatWaitsToBeSent() {
+        // Offline (nothing is sent here), the child sets the clock 31 days ahead for one round: the
+        // outbox's 30-day cap must count in the time as it is, not in the clock as set.
+        val phone = Phone(day.take(3))
+        phone.rounds(at(10, 1), at(10, 25))
+        val waiting = queued().filter { it.type == "app" }.size
+        phone.shift = 31 * 86_400_000L
+        phone.round(at(10, 26))
+        assertEquals(waiting + 1, queued().filter { it.type == "app" }.size)
+        assertEquals(listOf("+31d"), queued().filter { it.type == "clock" }.map { it.title })
+    }
+
     @Test fun aHubGoneForHalfADayNoLongerHoldsTheHistoryBack() {
         val phone = Phone(day.take(3))
         phone.bootAt = at(10, 0) - 13 * 3_600_000L
