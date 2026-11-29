@@ -64,13 +64,30 @@ fi
 
 # Does the hub take the token? An empty batch posted with it, as the agent posts. A typo used to
 # install "fine" and record into a spool the hub refused for ever, which only the journal showed.
-# Exit 3 when the hub refuses it; an unreachable hub is only reported (the agent keeps what it
-# records until it answers). Skipped while the config still has the example's token.
+# Exit 3 only when the hub refuses it (401, 403); an unreachable hub, or one refusing this
+# address for a while (429), is only reported: the agent keeps what it records until it answers.
+# Skipped while the config still has the example's token. Python 3.10 has no tomllib: tomli (the
+# agent's own requirement there), else the three plain keys read from the file.
 check_token() {
   "$venv/bin/python" - "$config" <<'PY'
-import json, sys, tomllib, urllib.error, urllib.request
+import json, re, sys, urllib.error, urllib.request
+try:
+    import tomllib
+except ImportError:
+    try:
+        import tomli as tomllib
+    except ImportError:
+        tomllib = None
 with open(sys.argv[1], "rb") as f:
-    cfg = tomllib.load(f)
+    raw = f.read()
+if tomllib:
+    cfg = tomllib.loads(raw.decode("utf-8"))
+else:
+    cfg = {}
+    for key in ("server_url", "token", "device"):
+        m = re.search(rf'(?m)^{key}\s*=\s*("(?:[^"\\]|\\.)*")', raw.decode("utf-8"))
+        if m:
+            cfg[key] = json.loads(m.group(1))
 url, token = str(cfg.get("server_url", "")), str(cfg.get("token", ""))
 if not url or not token or token == "change-me":
     sys.exit(0)
@@ -86,8 +103,8 @@ except urllib.error.HTTPError as e:
         print("token refused by the hub")
         sys.exit(3)
     if e.code == 429:
-        print("the hub refuses this address for 15 minutes after too many wrong tokens")
-        sys.exit(3)
+        print("the hub refuses this address for 15 minutes after too many wrong tries: check again later")
+        sys.exit(0)
     print(f"hub not reachable (it said {e.code})")
     sys.exit(0)
 except (OSError, ValueError) as e:
@@ -100,10 +117,14 @@ else:
 PY
 }
 
-if ! check_token; then
+check=0
+check_token || check=$?
+if [[ $check -eq 3 ]]; then
   echo "Not starting with a token the hub refuses: make a new one on the dashboard (Devices)," >&2
   echo "then run linux/install.sh --token <token> again." >&2
   exit 1
+elif [[ $check -ne 0 ]]; then
+  echo "Could not check the token with the hub (see above); installing anyway." >&2
 fi
 
 # systemd reads % as a specifier and the paths are quoted in ExecStart
