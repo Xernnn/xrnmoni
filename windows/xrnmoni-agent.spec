@@ -12,7 +12,7 @@ ROOT = os.path.dirname(SPECPATH)
 a = Analysis(
     [os.path.join(SPECPATH, "launcher.py")],
     pathex=[os.path.join(ROOT, "agent")],
-    hiddenimports=["agent", "platform_win"],
+    hiddenimports=["agent", "platform_win", "truststore"],
     excludes=["platform_linux", "Xlib", "tkinter"],
 )
 pyz = PYZ(a.pure)

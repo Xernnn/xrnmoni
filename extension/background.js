@@ -83,9 +83,11 @@ function interval(page, startTs, endTs) {
     duration: endTs - startTs });
 }
 
+// The page leaves the front: its last stretch says it no longer plays sound, so the agent
+// stops counting it as somebody watching (it used to carry the page's last "audible: true").
 async function stop(endTs) {
-  if (current && endTs > current.start) {
-    await post(interval(current, current.start, endTs));
+  if (current && (endTs > current.start || (current.audible && endTs >= current.start))) {
+    await post(interval(Object.assign({}, current, { audible: false }), current.start, endTs));
   }
   current = null;
   await saveCurrent();
@@ -125,25 +127,25 @@ async function reeval() {
   if (!current || current.url !== page.url || !current.private !== !page.private) {
     await stop(t);
     await start(page, t);
-    if (page.audible) await heartbeat();   // tell the agent at once that sound plays
+    if (page.audible) await heartbeat(true);   // tell the agent at once that sound plays
   } else if (current.title !== page.title || !current.audible !== !page.audible) {
-    const started = page.audible && !current.audible;
+    const changed = !current.audible !== !page.audible;
     current.title = page.title; // same page, title updated (e.g. SPA)
     current.audible = page.audible;
     await saveCurrent();
-    if (started) await heartbeat();
+    if (changed) await heartbeat(true);   // tell the agent at once: sound started, or stopped
   }
 }
 
 // Heartbeat: finalize the current chunk and immediately continue it, so long
 // sessions are recorded incrementally and survive SW termination.
-async function heartbeat() {
+async function heartbeat(changed = false) {
   await ready;
   if (current && idleState === "idle" && !current.audible) { await stop(now()); return; }
   if (current) {
     const t = now();
-    // an audible tab posts even a moment: that is how the agent hears the sound started
-    if (t > current.start || (current.audible && t >= current.start)) {
+    // a change of sound posts even a moment: that is how the agent hears it started or stopped
+    if (t > current.start || ((current.audible || changed) && t >= current.start)) {
       await post(interval(current, current.start, t));
       current.start = t;
       await saveCurrent();

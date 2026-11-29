@@ -151,6 +151,46 @@ class InstallTest(unittest.TestCase):
         self.assertIn("hub not reachable", out)
         self.assertEqual(self.calls()[-1], "systemctl --user restart xrnmoni-agent.service")
 
+    def test_python_3_10_without_tomllib_still_checks_the_token(self):
+        # Ubuntu 22.04's Python has no tomllib: the check died with a traceback, and any exit
+        # but 0 was taken for a refusal ("Not starting with a token the hub refuses").
+        block = os.path.join(self.home, "no-tomllib")
+        os.makedirs(block)
+        with open(os.path.join(block, "tomllib.py"), "w") as f:
+            f.write("raise ImportError('no tomllib before Python 3.11')\n")
+        with open(os.path.join(block, "tomli.py"), "w") as f:
+            f.write("raise ImportError('not installed')\n")
+        python = os.path.join(self.venv, "bin", "python")
+        os.remove(python)
+        with open(python, "w") as f:
+            f.write(f'#!/bin/sh\nPYTHONPATH="{block}" exec "{sys.executable}" "$@"\n')
+        os.chmod(python, stat.S_IRWXU)
+        token = "xrnmoni_0a1b2c3d_" + "Q" * 43
+        out = self.install("--hub", self.hub({token}), "--token", token, "--device", 'Sam "PC"')
+        self.assertIn("token accepted", out)
+        self.assertEqual(self.seen, [token])
+        out = self.install("--token", "xrnmoni_typo_" + "A" * 43, code=1)
+        self.assertIn("token refused", out)
+
+    def test_a_hub_refusing_the_address_for_a_while_warns_and_installs(self):
+        server = FakeServer(lambda body: (429, {"error": "too many"}))
+        self.addCleanup(server.close)
+        out = self.install("--hub", server.url, "--token", "xrnmoni_" + "C" * 43, "--device", "sam-laptop")
+        self.assertIn("15 minutes", out)
+        self.assertEqual(self.calls()[-1], "systemctl --user restart xrnmoni-agent.service")
+
+    def test_a_check_that_fails_some_other_way_warns_and_installs(self):
+        python = os.path.join(self.venv, "bin", "python")
+        os.remove(python)
+        with open(python, "w") as f:      # a python that runs the rest but dies on the check
+            f.write(f'#!/bin/sh\nif [ "$1" = "-" ] && [ "$#" -eq 2 ]; then exit 1; fi\n'
+                    f'exec "{sys.executable}" "$@"\n')
+        os.chmod(python, stat.S_IRWXU)
+        out = self.install("--hub", "http://127.0.0.1:9/xrnmoni", "--token", "xrnmoni_" + "D" * 43,
+                           "--device", "sam-laptop")
+        self.assertIn("Could not check the token", out)
+        self.assertEqual(self.calls()[-1], "systemctl --user restart xrnmoni-agent.service")
+
     def test_an_unknown_option_changes_nothing(self):
         env = dict(os.environ, HOME=self.home, XDG_CONFIG_HOME=self.config_home,
                    XRNMONI_VENV=self.venv, PATH=self.bin + os.pathsep + os.environ["PATH"])
