@@ -370,14 +370,16 @@ def _interrupt_main(reason):
         _thread.interrupt_main()
 
 
-_power = {"suspend": None, "resume": None}
+_power = {"suspend": None, "resume": None, "display_off": None, "display_on": None}
 
 
-def watch_power(on_suspend=None, on_resume=None):
+def watch_power(on_suspend=None, on_resume=None, on_display_off=None, on_display_on=None):
     """The agent's callbacks for the hidden window's power notices: on_suspend when the
-    machine is about to suspend (or its display goes off), on_resume when it is back. They
-    run on the window's thread; on_suspend may take up to ~1.5 s (Windows waits ~2 s)."""
-    _power["suspend"], _power["resume"] = on_suspend, on_resume
+    machine is about to suspend, on_resume when it is back, on_display_off / on_display_on
+    for the display (without those, the display's notices go to on_suspend / on_resume).
+    They run on the window's thread; on_suspend may take up to ~1.5 s (Windows waits ~2 s)."""
+    _power.update(suspend=on_suspend, resume=on_resume, display_off=on_display_off,
+                  display_on=on_display_on)
 
 
 def _power_event(kind):
@@ -425,9 +427,9 @@ class _SessionEnd:
                 return 1
             if guid == GUID_CONSOLE_DISPLAY_STATE:
                 if value == DISPLAY_OFF:
-                    _power_event("suspend")
+                    _power_event("display_off" if _power.get("display_off") else "suspend")
                 elif value == DISPLAY_ON:
-                    _power_event("resume")
+                    _power_event("display_on" if _power.get("display_on") else "resume")
         return 1   # TRUE: nothing here refuses a suspend
 
     def on_message(self, msg, wparam, lparam=0):
