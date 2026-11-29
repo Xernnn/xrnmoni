@@ -1147,6 +1147,27 @@ class DownloadsTest(HubTest):
             self.assertIn(b'src="get.js"', body)
 
 
+class UneraseTest(unittest.TestCase):
+    def test_a_long_stored_stretch_doesnt_make_every_lookup_scan_the_range(self):
+        # Each away stretch looked back as far as the longest active one. One week-long row (made
+        # up, or from an old agent) made every lookup walk every stretch before it: a week's view
+        # took minutes on the server phone. Counted here by the end comparisons the scan makes.
+        calls = [0]
+
+        class End(float):
+            def __gt__(self, other):
+                calls[0] += 1
+                return float.__gt__(self, other)
+
+        n = 1500
+        active = [(T0 + i * 120, End(T0 + i * 120 + 60), T0 + i * 120 + 60) for i in range(n)]
+        active.append((T0, T0 + 7 * 86400, T0 + 7 * 86400))  # received after the idle minutes: it erases none
+        aways = [(T0 + i * 120 + 60, T0 + i * 120 + 120, "idle", T0 + i * 120 + 120) for i in range(n)]
+        out = srv.unerased(aways, active)
+        self.assertEqual(n, len(out))  # each idle minute stands: it came with the app time
+        self.assertLess(calls[0], 10 * n)
+
+
 class DayTest(HubTest):
     """What the dashboard draws a day from."""
 
