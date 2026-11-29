@@ -159,6 +159,9 @@ class Spool:
             os.makedirs(os.path.dirname(os.path.abspath(path)), mode=0o700, exist_ok=True)
         self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self._db.execute("PRAGMA journal_mode=WAL")
+        # WAL with NORMAL: a crash of the agent loses nothing committed; only a power cut can
+        # lose the last commits. FULL synced every tick's state to disk, ~43,000 times a day.
+        self._db.execute("PRAGMA synchronous=NORMAL")
         self._db.execute(
             "CREATE TABLE IF NOT EXISTS outbox ("
             " seq INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, event TEXT NOT NULL)")
@@ -218,6 +221,27 @@ class Spool:
             self._db.close()
 
 
+HUB_STATE_FILE = "hub-state.json"   # how the hub last answered, for windows\status.ps1
+HUB_STATE_EVERY_S = 300.0
+
+
+def use_system_trust():
+    """Check the hub's certificate against the system's own trust store, as Windows and its
+    PowerShell (the installers' token check) do, not certifi's list: an antivirus or a school
+    proxy that scans HTTPS puts its own root there, and the agent then failed every post with
+    SSLError while install.bat said "token accepted". True when it is in use."""
+    try:
+        import truststore
+    except ImportError:
+        return False
+    try:
+        truststore.inject_into_ssl()
+        return True
+    except Exception as e:
+        log(f"[sender] the system trust store can't be used ({e!r}); using certifi's")
+        return False
+
+
 # Answers that say the request, not the events, is wrong (token, address, rate limit):
 # keep everything and try again later instead of dropping good data.
 KEEP_STATUSES = {401, 403, 404, 405, 407, 408, 409, 425, 429}
@@ -247,8 +271,30 @@ class Sender(threading.Thread):
         self._send_lock = threading.Lock()   # one batch in flight: the thread's, or flush()'s
         # How the hub last answered: "ok", "refused" (the token: 401, 403, 429),
         # "unreachable" (no answer, a 5xx, or an answer that isn't the hub's), or None before
-        # the first post. The bridge passes it to the extension's options page.
+        # the first post. The bridge passes it to the extension's options page, and it is kept
+        # in hub-state.json beside the spool for windows\status.ps1.
         self.hub = None
+        self.state_path = (None if spool.path == ":memory:" else
+                           os.path.join(os.path.dirname(os.path.abspath(spool.path)), HUB_STATE_FILE))
+        self._state_written = None
+
+    def _set_hub(self, state, code=None):
+        """Note how the hub answered; write it out when it changes, and every few minutes so
+        its time says the agent is still trying."""
+        now = time.time()
+        changed = state != self.hub
+        self.hub = state
+        if not self.state_path or not (changed or self._state_written is None
+                                       or now - self._state_written >= HUB_STATE_EVERY_S):
+            return
+        self._state_written = now
+        try:
+            tmp = self.state_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"hub": state, "code": code, "at": now}, f)
+            os.replace(tmp, self.state_path)
+        except OSError as e:
+            log(f"[sender] could not write {self.state_path}: {e}")
 
     def put(self, event):
         self.put_many([event])
@@ -270,7 +316,7 @@ class Sender(threading.Thread):
             r = self.session.post(self.url, json=body, headers=self.headers,
                                   timeout=timeout or self.timeout)
         except requests.RequestException as e:
-            self.hub = "unreachable"
+            self._set_hub("unreachable")
             log(f"[sender] server unreachable, {len(self.spool)} events kept ({e})")
             return "keep"
         if 200 <= r.status_code < 300:
@@ -280,17 +326,17 @@ class Sender(threading.Thread):
                 reply = None
             if not isinstance(reply, dict) or reply.get("ok") is not True:
                 # a proxy or captive portal answered, not the xrnmoni server
-                self.hub = "unreachable"
+                self._set_hub("unreachable", r.status_code)
                 log(f"[sender] unexpected answer from {self.url}: {r.text[:120]!r}; events kept")
                 return "keep"
-            self.hub = "ok"
+            self._set_hub("ok", r.status_code)
             for rej in reply.get("rejected") or []:
                 log(f"[sender] server rejected an event, dropped: {rej}")
             return "ok"
         if r.status_code in (401, 403, 429):
-            self.hub = "refused"
+            self._set_hub("refused", r.status_code)
         elif r.status_code >= 500 or r.status_code in KEEP_STATUSES:
-            self.hub = "unreachable"
+            self._set_hub("unreachable", r.status_code)
         if r.status_code >= 500 or r.status_code in KEEP_STATUSES:
             log(f"[sender] server said {r.status_code}: {r.text[:120]}; events kept")
             return "keep"
@@ -428,6 +474,10 @@ class ExtensionWatch:
 
     LIMIT = 300.0
     MAX_STEP = 10.0   # one tick never counts for more (a gap was no browser time)
+    # Only time with real input counts: the extension stops posting when the browser says
+    # the machine is idle, while the agent may still count a silent fullscreen video or a
+    # game played with a controller as somebody there.
+    INPUT_S = 60.0
 
     def __init__(self, status):
         self.status = status
@@ -435,9 +485,9 @@ class ExtensionWatch:
         self.last = None
         self._lock = threading.Lock()
 
-    def tick(self, now, part):
+    def tick(self, now, part, idle=None):
         browsing = bool(part and part.get("type") == "app" and is_browser(part.get("app"))
-                        and part.get("title") != PRIVATE)
+                        and part.get("title") != PRIVATE and (idle is None or idle < self.INPUT_S))
         with self._lock:
             if browsing and self.last is not None and now > self.last:
                 self.front += min(now - self.last, self.MAX_STEP)
@@ -637,10 +687,15 @@ class _BridgeHandler(BaseHTTPRequestHandler):
         n = 0
         tracker = self.server.tracker
         # A tab playing sound in the browser in front: someone is watching or listening, so
-        # the agent doesn't call the machine idle (and doesn't cut this page time) for it.
-        if tracker and hasattr(tracker, "note_audible") and any(
-                it.get("audible") is True and now - it["ts_end"] <= AUDIBLE_FRESH for it in items):
-            tracker.note_audible(now)
+        # the agent doesn't call the machine idle (and doesn't cut this page time) for it. The
+        # newest stretch that says decides: a tab gone quiet ends the hold at once.
+        said = [it for it in items if "audible" in it]
+        if tracker and hasattr(tracker, "note_audible") and said:
+            newest = max(said, key=lambda it: it["ts_end"])
+            if newest["audible"] is False:
+                tracker.note_audible(now, False)
+            elif now - newest["ts_end"] <= AUDIBLE_FRESH:
+                tracker.note_audible(now)
         for e in events:
             away = tracker.away_periods(e["ts_start"]) if tracker else []
             kept = subtract(e["ts_start"], e["ts_end"], away)
@@ -668,6 +723,11 @@ AWAY = ("idle", "locked", "sleep")  # no app or page time is counted in these
 # An audible-tab report from the extension holds idle off for this long. The extension
 # reports every 30 s while a tab plays, so this allows two missed reports.
 AUDIBLE_FRESH = 90.0
+# Watching stands in for input only this long after the last real input: a child asleep with
+# autoplay running, or a game left at its pause menu, isn't hours of use. After that it is
+# idle, dated from when the cap ran out.
+AUDIBLE_CAP = 2 * 3600.0
+FULLSCREEN_CAP = 3600.0
 
 
 def next_midnight(ts):
@@ -730,14 +790,55 @@ def stopped_events(start, end, why):
              "ts_start": a, "ts_end": b, "duration": b - a} for a, b in pieces(start, end)]
 
 
-def recover(saved, now, boot_id, boot_at, limit):
+def sleep_events(start, end):
+    return [{"id": new_id(), "type": "sleep", "ts_start": a, "ts_end": b, "duration": b - a}
+            for a, b in pieces(start, end)]
+
+
+# With no way to tell how much of a gap the machine was awake, at most this much of it is
+# sent as not recording: a killed agent is restarted within 5 minutes while the machine is on.
+ENDED_UNKNOWN_S = 600.0
+
+
+def _gap(start, end, why, limit, awake_for=None, slept=None):
+    """The events for [start, end], a gap in the same boot that the agent wasn't running:
+
+    - `awake_for` (the awake clock's move, which stops in suspend): that much of it is
+      `stopped`, from its start (the 5-minute restart comes soon after a wake), and the rest
+      `sleep`;
+    - else `slept` (Windows' own log of its sleeps, where the awake clock can't be trusted):
+      the time between those sleeps is `stopped`, the sleeps `sleep`;
+    - else at most ENDED_UNKNOWN_S of it, from its start, and nothing about the rest: a lid
+      closed overnight just after the agent was ended isn't a night "not recording"."""
+    if awake_for is not None:
+        up = min(max(awake_for, 0.0), end - start)
+        out = stopped_events(start, start + up, why) if up > limit else []
+        return out + sleep_events(start + up, end)
+    if slept is not None:
+        slept = sorted((max(a, start), min(b, end)) for a, b in slept if b > start and a < end)
+        out = []
+        for a, b in subtract(start, end, slept):
+            if b - a > limit:
+                out += stopped_events(a, b, why)
+        for a, b in slept:
+            if b > a:
+                out += sleep_events(a, b)
+        return sorted(out, key=lambda e: e["ts_start"])
+    return stopped_events(start, min(end, start + ENDED_UNKNOWN_S), why)
+
+
+def recover(saved, now, boot_id, boot_at, limit, awake=None, sleeps=None):
     """What to send at start for the time since the last run, from its saved last tick:
 
     - the open interval's unsent part, up to that tick, when it didn't stop cleanly (a crash
       or End task lost it; it was what the machine was doing);
-    - in the same boot, a `stopped` interval from that tick to now: "ended" when it didn't
-      stop cleanly, "stopped" when it was stopped by hand (a logoff or shutdown, "system",
-      is no gap: nobody was there);
+    - in the same boot, the time since that tick (_gap): `stopped` for the part the machine
+      was awake, "ended" when it didn't stop cleanly, "stopped" when it was stopped by hand
+      (a logoff or shutdown, "system", is no gap: nobody was there), and `sleep` for the part
+      it wasn't. The awake clock now (`awake`) against the saved one says how much was awake;
+      `sleeps(start, end)` (Windows' log of its sleeps) says when it slept, where that clock
+      can't be trusted (Modern Standby). Windows' Fast Startup keeps the boot across a
+      "shutdown", so this is how a night after an End task isn't all "ended";
     - in another boot, nothing more: the machine went off, and its boot says when it came back.
     """
     if not isinstance(saved, dict) or not _number(saved.get("wall")) or saved["wall"] > now:
@@ -753,7 +854,15 @@ def recover(saved, now, boot_id, boot_at, limit):
                 e["app"], e["title"] = part.get("app"), part.get("title")
             out.append(e)
     if same_boot(saved, boot_id, boot_at) and now - wall > limit and clean != "system":
-        out += stopped_events(wall, now, "ended" if clean is None else "stopped")
+        was = saved.get("awake")
+        awake_for = awake - was if _number(was) and _number(awake) and awake >= was else None
+        slept = None
+        if awake_for is None and sleeps:
+            try:
+                slept = sleeps(wall, now)
+            except Exception as e:
+                log(f"[agent] the system's sleep log is unreadable: {e!r}")
+        out += _gap(wall, now, "ended" if clean is None else "stopped", limit, awake_for, slept)
     return out
 
 
@@ -776,7 +885,9 @@ class Tracker:
     `audible` reports, note_audible) or the window in front covers its whole monitor (a
     video or game in fullscreen; the backend's optional is_fullscreen), no input for
     afk_threshold seconds is not idle. Idle then starts afk_threshold after the watching
-    ended, as if that had been the last input."""
+    ended, as if that had been the last input. Watching holds for at most AUDIBLE_CAP
+    (sound) or FULLSCREEN_CAP (fullscreen) after the last real input, and not at all while
+    the display is off (display_off): then it is idle, or locked."""
 
     def __init__(self, cfg, put_many, backend, now=time.time, clock=None, awake=None,
                  on_tick=None):
@@ -786,7 +897,7 @@ class Tracker:
         self.now = now
         self.clock = clock or (lambda: elapsed_clock(backend))
         self.awake = awake or (lambda: awake_clock(backend))
-        self.on_tick = on_tick   # (now, elapsed, open part or None) after every tick
+        self.on_tick = on_tick   # (now, elapsed, open part or None, awake) after every tick
         # the open interval; "start" is where its unsent part begins
         self.cur = None  # {"type", "app", "title", "start"}
         self.last = None  # (wall, elapsed, awake) at the previous tick
@@ -795,6 +906,8 @@ class Tracker:
         self._lock = threading.Lock()
         self._audible_at = None   # when the extension last said its tab in front plays sound
         self._watched_at = None   # the last tick at which watching stood in for input
+        self._display_off_at = None   # when the display went off (Windows' notice), until on
+        self.input_idle = None   # seconds since real input at the last tick
 
     def _emit(self, cur, end):
         events = []
@@ -821,16 +934,26 @@ class Tracker:
             self.cur = {"type": kind, "app": app, "title": title, "start": start,
                         "since": start}
 
-    def note_audible(self, at):
-        """The extension reported an audible tab in the browser in front (bridge thread)."""
-        self._audible_at = at
+    def note_audible(self, at, audible=True):
+        """The extension reported the tab in front audible, or gone quiet (bridge thread)."""
+        self._audible_at = at if audible else None
         self.wake.set()
 
-    def _watching(self, now):
+    def display_off(self, at):
+        """The display went off (window thread): nobody is watching it, whatever plays."""
+        self._display_off_at = at
+        self.wake.set()
+
+    def display_on(self):
+        self._display_off_at = None
+        self.wake.set()
+
+    def _watching(self, now, idle):
+        """Whether watching stands in for input, `idle` seconds after the last real input."""
         audible = self._audible_at
-        if audible is not None and 0 <= now - audible <= AUDIBLE_FRESH:
+        if audible is not None and 0 <= now - audible <= AUDIBLE_FRESH and idle < AUDIBLE_CAP:
             return True
-        return bool(self._probe("is_fullscreen"))
+        return idle < FULLSCREEN_CAP and bool(self._probe("is_fullscreen"))
 
     def away_periods(self, after):
         """Idle, locked and sleep periods ending after `after`, the open one included
@@ -878,12 +1001,18 @@ class Tracker:
             idle = self.backend.get_idle_seconds()
         except Exception:
             idle = 0.0
+        self.input_idle = idle   # before watching stands in: for ExtensionWatch
         if self._watched_at is not None and now < self._watched_at:
             self._watched_at = None          # the clock was set back
-        if idle >= self.cfg.afk_threshold and self._watching(now):
+        off = self._display_off_at
+        if off is not None and (now < off or now - idle > off + 1):
+            off = self._display_off_at = None   # input since: the display is on (notice missed)
+        if off is None and idle >= self.cfg.afk_threshold and self._watching(now, idle):
             self._watched_at = now
         if self._watched_at is not None:
             idle = min(idle, now - self._watched_at)
+        if off is not None:
+            return "idle", min(off, now - idle), None, None   # the display is off: nobody there
         if idle >= self.cfg.afk_threshold:
             return "idle", now - idle, None, None  # since input (or watching) stopped
         try:
@@ -918,7 +1047,7 @@ class Tracker:
             cur["start"] = end
         if self.on_tick:
             part = {k: cur[k] for k in ("type", "app", "title", "start")} if cur else None
-            self.on_tick(now, elapsed, part)
+            self.on_tick(now, elapsed, part, awake)
 
     def close(self):
         self._close(self.now())
@@ -997,6 +1126,49 @@ def on_resume(sender, tracker):
     sender.wake.set()
 
 
+class PowerNotices:
+    """The power notices, as the agent's hidden window or logind gives them.
+
+    One `sleep` point per suspend: Windows may say the display went off and then that it
+    suspends, and each used to post a point. The display going off also ends watching (the
+    tracker is idle, or locked, until it is on again), and posts its point without holding
+    up the window's thread: a suspend notice that follows must answer within about 2 s."""
+
+    def __init__(self, sender, tracker, now=time.time):
+        self.sender, self.tracker, self.now = sender, tracker, now
+        self._said = False
+        self._lock = threading.Lock()
+
+    def _point(self):
+        """Put the sleep point unless one went since the last resume; True if it did now."""
+        with self._lock:
+            first, self._said = not self._said, True
+        if first:
+            at = self.now()
+            self.sender.put({"type": "sleep", "ts_start": at, "ts_end": at, "duration": 0.0})
+        self.tracker.wake.set()
+        return first
+
+    def suspend(self):
+        self._point()
+        return self.sender.flush(SUSPEND_FLUSH_S)
+
+    def display_off(self):
+        self.tracker.display_off(self.now())
+        if self._point():
+            threading.Thread(target=self.sender.flush, args=(SUSPEND_FLUSH_S,), daemon=True,
+                             name="display-off-flush").start()
+
+    def resume(self):
+        with self._lock:
+            self._said = False
+        on_resume(self.sender, self.tracker)
+
+    def display_on(self):
+        self.tracker.display_on()
+        self.resume()
+
+
 def stop_reason(platform, signum):
     """Why the agent is stopping, for its shutdown event and the next start: "system" when
     the session or the machine is ending, else "stopped" (by hand: the stop script, a
@@ -1021,9 +1193,10 @@ class TickState:
     def saved(self):
         return self.spool.get_state(self.KEY)
 
-    def tick(self, now, elapsed, part, clean=None):
-        self.spool.set_state(self.KEY, {"wall": now, "boot_id": self.boot_id,
-                                        "boot_at": self.boot_at, "open": part, "clean": clean})
+    def tick(self, now, elapsed, part, clean=None, awake=None):
+        self.spool.set_state(self.KEY, {"wall": now, "elapsed": elapsed, "awake": awake,
+                                        "boot_id": self.boot_id, "boot_at": self.boot_at,
+                                        "open": part, "clean": clean})
 
 
 def main():
@@ -1031,6 +1204,7 @@ def main():
     ap.add_argument("--config", default=os.path.join(os.path.dirname(__file__), "config.toml"))
     args = ap.parse_args()
     cfg = Config(args.config)
+    trust = "system" if use_system_trust() else "certifi"
 
     spool = Spool(cfg.spool_path, cfg.spool_max_rows, cfg.spool_max_days)
     sender = Sender(cfg, spool)
@@ -1043,8 +1217,16 @@ def main():
     # the time since the last run: what a crash lost, and a gap while this boot went on
     start = time.time()
     state = TickState(spool, boot_id, start - elapsed_clock(backend))
+
+    def awake_now():
+        try:
+            return awake_clock(backend)
+        except Exception:
+            return None
+
     try:
-        missed = recover(state.saved(), start, boot_id, state.boot_at, cfg.poll_interval + 10)
+        missed = recover(state.saved(), start, boot_id, state.boot_at, cfg.poll_interval + 10,
+                         awake=awake_now(), sleeps=getattr(backend, "sleep_periods", None))
     except Exception as e:
         missed = []
         log(f"[agent] last run's state unreadable: {e!r}")
@@ -1054,14 +1236,14 @@ def main():
         if gap:
             log(f"[agent] not running for {gap[-1]['ts_end'] - gap[0]['ts_start']:.0f} s "
                 f"before this start ({gap[0]['title']})")
-    state.tick(start, None, None)
+    state.tick(start, None, None, awake=awake_now())
 
     status = Status(sender.put_many)
     watch = ExtensionWatch(status)
 
-    def on_tick(now, elapsed, part):
-        state.tick(now, elapsed, part)
-        watch.tick(now, part)
+    def on_tick(now, elapsed, part, awake=None):
+        state.tick(now, elapsed, part, awake=awake)
+        watch.tick(now, part, tracker.input_idle)
         status.tick()
 
     tracker = Tracker(cfg, sender.put_many, backend, on_tick=on_tick)
@@ -1074,9 +1256,10 @@ def main():
     if configure:  # Linux: idle threshold for the Wayland notification, wake-ups on changes
         configure(afk_threshold=cfg.afk_threshold, on_change=tracker.wake.set)
     watch_power = getattr(backend, "watch_power", None)
-    if watch_power:  # the notices before a suspend and after the wake
-        watch_power(on_suspend=lambda: on_suspend(sender, tracker),
-                    on_resume=lambda: on_resume(sender, tracker))
+    if watch_power:  # the notices before a suspend and after the wake, and the display's
+        power = PowerNotices(sender, tracker)
+        watch_power(on_suspend=power.suspend, on_resume=power.resume,
+                    on_display_off=power.display_off, on_display_on=power.display_on)
 
     signals = []
 
@@ -1094,7 +1277,7 @@ def main():
     port = bridge[0].server_address[1] if bridge else f"{cfg.bridge_port} busy, retrying"
     print(
         f"[xrnmoni] device={cfg.device} os={OS_NAME} version={VERSION} "
-        f"backend={describe_backend(backend)} -> {cfg.server_url} (bridge :{port})",
+        f"backend={describe_backend(backend)} -> {cfg.server_url} (bridge :{port}, trust {trust})",
         flush=True,
     )
     try:
@@ -1107,7 +1290,7 @@ def main():
             why = stop_reason(backend, signals[0] if signals else None)
             sender.put({"type": "shutdown", "title": why, "ts_start": end})
         try:
-            state.tick(end, None, None, clean=why)
+            state.tick(end, None, None, clean=why, awake=awake_now())
         except Exception as e:
             log(f"[agent] could not save the stop: {e!r}")
         sender.stop()

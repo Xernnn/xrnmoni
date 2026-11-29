@@ -149,6 +149,28 @@ test("sound starting on the page in front is told to the agent at once", async (
   assert.deepEqual([ext.posts[0].body.duration, ext.posts[0].body.audible], [12, true]);
 });
 
+test("sound stopping on the page in front is told to the agent at once", async () => {
+  const ext = await load({ url: "https://www.youtube.com/watch", title: "Cat videos", incognito: false, audible: true });
+  await settle();
+  ext.advance(8);
+  ext.state.tab = Object.assign({}, ext.state.tab, { audible: false });
+  await ext.events.onUpdated.fire(1, { audible: false }, Object.assign({ active: true }, ext.state.tab));
+  await settle();
+  const last = ext.posts[ext.posts.length - 1].body;
+  assert.deepEqual([last.duration, last.audible], [8, false]);
+});
+
+test("a page leaving the front never says it still plays sound", async () => {
+  const ext = await load({ url: "https://www.youtube.com/watch", title: "Cat videos", incognito: false, audible: true });
+  await settle();
+  ext.advance(10);
+  ext.state.tab = { url: "https://news.example.com/", title: "News", incognito: false, audible: false };
+  await ext.events.onActivated.fire({});
+  await settle();
+  const last = ext.posts[ext.posts.length - 1].body;
+  assert.deepEqual([last.url, last.duration, last.audible], ["https://www.youtube.com/watch", 10, false]);
+});
+
 test("an alarm that wakes the worker posts the stretch it kept, not nothing", async () => {
   // The worker was stopped 30 s into a page; the heartbeat alarm starts it again. Its handler
   // ran before the saved interval was read back, found none and skipped the chunk.

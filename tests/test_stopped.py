@@ -126,6 +126,125 @@ class RecoverTest(unittest.TestCase):
         self.assertEqual(self.got(self.saved(), now=T0 - 100), [])
 
 
+class OvernightTest(RecoverTest):
+    """End task, then the lid closed (or a Fast Startup "shutdown", which keeps the boot): only
+    the time the machine was awake is "ended"; the night was sleep. Before, the whole night
+    came out as "ended 21:00–07:00"."""
+
+    NIGHT = 10 * 3600
+
+    def events(self, saved, now=T0 + NIGHT, awake=None, sleeps=None):
+        return [(e["type"], e["ts_start"] - T0, e["ts_end"] - T0, e.get("title"))
+                for e in agent.recover(saved, now, self.BOOT, T0 - 9000, 12, awake=awake,
+                                       sleeps=sleeps)]
+
+    def spans(self, got, kind):
+        return [(a, b) for k, a, b, _ in got if k == kind]
+
+    def joined(self, spans):
+        return (spans[0][0], spans[-1][1]) if spans else None
+
+    def test_the_awake_clock_says_two_minutes_were_awake(self):
+        got = self.events(self.saved(awake=5000.0), awake=5120.0)
+        self.assertEqual(self.joined(self.spans(got, "stopped")), (0, 120))
+        self.assertEqual(self.joined(self.spans(got, "sleep")), (120, self.NIGHT))
+        self.assertEqual({t for k, _, _, t in got if k == "stopped"}, {"ended"})
+
+    def test_fast_startup_keeps_the_boot_and_the_shutdown_is_sleep(self):
+        # stopped by hand, then shut down with Fast Startup: same boot, hibernation not awake
+        got = self.events(self.saved(clean="stopped", open=None, awake=5000.0), awake=5030.0)
+        self.assertEqual(self.joined(self.spans(got, "stopped")), (0, 30))
+        self.assertEqual(self.joined(self.spans(got, "sleep")), (30, self.NIGHT))
+        # a real logoff before it is still no gap at all
+        self.assertEqual(self.events(self.saved(clean="system", open=None, awake=5000.0),
+                                     awake=5030.0), [])
+
+    def test_awake_all_along_is_ended_all_along(self):
+        got = self.events(self.saved(awake=5000.0), now=T0 + 3600, awake=5000.0 + 3600)
+        self.assertEqual(self.joined(self.spans(got, "stopped")), (0, 3600))
+        self.assertEqual(self.spans(got, "sleep"), [])
+
+    def test_without_the_awake_clock_windows_log_of_its_sleeps_decides(self):
+        asked = []
+
+        def sleeps(start, end):
+            asked.append((start - T0, end - T0))
+            return [(T0 + 100, T0 + self.NIGHT - 50)]
+
+        got = self.events(self.saved(), sleeps=sleeps)       # Modern Standby: no awake clock
+        self.assertEqual(asked, [(0, self.NIGHT)])
+        stopped = self.spans(got, "stopped")
+        self.assertEqual((stopped[0][0], stopped[-1][1]), (0, self.NIGHT))
+        self.assertEqual(sum(b - a for a, b in stopped), 150)
+        self.assertEqual(self.joined(self.spans(got, "sleep")), (100, self.NIGHT - 50))
+
+    def test_with_nothing_to_go_by_at_most_ten_minutes_are_sent(self):
+        for sleeps in (None, lambda start, end: None, lambda start, end: 1 / 0):
+            got = self.events(self.saved(), sleeps=sleeps)
+            self.assertEqual(self.joined(self.spans(got, "stopped")), (0, agent.ENDED_UNKNOWN_S))
+            self.assertEqual(self.spans(got, "sleep"), [])
+
+    def test_a_state_saved_by_1_2_0_has_no_awake_clock(self):
+        got = self.events(self.saved(), awake=5120.0)     # saved without "awake"
+        self.assertEqual(self.joined(self.spans(got, "stopped")), (0, agent.ENDED_UNKNOWN_S))
+
+
+class SleepLogTest(unittest.TestCase):
+    """Reading Windows' log of its sleeps (wevtutil's XML), without Windows."""
+
+    def setUp(self):
+        sys.path.insert(0, AGENT)
+        import platform_win
+        self.pw = platform_win
+
+    def xml(self, *events):
+        ns = "http://schemas.microsoft.com/win/2004/08/events/event"
+        return "".join(
+            f'<Event xmlns="{ns}"><System><Provider Name="Microsoft-Windows-Kernel-Power"/>'
+            f'<EventID>{i}</EventID><TimeCreated SystemTime="{t}"/></System></Event>'
+            for i, t in events)
+
+    def test_pairs_of_begin_and_end(self):
+        start = self.pw._utc("2026-11-29T10:00:00Z")
+        end = self.pw._utc("2026-11-29T22:00:00Z")
+        text = self.xml((42, "2026-11-29T11:00:00.1234567Z"), (107, "2026-11-29T12:00:00.0000000Z"),
+                        (506, "2026-11-29T13:00:00Z"), (507, "2026-11-29T14:30:00Z"),
+                        (109, "2026-11-29T20:00:00Z"))
+        got = self.pw.parse_sleep_events(text, start, end)
+        self.assertEqual([(round(a - start, 3), round(b - start, 3)) for a, b in got],
+                         [(3600.123, 7200), (10800, 16200), (36000, 43200)])
+
+    def test_a_sleep_going_on_at_the_start_and_junk(self):
+        start = self.pw._utc("2026-11-29T10:00:00Z")
+        text = self.xml((107, "2026-11-29T10:30:00Z"), (42, "not a time")) + "<Event/>"
+        got = self.pw.parse_sleep_events(text, start, start + 7200)
+        self.assertEqual([(a - start, b - start) for a, b in got], [(0, 1800)])
+
+    def test_the_query_and_a_failing_wevtutil(self):
+        import types
+        calls = []
+
+        def run(args, **kw):
+            calls.append((args, kw))
+            return types.SimpleNamespace(returncode=0, stdout=self.xml(), stderr="")
+
+        self.assertEqual(self.pw.sleep_periods(1795000000.0, 1795036000.0, run=run), [])
+        args, kw = calls[0]
+        self.assertEqual(args[:3], ["wevtutil", "qe", "System"])
+        self.assertIn("Microsoft-Windows-Kernel-Power", args[3])
+        self.assertIn("EventID=507", args[3])
+        self.assertEqual(kw["creationflags"], self.pw.CREATE_NO_WINDOW)
+        self.assertLessEqual(kw["timeout"], 10)
+        failed = lambda args, **kw: types.SimpleNamespace(returncode=5, stdout="", stderr="Access denied")
+        self.assertIsNone(self.pw.sleep_periods(1795000000.0, 1795036000.0, run=failed))
+
+        def slow(args, **kw):
+            import subprocess
+            raise subprocess.TimeoutExpired(args, kw["timeout"])
+
+        self.assertIsNone(self.pw.sleep_periods(1795000000.0, 1795036000.0, run=slow))
+
+
 FAKE_MAIN = textwrap.dedent("""
     import sys, types
     sys.path.insert(0, sys.argv[1])
@@ -170,6 +289,8 @@ class RestartTest(unittest.TestCase):
         s = agent.Spool(self.spool)
         saved = s.get_state("last_tick")
         saved["wall"] -= seconds
+        if saved.get("awake") is not None:     # awake all along: the restart came that much later
+            saved["awake"] -= seconds
         if saved.get("open"):
             saved["open"]["start"] -= seconds
         s.set_state("last_tick", saved)

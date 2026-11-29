@@ -316,6 +316,23 @@ class GamepadTest(Base):
             idle = self.idle_after(20, jitter)
         self.assertEqual(idle, 660.0)
 
+    def test_a_worn_stick_flickering_on_an_edge_for_two_hours_is_not_input(self):
+        # at the edge of the dead zone (7849), and across a line the old cells were cut at
+        for a, b in (((0, 0, 0, 7840, 0, 0, 0), (0, 0, 0, 7860, 0, 0, 0)),
+                     ((0, 0, 0, 12285, 9000, 0, 0), (0, 0, 0, 12290, 9000, 0, 0))):
+            with self.subTest(a=a):
+                platform_win._gamepads.__init__()
+                self.api.ticks64 = 600_000
+                self.idle_after(0, a)
+                for i in range(3600):                 # every 2 s for two hours
+                    idle = self.idle_after(2, b if i % 2 else a)
+                self.assertGreaterEqual(idle, 7200.0)
+
+    def test_a_slow_real_move_counts_once_it_is_far_enough(self):
+        self.idle_after(0, self.REST)
+        self.assertEqual(self.idle_after(2, (0, 0, 0, 2000, -500, 120, 80)), 602.0)
+        self.assertEqual(self.idle_after(2, (0, 0, 0, 3400, -500, 120, 80)), 0.0)
+
     def test_no_controller_or_no_xinput_leaves_the_keyboard_and_mouse_idle(self):
         self.assertEqual(self.idle_after(0, None), 600.0)
         self.api.raise_on.add("xinput_state")
@@ -416,6 +433,23 @@ class SessionEndTest(unittest.TestCase):
         watch, calls = self.make(exited=False)
         self.assertEqual(watch.on_message(platform_win.WM_ENDSESSION, 1), 0)
         self.assertEqual(calls, ["session end"])
+
+    def test_restart_manager_closing_the_agent_is_a_stop_not_the_session_ending(self):
+        # ENDSESSION_CLOSEAPP in lParam: an installer replacing files the agent holds, not a
+        # logoff; recorded as "system", the gap until its restart showed nothing at all
+        watch, calls = self.make()
+        self.assertEqual(watch.on_message(platform_win.WM_ENDSESSION, 1, platform_win.ENDSESSION_CLOSEAPP), 0)
+        self.assertEqual(calls, ["close app"])
+        global_reason = platform_win._stop_reason
+        try:
+            import unittest.mock as mock
+            with mock.patch.object(platform_win._thread, "interrupt_main", lambda *a: None):
+                platform_win._interrupt_main("close app")
+                self.assertEqual(platform_win.stop_reason(), "stopped")
+                platform_win._interrupt_main("session end")
+                self.assertEqual(platform_win.stop_reason(), "system")
+        finally:
+            platform_win._stop_reason = global_reason
 
     def test_cancelled_end_session_keeps_running(self):
         watch, calls = self.make()
@@ -573,7 +607,12 @@ class RealWin32Test(unittest.TestCase):
         self.assertLess(abs(platform_win.boot_time() - psutil.boot_time()), 5)
         self.assertGreater(platform_win.elapsed_seconds(), 0.0)
         self.assertLess(abs(platform_win.boot_time() + platform_win.elapsed_seconds() - time.time()), 1)
-        print(f"\n[real win32] app={app!r} title={title!r} idle={idle} locked={platform_win.is_locked()}")
+        # the System log of sleeps, as a standard user reads it through wevtutil
+        slept = platform_win.sleep_periods(time.time() - 7 * 86400, time.time())
+        self.assertIsInstance(slept, list)
+        self.assertTrue(all(a < b for a, b in slept))
+        print(f"\n[real win32] app={app!r} title={title!r} idle={idle} locked={platform_win.is_locked()}"
+              f" slept={len(slept)}")
 
     def test_own_process_name(self):
         name = platform_win._process_name(platform_win._get_api(), os.getpid())
