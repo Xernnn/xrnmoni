@@ -31,6 +31,18 @@ class HealthTest {
         assertTrue(points.all { it.id.matches(Regex("[0-9a-f]{32}")) })
     }
 
+    @Test fun theSetupScreenAndTheHubAskTheSameOfNotificationsAndBattery() {
+        // A blocked Recording channel hides that xrnmoni records, with the permission still granted.
+        assertTrue(Health.notificationsOk(appEnabled = true, channelImportance = 2))
+        assertFalse(Health.notificationsOk(appEnabled = true, channelImportance = 0))
+        assertFalse(Health.notificationsOk(appEnabled = false, channelImportance = 2))
+        assertTrue(Health.notificationsOk(appEnabled = true, channelImportance = null)) // made on the first start
+        // Exempt from optimisation but restricted in the background can still be stopped.
+        assertTrue(Health.batteryOk(ignoringOptimizations = true, backgroundRestricted = false))
+        assertFalse(Health.batteryOk(ignoringOptimizations = true, backgroundRestricted = true))
+        assertFalse(Health.batteryOk(ignoringOptimizations = false, backgroundRestricted = false))
+    }
+
     @Test fun thePartsAreKeptBetweenRuns() {
         val parts = linkedMapOf("usage access" to "off", "battery" to "ok")
         assertEquals(parts, Health.decode(Health.encode(parts)))

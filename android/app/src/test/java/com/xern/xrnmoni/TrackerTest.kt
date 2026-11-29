@@ -352,6 +352,33 @@ class TrackerTest {
         assertEquals(-3_600_000L, s.offset)
     }
 
+    @Test fun networkTimeSteppingTheClockAFewSecondsLosesAndRepeatsNothing() {
+        // Network time puts the clock right by 40 s, back and then forward; Android moves the history
+        // by anything over 2 s, so the state must move with it, without a clock mark or an offset.
+        for (step in listOf(-40_000L, 40_000L)) {
+            val history = listOf(
+                Usage(at(10, 0), ACTIVITY_RESUMED, "com.example.chat"),
+                Usage(at(10, 4, 50), ACTIVITY_RESUMED, "com.example.game"),
+                Usage(at(10, 4, 51), ACTIVITY_STOPPED, "com.example.chat"),
+                Usage(at(10, 9, 40), SCREEN_NON_INTERACTIVE, "android"),
+            )
+            val phone = Phone(history, bootAt = at(8, 0))
+            var s = state(at(9, 59, 30))
+            var now = at(10, 0, 30)
+            while (now <= at(10, 11, 30)) {
+                if (now > at(10, 5, 5) && now - 60_000 < at(10, 5, 5)) phone.shift = step
+                s = phone.round(s, now)
+                now += 60_000
+            }
+            val apps = phone.sent.filter { it.type == "app" }
+            assertEquals("$step", secs(at(10, 9, 40) - at(10, 0)), apps.sumOf { it.duration }, 1e-6)
+            assertEquals("$step", secs(at(10, 9, 40) - at(10, 4, 50)), apps.filter { it.title == "com.example.game" }.sumOf { it.duration }, 1e-6)
+            assertEquals("$step", apps.size, apps.map { it.id }.toSet().size)
+            assertTrue("$step", phone.sent.none { it.type == "clock" })
+            assertEquals(0L, s.offset)
+        }
+    }
+
     @Test fun driftANewBootAndTheFirstRunAreNotAClockChange() {
         val first = tracker.clock(state(at(10, 0)), at(10, 0), elapsed = 7_200_000, boot = "count 5")
         assertTrue(first.events.isEmpty())
@@ -367,12 +394,16 @@ class TrackerTest {
 
     @Test fun aCursorAheadOfTheClockAfterAnUnseenChangeReadsAgainFromNow() {
         val one = tracker.run(state(at(9, 59)), listOf(Usage(at(10, 0), ACTIVITY_RESUMED, "com.example.chat")), at(9, 59), at(10, 1, 30))
-        // Set back an hour in a boot xrnmoni didn't see.
-        val step = tracker.clock(one.state.copy(boot = "count 5", wall = at(10, 1, 30), elapsed = 1_000), at(9, 2), elapsed = 60_000, boot = "count 6")
+        // Set back an hour in a boot xrnmoni didn't see, and the hub couldn't be asked.
+        val clock = tracker.clock(one.state.copy(boot = "count 5", wall = at(10, 1, 30), elapsed = 1_000), at(9, 2), elapsed = 60_000, boot = "count 6")
+        val step = tracker.rebase(clock.state, skew = null, wall = at(9, 2), boot = "count 6")
         assertEquals(listOf(listOf("app", "Chat", secs(at(10, 1)), secs(at(10, 1, 30)))), shape(step.events.filter { it.type == "app" }))
         assertEquals(listOf("-1h"), step.events.filter { it.type == "clock" }.map { it.title })
         assertEquals(at(9, 2), step.state.cursor)
         assertNull(step.state.open)
+        // The clock went back at least that far: the offset says so, until the hub can say better.
+        assertEquals(at(9, 2) - at(10, 1, 30), step.state.offset)
+        assertEquals("count 6", step.state.anchored)
         val next = tracker.run(step.state, listOf(Usage(at(9, 2, 10), ACTIVITY_RESUMED, "com.example.maps")), at(9, 2), at(9, 3))
         assertEquals("com.example.maps", next.state.open?.pkg)
     }
@@ -383,6 +414,15 @@ class TrackerTest {
         val set = s.copy(offset = 2 * 86_400_000L)
         assertEquals(set, Tracker.anchor(set, 2 * 86_400_000L + 30_000))
         assertEquals(0L, Tracker.anchor(set, 1_500).offset)
+    }
+
+    @Test fun networkTimePuttingRightAClockMinutesFastEndsWithNoOffset() {
+        // The clock ran 2 minutes fast; network time sets it right, which the tracker can't tell from
+        // a person setting it back 2 minutes. The hub's clock, at the next post, puts the offset right.
+        val first = tracker.clock(state(at(10, 2)), at(10, 2), elapsed = 7_200_000, boot = "count 5")
+        val corrected = tracker.clock(first.state, at(10, 1), elapsed = 7_260_000, boot = "count 5")
+        assertEquals(-120_000L, corrected.state.offset)
+        assertEquals(0L, Tracker.anchor(corrected.state, 700).offset)
     }
 
     @Test fun clockChangesAreLabelledByTheirTwoLargestUnits() {
