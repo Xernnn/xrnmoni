@@ -86,13 +86,15 @@ except ImportError:  # Windows
 
 MAX_BODY = 8 * 1024 * 1024  # an agent back after days offline sends what it kept, up to MAX_EVENTS
 MAX_EVENTS = 10000
-MAX_SPAN_S = 7 * 86400  # one event; a laptop asleep over a long weekend is still one
+# One event. Every agent sends its stretches in pieces of at most 60 s; a longer one is made up,
+# and one dated far ahead hid what came after it (a "sleep" to tomorrow, a shutdown, a status "ok").
+MAX_SPAN_S = 3600
 MAX_RANGE_S = 62 * 86400  # what one view reads
 MAX_EXPORT_S = 400 * 86400
 MAX_DAYS = 62
 EXPORT_PAGE = 5000
 EARLIEST = 946684800.0  # 2000-01-01: a clock that far back is wrong
-AHEAD_S = 86400  # a clock that far ahead is wrong too
+AHEAD_S = 600  # an event ending further ahead of this hub's clock is refused
 FIELD_MAX = {"app": 200, "title": 1000, "url": 4000, "domain": 253, "os": 32, "version": 40}
 EVENT_ID = re.compile(r"[0-9a-f]{32}")
 EVENT_TYPE = re.compile(r"[a-z][a-z0-9_-]{0,31}")
@@ -318,7 +320,7 @@ def clean_event(e, now):
     if end < start:
         raise BadEvent("ts_end is before ts_start")
     if end - start > MAX_SPAN_S:
-        raise BadEvent("longer than 7 days")
+        raise BadEvent("longer than an hour")
     url = text_field(e, "url")
     domain = text_field(e, "domain")
     domain = domain.strip().lower() if domain else domain_of(url)
@@ -369,6 +371,8 @@ class Store:
         self.db.execute("PRAGMA synchronous=NORMAL")
         with self.db:
             self.migrate()
+            # A status kept from before the hub refused times ahead of its clock: dated now at most.
+            self.db.execute("UPDATE statuses SET ts = ? WHERE ts > ?", (time.time(), time.time()))
         self.spans = dict(self.db.execute("SELECT device, max_span FROM devices"))
 
     def migrate(self):
@@ -406,7 +410,8 @@ class Store:
         Each part's newest `status` is kept apart too, so the devices list needn't search the events
         for it. Returns how many were new."""
         span = max((r[7] - r[6] for r in rows), default=0.0)
-        statuses = [(device, r[2], r[3], r[6]) for r in rows if r[1] == "status" and r[2]]
+        # Dated no later than now, so a status from a clock running ahead can't outrank the next one.
+        statuses = [(device, r[2], r[3], min(r[6], now)) for r in rows if r[1] == "status" and r[2]]
         with self.lock, self.db:
             before = self.db.total_changes
             self.db.executemany(
