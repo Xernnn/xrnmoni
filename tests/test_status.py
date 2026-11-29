@@ -76,6 +76,18 @@ class ExtensionWatchTest(unittest.TestCase):
         self.watch.posted()
         self.assertEqual(self.states(), ["no posts", "ok"])
 
+    def test_only_time_with_real_input_counts(self):
+        # a silent fullscreen video or controller play in the browser: the agent counts the
+        # time as somebody there, but the browser says idle and the extension stops posting
+        browser = {"type": "app", "app": "chrome.exe", "title": "A game - Google Chrome"}
+        end = self.clock.t + 900
+        while self.clock.t < end:
+            self.watch.tick(self.clock.t, browser, idle=120.0)
+            self.clock.t += 2
+        self.assertEqual(self.states(), [])
+        self.run_for(310, browser)                     # with input again: it counts
+        self.assertEqual(self.states(), ["no posts"])
+
     def test_other_apps_idle_and_private_windows_do_not_count(self):
         for part in ({"type": "app", "app": "game.exe", "title": "A game"},
                      {"type": "idle", "app": None, "title": None},
