@@ -352,6 +352,33 @@ class TrackerTest {
         assertEquals(-3_600_000L, s.offset)
     }
 
+    @Test fun networkTimeSteppingTheClockAFewSecondsLosesAndRepeatsNothing() {
+        // Network time puts the clock right by 40 s, back and then forward; Android moves the history
+        // by anything over 2 s, so the state must move with it, without a clock mark or an offset.
+        for (step in listOf(-40_000L, 40_000L)) {
+            val history = listOf(
+                Usage(at(10, 0), ACTIVITY_RESUMED, "com.example.chat"),
+                Usage(at(10, 4, 50), ACTIVITY_RESUMED, "com.example.game"),
+                Usage(at(10, 4, 51), ACTIVITY_STOPPED, "com.example.chat"),
+                Usage(at(10, 9, 40), SCREEN_NON_INTERACTIVE, "android"),
+            )
+            val phone = Phone(history, bootAt = at(8, 0))
+            var s = state(at(9, 59, 30))
+            var now = at(10, 0, 30)
+            while (now <= at(10, 11, 30)) {
+                if (now > at(10, 5, 5) && now - 60_000 < at(10, 5, 5)) phone.shift = step
+                s = phone.round(s, now)
+                now += 60_000
+            }
+            val apps = phone.sent.filter { it.type == "app" }
+            assertEquals("$step", secs(at(10, 9, 40) - at(10, 0)), apps.sumOf { it.duration }, 1e-6)
+            assertEquals("$step", secs(at(10, 9, 40) - at(10, 4, 50)), apps.filter { it.title == "com.example.game" }.sumOf { it.duration }, 1e-6)
+            assertEquals("$step", apps.size, apps.map { it.id }.toSet().size)
+            assertTrue("$step", phone.sent.none { it.type == "clock" })
+            assertEquals(0L, s.offset)
+        }
+    }
+
     @Test fun driftANewBootAndTheFirstRunAreNotAClockChange() {
         val first = tracker.clock(state(at(10, 0)), at(10, 0), elapsed = 7_200_000, boot = "count 5")
         assertTrue(first.events.isEmpty())
