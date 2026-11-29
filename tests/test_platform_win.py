@@ -316,6 +316,23 @@ class GamepadTest(Base):
             idle = self.idle_after(20, jitter)
         self.assertEqual(idle, 660.0)
 
+    def test_a_worn_stick_flickering_on_an_edge_for_two_hours_is_not_input(self):
+        # at the edge of the dead zone (7849), and across a line the old cells were cut at
+        for a, b in (((0, 0, 0, 7840, 0, 0, 0), (0, 0, 0, 7860, 0, 0, 0)),
+                     ((0, 0, 0, 12285, 9000, 0, 0), (0, 0, 0, 12290, 9000, 0, 0))):
+            with self.subTest(a=a):
+                platform_win._gamepads.__init__()
+                self.api.ticks64 = 600_000
+                self.idle_after(0, a)
+                for i in range(3600):                 # every 2 s for two hours
+                    idle = self.idle_after(2, b if i % 2 else a)
+                self.assertGreaterEqual(idle, 7200.0)
+
+    def test_a_slow_real_move_counts_once_it_is_far_enough(self):
+        self.idle_after(0, self.REST)
+        self.assertEqual(self.idle_after(2, (0, 0, 0, 2000, -500, 120, 80)), 602.0)
+        self.assertEqual(self.idle_after(2, (0, 0, 0, 3400, -500, 120, 80)), 0.0)
+
     def test_no_controller_or_no_xinput_leaves_the_keyboard_and_mouse_idle(self):
         self.assertEqual(self.idle_after(0, None), 600.0)
         self.api.raise_on.add("xinput_state")

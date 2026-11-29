@@ -193,29 +193,38 @@ def get_idle_seconds():
     return min(diff / 1000.0, _gamepads.idle_seconds(api))
 
 
-# XInput's own dead zones and trigger threshold: a stick resting off centre, or a trigger
-# barely touched, is not input.
-LEFT_THUMB_DEADZONE, RIGHT_THUMB_DEADZONE, TRIGGER_THRESHOLD = 7849, 8689, 30
+# XInput's trigger threshold: a trigger barely touched is not input. A stick counts as moved
+# only once it is STICK_MOVE from where it was last counted (a trigger TRIGGER_MOVE): a worn
+# stick resting at the edge of its dead zone, or on any other line, flickers by a few units on
+# every read, and with fixed cells that flicker was input for ever.
+TRIGGER_THRESHOLD = 30
+STICK_MOVE, TRIGGER_MOVE = 3000, 32
 
 
-def _pad_signature(state):
-    """What of a controller's state counts as input: the buttons, the triggers past their
-    threshold, and each stick outside its dead zone, coarsely, so a stick's jitter isn't."""
+def _pad_state(state):
+    """A controller's (buttons, lt, rt, (lx, ly), (rx, ry)), a trigger under its threshold 0."""
     buttons, lt, rt, lx, ly, rx, ry = state
 
-    def stick(x, y, dead):
-        return (0, 0) if x * x + y * y <= dead * dead else (x // 4096, y // 4096)
-
     def trigger(v):
-        return v // 32 if v > TRIGGER_THRESHOLD else 0
+        return v if v > TRIGGER_THRESHOLD else 0
 
-    return (buttons, trigger(lt), trigger(rt), stick(lx, ly, LEFT_THUMB_DEADZONE),
-            stick(rx, ry, RIGHT_THUMB_DEADZONE))
+    return (buttons, trigger(lt), trigger(rt), (lx, ly), (rx, ry))
+
+
+def _pad_moved(was, now):
+    """Whether a controller's state `now` is input since `was`, the state last counted."""
+    if was[0] != now[0]:
+        return True
+    if any(abs(a - b) >= TRIGGER_MOVE for a, b in zip(was[1:3], now[1:3])):
+        return True
+    return any((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 >= STICK_MOVE ** 2
+               for a, b in zip(was[3:], now[3:]))
 
 
 class _Gamepads:
-    """When an XInput controller last changed. Each call reads the four slots; a change
-    from the previous read is input. A controller seen for the first time is not."""
+    """When an XInput controller last moved. Each call reads the four slots; a button, a
+    trigger or a stick moved from where it was last counted is input, and that becomes the
+    new place to measure from. A controller seen for the first time is not input."""
 
     SLOTS = 4
 
@@ -231,10 +240,12 @@ class _Gamepads:
                 if state is None:
                     self.seen.pop(slot, None)
                     continue
-                sig = _pad_signature(state)
-                if slot in self.seen and self.seen[slot] != sig:
+                state = _pad_state(state)
+                if slot not in self.seen:
+                    self.seen[slot] = state
+                elif _pad_moved(self.seen[slot], state):
                     self.last_input = now
-                self.seen[slot] = sig
+                    self.seen[slot] = state
         except Exception as e:
             _warn_once("gamepad state", e)
             return math.inf
