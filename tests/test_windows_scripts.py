@@ -176,7 +176,28 @@ class TokenCheckTest(unittest.TestCase):
         check = text.index("$check = Test-XrnToken $url $token $device")
         self.assertLess(text.index("Write-XrnConfig $values"), check)
         self.assertLess(check, text.index("Register-XrnTask $XrnAgentTask"))
-        self.assertRegex(text[check:check + 300], r"if \(\$check -eq 'refused'\) \{ Fail ")
+        self.assertIn("Fail 'Not starting with a token the hub refuses.'", text[check:check + 900])
+
+    def test_a_refused_token_on_an_update_puts_the_previous_settings_back_and_starts(self):
+        # the update stopped the agent and turned its tasks off before the check: failing then
+        # left nothing recording, not even into the spool
+        text = read("install.ps1")
+        self.assertLess(text.index("$hadTasks = @(Get-XrnTasks).Count -gt 0"),
+                        text.index("Disable-ScheduledTask"))
+        self.assertLess(text.index("$previousConfig = [IO.File]::ReadAllText($XrnConfig)"),
+                        text.index("Write-XrnConfig $values"))
+        check = text.index("if ($check -eq 'refused') {")
+        branch = text[check:check + 600]
+        self.assertIn("if ($hadTasks -and $null -ne $previousConfig)", branch)
+        self.assertIn("[IO.File]::WriteAllText($XrnConfig, $previousConfig", branch)
+        self.assertIn("start.ps1", branch)
+
+    def test_a_hub_on_this_pc_is_asked_after_it_starts(self):
+        text = read("install.ps1")
+        self.assertIn("$checkAfterStart = $WithHub -and $uri.IsLoopback", text)
+        after = text.index("if ($checkAfterStart) {")
+        self.assertLess(text.index("& (Join-Path $PSScriptRoot 'start.ps1')\n$started"), after)
+        self.assertIn("Test-XrnToken $url $token $device", text[after:after + 400])
 
     def test_status_shows_how_the_hub_last_answered_the_agent_itself(self):
         text = read("status.ps1")
