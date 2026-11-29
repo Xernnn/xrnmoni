@@ -218,6 +218,27 @@ class Spool:
             self._db.close()
 
 
+HUB_STATE_FILE = "hub-state.json"   # how the hub last answered, for windows\status.ps1
+HUB_STATE_EVERY_S = 300.0
+
+
+def use_system_trust():
+    """Check the hub's certificate against the system's own trust store, as Windows and its
+    PowerShell (the installers' token check) do, not certifi's list: an antivirus or a school
+    proxy that scans HTTPS puts its own root there, and the agent then failed every post with
+    SSLError while install.bat said "token accepted". True when it is in use."""
+    try:
+        import truststore
+    except ImportError:
+        return False
+    try:
+        truststore.inject_into_ssl()
+        return True
+    except Exception as e:
+        log(f"[sender] the system trust store can't be used ({e!r}); using certifi's")
+        return False
+
+
 # Answers that say the request, not the events, is wrong (token, address, rate limit):
 # keep everything and try again later instead of dropping good data.
 KEEP_STATUSES = {401, 403, 404, 405, 407, 408, 409, 425, 429}
@@ -247,8 +268,30 @@ class Sender(threading.Thread):
         self._send_lock = threading.Lock()   # one batch in flight: the thread's, or flush()'s
         # How the hub last answered: "ok", "refused" (the token: 401, 403, 429),
         # "unreachable" (no answer, a 5xx, or an answer that isn't the hub's), or None before
-        # the first post. The bridge passes it to the extension's options page.
+        # the first post. The bridge passes it to the extension's options page, and it is kept
+        # in hub-state.json beside the spool for windows\status.ps1.
         self.hub = None
+        self.state_path = (None if spool.path == ":memory:" else
+                           os.path.join(os.path.dirname(os.path.abspath(spool.path)), HUB_STATE_FILE))
+        self._state_written = None
+
+    def _set_hub(self, state, code=None):
+        """Note how the hub answered; write it out when it changes, and every few minutes so
+        its time says the agent is still trying."""
+        now = time.time()
+        changed = state != self.hub
+        self.hub = state
+        if not self.state_path or not (changed or self._state_written is None
+                                       or now - self._state_written >= HUB_STATE_EVERY_S):
+            return
+        self._state_written = now
+        try:
+            tmp = self.state_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"hub": state, "code": code, "at": now}, f)
+            os.replace(tmp, self.state_path)
+        except OSError as e:
+            log(f"[sender] could not write {self.state_path}: {e}")
 
     def put(self, event):
         self.put_many([event])
@@ -270,7 +313,7 @@ class Sender(threading.Thread):
             r = self.session.post(self.url, json=body, headers=self.headers,
                                   timeout=timeout or self.timeout)
         except requests.RequestException as e:
-            self.hub = "unreachable"
+            self._set_hub("unreachable")
             log(f"[sender] server unreachable, {len(self.spool)} events kept ({e})")
             return "keep"
         if 200 <= r.status_code < 300:
@@ -280,17 +323,17 @@ class Sender(threading.Thread):
                 reply = None
             if not isinstance(reply, dict) or reply.get("ok") is not True:
                 # a proxy or captive portal answered, not the xrnmoni server
-                self.hub = "unreachable"
+                self._set_hub("unreachable", r.status_code)
                 log(f"[sender] unexpected answer from {self.url}: {r.text[:120]!r}; events kept")
                 return "keep"
-            self.hub = "ok"
+            self._set_hub("ok", r.status_code)
             for rej in reply.get("rejected") or []:
                 log(f"[sender] server rejected an event, dropped: {rej}")
             return "ok"
         if r.status_code in (401, 403, 429):
-            self.hub = "refused"
+            self._set_hub("refused", r.status_code)
         elif r.status_code >= 500 or r.status_code in KEEP_STATUSES:
-            self.hub = "unreachable"
+            self._set_hub("unreachable", r.status_code)
         if r.status_code >= 500 or r.status_code in KEEP_STATUSES:
             log(f"[sender] server said {r.status_code}: {r.text[:120]}; events kept")
             return "keep"
@@ -1152,6 +1195,7 @@ def main():
     ap.add_argument("--config", default=os.path.join(os.path.dirname(__file__), "config.toml"))
     args = ap.parse_args()
     cfg = Config(args.config)
+    trust = "system" if use_system_trust() else "certifi"
 
     spool = Spool(cfg.spool_path, cfg.spool_max_rows, cfg.spool_max_days)
     sender = Sender(cfg, spool)
@@ -1224,7 +1268,7 @@ def main():
     port = bridge[0].server_address[1] if bridge else f"{cfg.bridge_port} busy, retrying"
     print(
         f"[xrnmoni] device={cfg.device} os={OS_NAME} version={VERSION} "
-        f"backend={describe_backend(backend)} -> {cfg.server_url} (bridge :{port})",
+        f"backend={describe_backend(backend)} -> {cfg.server_url} (bridge :{port}, trust {trust})",
         flush=True,
     )
     try:
