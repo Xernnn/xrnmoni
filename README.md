@@ -67,11 +67,14 @@ files (`server/put-downloads.sh FILE...`).
    `%LOCALAPPDATA%\xrnmoni\extension`; **Details**: **Allow in InPrivate**; **Extension
    options**: paste the secret the installer printed, **Save**.
 5. Within a minute the device shows on the dashboard; the extension's **Last post** says
-   `200 · hub ok`. `windows\status.bat` checks it all again later.
+   `200 · hub ok`. `windows\status.bat` checks it all again later: the token, and how the
+   hub last answered the agent itself (**agent posts**).
 6. To close private windows: sign in as an administrator, open PowerShell with **Run as
    administrator**, and run `powershell -ExecutionPolicy Bypass -File windows\admin\private-windows.ps1`
    (Chrome, Edge, Brave and Firefox; `-Undo` reverses it). The child's own account should be
    a standard one. Opera and Vivaldi have no such switch and install without an administrator.
+7. Keep the laptop to the child's account and your administrator account: the agent records
+   only the account it was installed in, so time in any other account shows as **No data**.
 
 **Linux laptop** (signed in as the child)
 
@@ -91,7 +94,9 @@ files (`server/put-downloads.sh FILE...`).
    xrnmoni on), **Notifications**, **Battery** (unrestricted), and on Xiaomi **Autostart**.
 5. After **Save** it says **Token accepted** (or **Token refused**, **Hub not reachable**),
    and the phone shows on the dashboard. **Last post** keeps the time the hub last took one.
-   The "Recording" notification stays while it runs.
+   The "Recording" notification stays while it runs. After each restart the phone first asks
+   the hub for the time, so a clock changed meanwhile can't put made-up time on the dashboard;
+   without the hub it waits (up to 12 hours; the phone keeps a week of its history).
 
 Firefox only takes an unsigned extension in its ESR, Developer and Nightly builds
 (`xpinstall.signatures.required` off, then the **Firefox** `.xpi`). Private windows and
@@ -105,7 +110,9 @@ it sent is deleted. The same **Remove**, then uninstalling, stops monitoring a d
 **What the dashboard tells you when something is off** (each device's card, in amber):
 **Not recording** (the agent was ended, stopped or paused while the device was on), **No data**
 (time nothing was heard and the device hadn't said it was going off), **Not heard from since**
-(a laptop silent for 10 minutes, a phone for 45, that didn't say it was going to sleep or off),
+(a laptop silent for 10 minutes, a phone for 45, that didn't say it was going to sleep or off;
+a laptop says so just before it sleeps, and a phone's screen-off is its sleep; a gap with a
+boot in it was the device off up to the boot),
 the problems a device reports (**Extension · no posts**, **Browser bridge · port busy**, **Usage access · off**,
 **Notifications · off**, **Battery · restricted**, **Autostart · off**), and **Clock** when a
 device's clock was changed. On top, **Hub not answering since** when the page can't reach the hub.
@@ -325,8 +332,10 @@ token from `python3 server/xrnmoni.py token add <device> --data DIR` on the hub.
 - Watching is not idle: while the browser in front plays sound (the extension says so),
   the window in front fills its monitor (a video or game in fullscreen; not a maximised
   window, not a screensaver), or an Xbox-style controller (XInput, Windows) is in use,
-  no keyboard or mouse input still counts as somebody there. Idle then starts
-  `afk_threshold` after the watching ended.
+  no keyboard or mouse input still counts as somebody there, for at most 2 hours (sound)
+  or 1 hour (fullscreen) after the last real input: a video left playing all night isn't
+  a night of use. A tab going quiet ends it at once, and the screen going off is idle at
+  once. Idle then starts `afk_threshold` after the watching ended.
 - Time the agent wasn't recording while the machine was on is sent as `stopped` when it
   next runs, titled `ended` (it was killed or crashed), `stopped` (stopped by hand: the
   stop script, `systemctl --user stop`, the task disabled) or `paused` (the process was
@@ -361,7 +370,15 @@ token from `python3 server/xrnmoni.py token add <device> --data DIR` on the hub.
   PrepareForSleep, held for the post with a delay lock), the agent posts a zero-length
   `sleep` point at once, so the dashboard knows the silence that follows is expected.
 - A crash or an End task loses nothing but the moment: the agent keeps its last tick and
-  the open interval in the spool, and the next start sends both.
+  the open interval in the spool, and the next start sends both. The gap since then is
+  split by the awake clock (or, on Modern Standby laptops, Windows' own log of its sleeps,
+  Kernel-Power in the System log) into `stopped` for the time the machine was awake and
+  `sleep` for the rest; Fast Startup keeps the same boot across a shutdown, so this is how
+  a night after an End task shows as asleep. With neither to go by, at most 10 minutes is
+  sent as `stopped`.
+- The agent posts through the system's certificate store (`truststore`), as the browser
+  and the installers' token check do, so antivirus that inspects HTTPS or a company proxy
+  affects them all alike.
 
 **Platform notes**
 
@@ -480,8 +497,10 @@ uninstall; and the `xrnmoni-agent.exe` build, installed with `-UseExe` and kept 
 - Gaps are shown, not prevented: the person on a monitored device can stop the agent or
   the extension, and the dashboard says so (Not recording, No data, Not heard from).
 - Only Xbox-style (XInput) controllers count as input; others, such as a PlayStation
-  controller without Steam, don't. A fullscreen game left paused counts as active until
-  the screen locks or the machine sleeps.
+  controller without Steam, don't. A fullscreen game left paused counts as active for up
+  to an hour, unless the screen goes off, locks or the machine sleeps first.
+- Agents before 1.2 don't say they are going to sleep, so their nights show as Not heard
+  from and No data: install the newest on every device.
 - Opera's and Vivaldi's private windows can't be turned off by policy.
 - A program run on a monitored desktop can read the agent's token and post made-up
   activity for that device (see Security).
@@ -531,8 +550,10 @@ covers. The hub keeps each device's newest `status` per part (`statuses` table) 
 - `id` is the agent's UUID (32 hex digits; dashes and capitals are ignored). An event
   whose id is already stored is skipped, so a batch can be sent again safely. Events
   without an id are taken as before.
-- Per event: `ts_start` is required, a number, not before 2000 nor more than a day
-  ahead; `ts_end` (or `ts_start + duration`) not before it and at most 7 days later;
+- Per event: `ts_start` is required, a number, not before 2000; `ts_end` (or
+  `ts_start + duration`) not before it and at most an hour later (agents send pieces of at
+  most 60 s); neither more than 10 minutes ahead of the hub's clock, so a made-up event
+  dated ahead can't hide what comes next;
   `type` lower-case letters, digits, `_` or `-`; text fields are strings (cut to
   200 characters for `app`, 1000 for `title`, 4000 for `url`).
 - Up to 10,000 events and 8 MB per post; `Content-Encoding: gzip` is accepted.
