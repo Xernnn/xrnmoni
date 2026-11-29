@@ -442,17 +442,17 @@ class Store:
             return [dict(zip(("part", "state", "ts"), r)) for r in cur]
 
     def before(self, device, at, skip=()):
-        """(type, title, end) of [device]'s event that ended last at or before [at], leaving out
-        the points that say nothing about what came after them and the types in [skip]; None if
-        there is none."""
+        """(type, title, end, start) of [device]'s event that ended last at or before [at], leaving
+        out the points that say nothing about what came after them and the types in [skip]; None if
+        there is none. A point ending with a stretch counts as after it: it is the word said then."""
         left_out = tuple(QUIET_POINTS) + tuple(skip)
         with self.lock:
             rows = self.db.execute(
-                f"""SELECT type, title, ts_end FROM events WHERE device=? AND ts_start <= ?
+                f"""SELECT type, title, ts_end, ts_start FROM events WHERE device=? AND ts_start <= ?
                    AND type NOT IN ({",".join("?" * len(left_out))})
                    ORDER BY ts_start DESC LIMIT 50""", (device, at, *left_out)).fetchall()
         rows = [r for r in rows if r[2] <= at + 1]
-        return max(rows, key=lambda r: (r[2], r[0] == "shutdown"), default=None)
+        return max(rows, key=lambda r: (r[2], r[2] <= r[3]), default=None)
 
     def latest(self, device):
         """The device's newest events, newest first."""
@@ -566,6 +566,21 @@ def without(start, end, cuts):
     return out
 
 
+def excuses(kind, title, point, android):
+    """Whether a device saying nothing after this event of its ([point]: a moment, not a stretch) is
+    what anyone would expect, so the quiet is neither "No data" nor "Not heard from": a shutdown
+    (one its agent was stopped for by hand isn't), the desktop agent's word, sent as a point just
+    before the machine sleeps, that it is going to sleep, and on a phone a stretch asleep or locked,
+    since Android holds a phone's posts back while its screen is off. A desktop's sleep or locked
+    stretch doesn't: its agent sends one when the machine wakes or while it is locked, so the
+    device was there after it."""
+    if kind == "shutdown":
+        return title != STOPPED
+    if kind == "sleep" and point:
+        return True
+    return bool(android) and kind in ("sleep", "locked")
+
+
 def unerased(aways, active):
     """[aways] (start, end, kind, received) less the app and page time in [active] (start, end,
     received) that reached the hub more than LATE_AWAY_S before them. An agent dates idle back to the
@@ -614,18 +629,21 @@ class Day:
         self.first = self.last = None
         self.since, self.until = since, until
         self.covered = []  # (start, end) of every interval, whatever its kind: the device was there
-        self.after = []  # (moment, kind, title) of each interval's end and each point, for what a gap follows
+        self.after = []  # (moment, kind, title, point) of each interval's end and each point, for what a gap follows
+        self.boots = []  # when the device started: a gap with one in it was the device off up to there
         apps, webs, aways, stops, received = [], [], [], [], []
         for kind, app, title, url, domain, start, end, *got in rows:
             got = got[0] if got else None
             if end <= start:
                 if kind not in QUIET_POINTS:
-                    self.after.append((start, kind, title))
+                    self.after.append((start, kind, title, True))
+                elif kind == "boot":
+                    self.boots.append(start)
                 if since <= start < until and kind != "status":
                     # A status is on the device's card, not a mark: one comes every few hours.
                     self.marks.append([round(start, 1), kind, title] if title else [round(start, 1), kind])
                 continue
-            self.after.append((end, kind, title))
+            self.after.append((end, kind, title, False))
             s, e = max(start, since), min(end, until)
             if e <= s:
                 continue
@@ -650,12 +668,14 @@ class Day:
         self.sweep(one_layer(apps), one_layer(webs), away_layer(unerased(aways, received)), one_layer(stops),
                    category, want)
 
-    def no_data(self, until, before):
+    def no_data(self, until, before, android=False):
         """The stretches of at least NO_DATA_S in [since, until) that no event covers, and that
-        don't follow a shutdown: the device was on, as far as anyone knows, and said nothing. A
-        shutdown its agent was stopped for by hand ("stopped") isn't one the device went off for.
-        [before] is (type, title, end) of the device's last event before [since], None if it has
-        none: the time before its first event ever isn't missing."""
+        nothing explains (excuses): the device was on, as far as anyone knows, and said nothing.
+        Idle stretches after the word that it was going to sleep don't undo that word (a Modern
+        Standby laptop may post a few before Windows pauses its agent), and a gap with a boot in it
+        was the device off up to that boot (power lost with no shutdown said). [before] is (type,
+        title, end, start) of the device's last event before [since], idle left out, None if it has
+        none: the time before its first event ever isn't missing. [android]: a phone's device."""
         gaps, at = [], self.since
         for s, e in sorted(self.covered) + [(until, until)]:
             if s - at >= NO_DATA_S and at < until:
@@ -663,16 +683,25 @@ class Day:
             at = max(at, e)
         marks = sorted(self.after)
         times = [m[0] for m in marks]
-        earlier = (before[2], before[0], before[1]) if before else None
+        boots = sorted(self.boots)
+        earlier = (before[2], before[0], before[1], before[2] <= before[3]) if before else None
         out = []
         for a, b in gaps:
+            k = bisect.bisect_left(boots, b)
+            if k and boots[k - 1] > a:
+                # Off up to the boot; what comes after it is the device on, saying nothing yet.
+                if b - boots[k - 1] >= NO_DATA_S:
+                    out.append([round(boots[k - 1], 1), round(b, 1)])
+                continue
             i = bisect.bisect_right(times, a + 1)
+            while i and marks[i - 1][1] == "idle":
+                i -= 1
             last = marks[i - 1] if i else earlier
             if last is None:
                 continue
-            # An agent closes its stretch, then says it stops: the shutdown comes just after.
+            # An agent closes its stretch, then says it stops or sleeps: that point comes just after.
             near = marks[bisect.bisect_left(times, a - 60):bisect.bisect_right(times, a + 60)]
-            if any(m[1] == "shutdown" and m[2] != STOPPED for m in [last, *near]):
+            if excuses(*last[1:], android) or any(m[3] and excuses(*m[1:], android) for m in near):
                 continue
             out.append([round(a, 1), round(b, 1)])
         return out
@@ -1620,7 +1649,7 @@ class App:
     def silence(self, d, now=None):
         """{"since": when it was last heard from} for a device ([d] from Store.devices) that has
         gone quiet when it shouldn't have: not heard from for SILENT_S (SILENT_PHONE_S for a phone)
-        and its last word wasn't that it was going to sleep, locking or shutting down. A killed
+        and its last word doesn't explain the quiet (excuses). A killed
         agent, a removed one, a revoked token and a phone whose usage access was turned off all
         look like this; a laptop with its lid shut doesn't, once its agent says so, even when idle
         minutes come after that. None otherwise."""
@@ -1632,7 +1661,7 @@ class App:
         # laptop says so when its screen goes off, then may post idle minutes before Windows
         # pauses its agent.
         newest = self.store.before(d["device"], now + AHEAD_S, skip=("idle",))
-        if newest and (newest[0] in ("sleep", "locked") or (newest[0] == "shutdown" and newest[1] != STOPPED)):
+        if newest and excuses(newest[0], newest[1], newest[2] <= newest[3], limit == SILENT_PHONE_S):
             return None
         return {"since": d["last_seen"]}
 
@@ -2118,7 +2147,8 @@ class Handler(BaseHTTPRequestHandler):
                 end = now if self.app.silence(d, now) else max((e for _, e in day.covered), default=since)
             else:
                 end = until
-            gaps = day.no_data(end, self.app.store.before(d["device"], since))
+            gaps = day.no_data(end, self.app.store.before(d["device"], since, skip=("idle",)),
+                               android=(d.get("os") or "").lower() == "android")
             doc["nodata"] = round(sum(b - a for a, b in gaps), 1)
             if timeline:
                 doc["gaps"] = gaps

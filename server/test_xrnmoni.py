@@ -1353,10 +1353,14 @@ class GapTest(HubTest):
         self.stored([ev("app", now - 400, now - 300, app="code")], now - 300)
         self.assertIsNone(self.device()["silent"])
         self.assertEqual([], self.day(now - 3600, now + 600)["gaps"])
-        for name, last in (("asleep", ev("sleep", now - 3700, now - 3600)), ("locked", ev("locked", now - 3700, now - 3600)),
-                           ("off", ev("shutdown", now - 3700)), ("stopped", ev("shutdown", now - 3700, title="stopped"))):
-            self.stored([ev("app", now - 4000, now - 3700, app="code"), last], now - 3600, device=name)
-            self.assertEqual(name == "stopped", self.device(name)["silent"] is not None, name)
+        # The words that explain a desktop's quiet: going to sleep (a point said just before) and a
+        # shutdown. A sleep stretch ending at a wake, or a locked minute, says it was there after.
+        cases = (("asleep", ev("sleep", now - 3700, now - 3700), False), ("off", ev("shutdown", now - 3700), False),
+                 ("stopped", ev("shutdown", now - 3700, title="stopped"), True),
+                 ("woke", ev("sleep", now - 7200, now - 3700), True), ("locked", ev("locked", now - 3760, now - 3700), True))
+        for name, last, silent in cases:
+            self.stored([ev("app", now - 4000, now - 3760, app="code"), last], now - 3600, device=name)
+            self.assertEqual(silent, self.device(name)["silent"] is not None, name)
 
     def test_idle_minutes_after_the_word_it_was_going_to_sleep_are_not_silence(self):
         # A Modern Standby laptop says it sleeps when its screen goes off, then may post idle
@@ -1369,6 +1373,44 @@ class GapTest(HubTest):
         self.stored([ev("app", now - 4000, now - 3700, app="code"), ev("idle", now - 3700, now - 3640)],
                     now - 3640, device="quiet")
         self.assertIsNotNone(self.device("quiet")["silent"])
+
+    def test_a_day_ending_after_the_word_it_went_to_sleep_has_no_no_data(self):
+        # The laptop says it is going to sleep at 22:00 and posts the sleep itself only when it
+        # wakes. Each morning, before it woke, the evening before showed "No data 2h".
+        night = T0 + 22 * 3600
+        self.stored([ev("app", night - 600, night, app="game.exe"), ev("sleep", night, night)], night + 5)
+        self.assertEqual([], self.day()["gaps"])
+        # Idle minutes a Modern Standby laptop posts after that word don't undo it, today or tomorrow.
+        self.stored([ev("idle", night, night + 60), ev("idle", night + 60, night + 120)], night + 120)
+        self.assertEqual([], self.day()["gaps"])
+        self.assertEqual([], self.day(T0 + 86400, T0 + 2 * 86400)["gaps"])
+        # Without that word the same evening is missing.
+        self.stored([ev("app", night - 600, night, app="game.exe")], night + 5, device="pc")
+        self.assertEqual([[night, T0 + 86400]], self.day(device="pc")["gaps"])
+
+    def test_a_gap_with_a_boot_in_it_was_the_device_off_up_to_the_boot(self):
+        # The battery ran out at T0 + 600 with no shutdown said; the machine started again at 2 h.
+        self.stored([ev("app", T0, T0 + 600, app="code"), ev("boot", T0 + 7200),
+                     ev("app", T0 + 7260, T0 + 7800, app="code"), ev("shutdown", T0 + 7800)], T0 + 7800)
+        self.assertEqual([], self.day()["gaps"])
+        # Ten minutes from the boot to the first word is the device on and saying nothing.
+        self.stored([ev("app", T0, T0 + 600, app="code"), ev("boot", T0 + 7200),
+                     ev("app", T0 + 7800, T0 + 8400, app="code"), ev("shutdown", T0 + 8400)], T0 + 8400, device="pc")
+        self.assertEqual([[T0 + 7200, T0 + 7800]], self.day(device="pc")["gaps"])
+
+    def test_a_phone_asleep_overnight_is_neither_no_data_nor_silent(self):
+        # Android holds a phone's posts back while its screen is off: its last word is a stretch
+        # asleep, and nothing more comes until morning.
+        night = T0 + 22 * 3600
+        self.stored([ev("app", night - 600, night, app="com.example.game"),
+                     ev("sleep", night, night + 60), ev("sleep", night + 60, night + 120)], night + 120,
+                    device="phone", os_name="android")
+        self.assertEqual([], self.day(device="phone")["gaps"])
+        now = time.time()
+        self.stored([ev("app", now - 4 * 3600, now - 4 * 3600 + 60, app="com.example.game"),
+                     ev("locked", now - 4 * 3600 + 60, now - 4 * 3600 + 120)], now - 4 * 3600 + 120,
+                    device="tablet", os_name="android")
+        self.assertIsNone(self.device("tablet")["silent"])
 
     def test_a_phone_is_given_longer(self):
         now = time.time()
