@@ -109,6 +109,7 @@ PRIVATE = "Private"  # what agents send for a private window's title and a priva
 DEVICE_NAME = re.compile(r"[^\x00-\x1f\x7f]{1,64}")
 MERGE_GAP_S = 5  # pieces of the same thing this close are one stretch on the timeline
 LATE_AWAY_S = 600  # an away stretch received this much later than app time over it doesn't erase it
+PIECE_S = 60.0  # unerased() looks at active time in pieces no longer than this
 TOP = 50
 RETAIN_DAYS = 400
 PRUNE_EVERY_S = 86400
@@ -592,7 +593,16 @@ def unerased(aways, active):
     last input, over time it sent a minute before, and one back from days offline sends its app and
     sleep time together, so an away stretch normally wins. But the device's token sits in a file the
     child can read, and one made-up "sleep" posted hours later wiped hours already shown."""
-    active = sorted(active)
+    # Each away stretch looks back as far as the longest active one: a long stored row (from an old
+    # agent, or made up before the hub refused those) made every lookup scan the whole range, and a
+    # week's view took minutes on the server phone. Looked at in pieces of a minute, it can't.
+    pieces = []
+    for a, b, got in active:
+        while b - a > PIECE_S:
+            pieces.append((a, a + PIECE_S, got))
+            a += PIECE_S
+        pieces.append((a, b, got))
+    active = sorted(pieces, key=lambda p: (p[0], p[1]))
     starts = [a[0] for a in active]
     longest = max((b - a for a, b, _ in active), default=0.0)
     out = []
