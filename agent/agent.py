@@ -637,10 +637,15 @@ class _BridgeHandler(BaseHTTPRequestHandler):
         n = 0
         tracker = self.server.tracker
         # A tab playing sound in the browser in front: someone is watching or listening, so
-        # the agent doesn't call the machine idle (and doesn't cut this page time) for it.
-        if tracker and hasattr(tracker, "note_audible") and any(
-                it.get("audible") is True and now - it["ts_end"] <= AUDIBLE_FRESH for it in items):
-            tracker.note_audible(now)
+        # the agent doesn't call the machine idle (and doesn't cut this page time) for it. The
+        # newest stretch that says decides: a tab gone quiet ends the hold at once.
+        said = [it for it in items if "audible" in it]
+        if tracker and hasattr(tracker, "note_audible") and said:
+            newest = max(said, key=lambda it: it["ts_end"])
+            if newest["audible"] is False:
+                tracker.note_audible(now, False)
+            elif now - newest["ts_end"] <= AUDIBLE_FRESH:
+                tracker.note_audible(now)
         for e in events:
             away = tracker.away_periods(e["ts_start"]) if tracker else []
             kept = subtract(e["ts_start"], e["ts_end"], away)
@@ -829,9 +834,9 @@ class Tracker:
             self.cur = {"type": kind, "app": app, "title": title, "start": start,
                         "since": start}
 
-    def note_audible(self, at):
-        """The extension reported an audible tab in the browser in front (bridge thread)."""
-        self._audible_at = at
+    def note_audible(self, at, audible=True):
+        """The extension reported the tab in front audible, or gone quiet (bridge thread)."""
+        self._audible_at = at if audible else None
         self.wake.set()
 
     def display_off(self, at):
