@@ -83,6 +83,7 @@ class Recorder(
      * does, so a phone with no network doesn't ask every minute.
      */
     private fun probe(now: Long, force: Boolean): Long? {
+        val gen = prefs.tokenGen
         val token = prefs.token ?: return null
         val hub = hubAddress(prefs.hub, local = com.xern.xrnmoni.BuildConfig.DEBUG) ?: return null
         if (prefs.tokenRefused || (!force && now < nextTry)) return null
@@ -95,7 +96,7 @@ class Recorder(
                 needsNetwork = false
                 return sender.skewMs
             }
-            Post.Unauthorized -> prefs.tokenRefused = true
+            Post.Unauthorized -> prefs.refuse(gen)
             is Post.Keep -> backOff(post, now)
             is Post.Refused -> {}
         }
@@ -127,6 +128,7 @@ class Recorder(
     }
 
     private fun send(now: Long, force: Boolean, check: Boolean = false) {
+        val gen = prefs.tokenGen
         val token = prefs.token ?: return
         val hub = hubAddress(prefs.hub, local = com.xern.xrnmoni.BuildConfig.DEBUG) ?: return
         if (prefs.tokenRefused || (!force && now < nextTry)) return
@@ -136,7 +138,7 @@ class Recorder(
                 when (val sent = sender.sendOnce()) {
                     Sent.Empty -> {
                         if (check && sender.last == null && sender.post(emptyList()) == Post.Unauthorized) {
-                            prefs.tokenRefused = true
+                            prefs.refuse(gen)
                         }
                         failures = 0
                         needsNetwork = false
@@ -148,7 +150,7 @@ class Recorder(
                         return
                     }
                     Sent.Stopped -> {
-                        prefs.tokenRefused = true
+                        prefs.refuse(gen)
                         return
                     }
                 }
