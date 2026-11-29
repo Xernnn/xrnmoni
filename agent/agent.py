@@ -474,6 +474,10 @@ class ExtensionWatch:
 
     LIMIT = 300.0
     MAX_STEP = 10.0   # one tick never counts for more (a gap was no browser time)
+    # Only time with real input counts: the extension stops posting when the browser says
+    # the machine is idle, while the agent may still count a silent fullscreen video or a
+    # game played with a controller as somebody there.
+    INPUT_S = 60.0
 
     def __init__(self, status):
         self.status = status
@@ -481,9 +485,9 @@ class ExtensionWatch:
         self.last = None
         self._lock = threading.Lock()
 
-    def tick(self, now, part):
+    def tick(self, now, part, idle=None):
         browsing = bool(part and part.get("type") == "app" and is_browser(part.get("app"))
-                        and part.get("title") != PRIVATE)
+                        and part.get("title") != PRIVATE and (idle is None or idle < self.INPUT_S))
         with self._lock:
             if browsing and self.last is not None and now > self.last:
                 self.front += min(now - self.last, self.MAX_STEP)
@@ -903,6 +907,7 @@ class Tracker:
         self._audible_at = None   # when the extension last said its tab in front plays sound
         self._watched_at = None   # the last tick at which watching stood in for input
         self._display_off_at = None   # when the display went off (Windows' notice), until on
+        self.input_idle = None   # seconds since real input at the last tick
 
     def _emit(self, cur, end):
         events = []
@@ -996,6 +1001,7 @@ class Tracker:
             idle = self.backend.get_idle_seconds()
         except Exception:
             idle = 0.0
+        self.input_idle = idle   # before watching stands in: for ExtensionWatch
         if self._watched_at is not None and now < self._watched_at:
             self._watched_at = None          # the clock was set back
         off = self._display_off_at
@@ -1237,7 +1243,7 @@ def main():
 
     def on_tick(now, elapsed, part, awake=None):
         state.tick(now, elapsed, part, awake=awake)
-        watch.tick(now, part)
+        watch.tick(now, part, tracker.input_idle)
         status.tick()
 
     tracker = Tracker(cfg, sender.put_many, backend, on_tick=on_tick)
