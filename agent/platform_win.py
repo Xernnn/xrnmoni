@@ -323,6 +323,82 @@ def awake_seconds():
         return None
 
 
+# Windows' own record of its sleeps (Microsoft-Windows-Kernel-Power in the System log, which a
+# standard user may read): when each began and ended. 42 / 107 sleep and resume, 506 / 507
+# Modern Standby entered and left, 109 / 27 a shutdown and the boot after it (Fast Startup
+# keeps the boot, so the agent finds itself in the same one).
+SLEEP_BEGINS, SLEEP_ENDS = {42, 506, 109}, {107, 507, 27}
+WEVTUTIL_TIMEOUT_S = 10
+CREATE_NO_WINDOW = 0x08000000   # wevtutil is a console program: no window flashing up
+
+
+def _utc(text):
+    """An event's TimeCreated SystemTime ("2026-11-29T10:00:00.1234567Z"), epoch seconds."""
+    m = re.fullmatch(r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.(\d+))?Z?", text or "")
+    if not m:
+        raise ValueError(f"not a time: {text!r}")
+    import calendar
+    whole = calendar.timegm(tuple(int(g) for g in m.groups()[:6]) + (0, 0, 0))
+    return whole + (float("0." + m.group(7)) if m.group(7) else 0.0)
+
+
+def _iso(ts):
+    return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(ts))
+
+
+def parse_sleep_events(xml_text, start, end):
+    """(from, to) sleeps within [start, end] from wevtutil's /f:xml output (Event elements
+    one after another). A sleep that was going on at `start` begins there; one never seen to
+    end ends at `end`."""
+    import xml.etree.ElementTree as ET
+    root = ET.fromstring("<Events>" + (xml_text or "") + "</Events>")
+    marks = []
+    for ev in root:
+        ident = ev.find("./{*}System/{*}EventID")
+        when = ev.find("./{*}System/{*}TimeCreated")
+        if ident is None or when is None:
+            continue
+        try:
+            marks.append((_utc(when.get("SystemTime")), int(ident.text)))
+        except (TypeError, ValueError):
+            continue
+    marks.sort()
+    out, began = [], None
+    for t, ident in marks:
+        if ident in SLEEP_BEGINS:
+            if began is None:
+                began = t
+        elif ident in SLEEP_ENDS:
+            out.append((start if began is None else began, t))
+            began = None
+    if began is not None:
+        out.append((began, end))
+    return [(max(a, start), min(b, end)) for a, b in out if min(b, end) > max(a, start)]
+
+
+def sleep_periods(start, end, run=None):
+    """When Windows slept between `start` and `end` (epoch seconds), from its System log:
+    [(from, to), ...], or None when the log can't be read. The agent uses it where the awake
+    clock can't be trusted (Modern Standby), to tell a night asleep from a night the agent
+    wasn't running."""
+    import subprocess
+    ids = " or ".join(f"EventID={i}" for i in sorted(SLEEP_BEGINS | SLEEP_ENDS))
+    query = ("*[System[Provider[@Name='Microsoft-Windows-Kernel-Power'] and (" + ids + ")"
+             f" and TimeCreated[@SystemTime>='{_iso(start - 600)}']"
+             f" and TimeCreated[@SystemTime<='{_iso(end + 60)}']]]")
+    run = run or subprocess.run
+    try:
+        done = run(["wevtutil", "qe", "System", f"/q:{query}", "/f:xml", "/c:2000"],
+                   capture_output=True, text=True, errors="replace", timeout=WEVTUTIL_TIMEOUT_S,
+                   creationflags=CREATE_NO_WINDOW)
+        if done.returncode != 0:
+            raise OSError(f"wevtutil said {done.returncode}: {(done.stderr or '').strip()[:200]}")
+        return parse_sleep_events(done.stdout, start, end)
+    except Exception as e:
+        _warn_once("system sleep log", e)
+        return None
+
+
 _stop_reason = None
 
 

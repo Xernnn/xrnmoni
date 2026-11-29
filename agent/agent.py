@@ -740,14 +740,55 @@ def stopped_events(start, end, why):
              "ts_start": a, "ts_end": b, "duration": b - a} for a, b in pieces(start, end)]
 
 
-def recover(saved, now, boot_id, boot_at, limit):
+def sleep_events(start, end):
+    return [{"id": new_id(), "type": "sleep", "ts_start": a, "ts_end": b, "duration": b - a}
+            for a, b in pieces(start, end)]
+
+
+# With no way to tell how much of a gap the machine was awake, at most this much of it is
+# sent as not recording: a killed agent is restarted within 5 minutes while the machine is on.
+ENDED_UNKNOWN_S = 600.0
+
+
+def _gap(start, end, why, limit, awake_for=None, slept=None):
+    """The events for [start, end], a gap in the same boot that the agent wasn't running:
+
+    - `awake_for` (the awake clock's move, which stops in suspend): that much of it is
+      `stopped`, from its start (the 5-minute restart comes soon after a wake), and the rest
+      `sleep`;
+    - else `slept` (Windows' own log of its sleeps, where the awake clock can't be trusted):
+      the time between those sleeps is `stopped`, the sleeps `sleep`;
+    - else at most ENDED_UNKNOWN_S of it, from its start, and nothing about the rest: a lid
+      closed overnight just after the agent was ended isn't a night "not recording"."""
+    if awake_for is not None:
+        up = min(max(awake_for, 0.0), end - start)
+        out = stopped_events(start, start + up, why) if up > limit else []
+        return out + sleep_events(start + up, end)
+    if slept is not None:
+        slept = sorted((max(a, start), min(b, end)) for a, b in slept if b > start and a < end)
+        out = []
+        for a, b in subtract(start, end, slept):
+            if b - a > limit:
+                out += stopped_events(a, b, why)
+        for a, b in slept:
+            if b > a:
+                out += sleep_events(a, b)
+        return sorted(out, key=lambda e: e["ts_start"])
+    return stopped_events(start, min(end, start + ENDED_UNKNOWN_S), why)
+
+
+def recover(saved, now, boot_id, boot_at, limit, awake=None, sleeps=None):
     """What to send at start for the time since the last run, from its saved last tick:
 
     - the open interval's unsent part, up to that tick, when it didn't stop cleanly (a crash
       or End task lost it; it was what the machine was doing);
-    - in the same boot, a `stopped` interval from that tick to now: "ended" when it didn't
-      stop cleanly, "stopped" when it was stopped by hand (a logoff or shutdown, "system",
-      is no gap: nobody was there);
+    - in the same boot, the time since that tick (_gap): `stopped` for the part the machine
+      was awake, "ended" when it didn't stop cleanly, "stopped" when it was stopped by hand
+      (a logoff or shutdown, "system", is no gap: nobody was there), and `sleep` for the part
+      it wasn't. The awake clock now (`awake`) against the saved one says how much was awake;
+      `sleeps(start, end)` (Windows' log of its sleeps) says when it slept, where that clock
+      can't be trusted (Modern Standby). Windows' Fast Startup keeps the boot across a
+      "shutdown", so this is how a night after an End task isn't all "ended";
     - in another boot, nothing more: the machine went off, and its boot says when it came back.
     """
     if not isinstance(saved, dict) or not _number(saved.get("wall")) or saved["wall"] > now:
@@ -763,7 +804,15 @@ def recover(saved, now, boot_id, boot_at, limit):
                 e["app"], e["title"] = part.get("app"), part.get("title")
             out.append(e)
     if same_boot(saved, boot_id, boot_at) and now - wall > limit and clean != "system":
-        out += stopped_events(wall, now, "ended" if clean is None else "stopped")
+        was = saved.get("awake")
+        awake_for = awake - was if _number(was) and _number(awake) and awake >= was else None
+        slept = None
+        if awake_for is None and sleeps:
+            try:
+                slept = sleeps(wall, now)
+            except Exception as e:
+                log(f"[agent] the system's sleep log is unreadable: {e!r}")
+        out += _gap(wall, now, "ended" if clean is None else "stopped", limit, awake_for, slept)
     return out
 
 
@@ -798,7 +847,7 @@ class Tracker:
         self.now = now
         self.clock = clock or (lambda: elapsed_clock(backend))
         self.awake = awake or (lambda: awake_clock(backend))
-        self.on_tick = on_tick   # (now, elapsed, open part or None) after every tick
+        self.on_tick = on_tick   # (now, elapsed, open part or None, awake) after every tick
         # the open interval; "start" is where its unsent part begins
         self.cur = None  # {"type", "app", "title", "start"}
         self.last = None  # (wall, elapsed, awake) at the previous tick
@@ -946,7 +995,7 @@ class Tracker:
             cur["start"] = end
         if self.on_tick:
             part = {k: cur[k] for k in ("type", "app", "title", "start")} if cur else None
-            self.on_tick(now, elapsed, part)
+            self.on_tick(now, elapsed, part, awake)
 
     def close(self):
         self._close(self.now())
@@ -1092,9 +1141,10 @@ class TickState:
     def saved(self):
         return self.spool.get_state(self.KEY)
 
-    def tick(self, now, elapsed, part, clean=None):
-        self.spool.set_state(self.KEY, {"wall": now, "boot_id": self.boot_id,
-                                        "boot_at": self.boot_at, "open": part, "clean": clean})
+    def tick(self, now, elapsed, part, clean=None, awake=None):
+        self.spool.set_state(self.KEY, {"wall": now, "elapsed": elapsed, "awake": awake,
+                                        "boot_id": self.boot_id, "boot_at": self.boot_at,
+                                        "open": part, "clean": clean})
 
 
 def main():
@@ -1114,8 +1164,16 @@ def main():
     # the time since the last run: what a crash lost, and a gap while this boot went on
     start = time.time()
     state = TickState(spool, boot_id, start - elapsed_clock(backend))
+
+    def awake_now():
+        try:
+            return awake_clock(backend)
+        except Exception:
+            return None
+
     try:
-        missed = recover(state.saved(), start, boot_id, state.boot_at, cfg.poll_interval + 10)
+        missed = recover(state.saved(), start, boot_id, state.boot_at, cfg.poll_interval + 10,
+                         awake=awake_now(), sleeps=getattr(backend, "sleep_periods", None))
     except Exception as e:
         missed = []
         log(f"[agent] last run's state unreadable: {e!r}")
@@ -1125,13 +1183,13 @@ def main():
         if gap:
             log(f"[agent] not running for {gap[-1]['ts_end'] - gap[0]['ts_start']:.0f} s "
                 f"before this start ({gap[0]['title']})")
-    state.tick(start, None, None)
+    state.tick(start, None, None, awake=awake_now())
 
     status = Status(sender.put_many)
     watch = ExtensionWatch(status)
 
-    def on_tick(now, elapsed, part):
-        state.tick(now, elapsed, part)
+    def on_tick(now, elapsed, part, awake=None):
+        state.tick(now, elapsed, part, awake=awake)
         watch.tick(now, part)
         status.tick()
 
@@ -1179,7 +1237,7 @@ def main():
             why = stop_reason(backend, signals[0] if signals else None)
             sender.put({"type": "shutdown", "title": why, "ts_start": end})
         try:
-            state.tick(end, None, None, clean=why)
+            state.tick(end, None, None, clean=why, awake=awake_now())
         except Exception as e:
             log(f"[agent] could not save the stop: {e!r}")
         sender.stop()
