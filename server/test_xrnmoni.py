@@ -188,6 +188,36 @@ class IngestTest(HubTest):
         self.assertEqual("ts_start must be a number", answer["rejected"][0]["error"])
         self.assertEqual(["a", "d"], [r[0] for r in self.rows("SELECT app FROM events ORDER BY id")])
 
+    def test_times_ahead_of_the_hub_and_stretches_over_an_hour_are_refused(self):
+        # The device's token is in a file the child can read. One "sleep" from now to tomorrow hid
+        # every game played after it, a shutdown dated tomorrow kept a killed agent from ever being
+        # "not heard from", and a status "ok" dated tomorrow outranked the real "no posts".
+        now = time.time()
+        forged = [ev("sleep", now, now + 23 * 3600), ev("shutdown", now + 20 * 3600),
+                  ev("status", now + 86400, app="extension", title="ok"), ev("app", T0, T0 + 7 * 86400, app="game.exe"),
+                  ev("app", now + 700, now + 760, app="game.exe")]
+        real = [ev("app", now - 60, now, app="game.exe"), ev("app", now, now + 300, app="game.exe"),
+                ev("app", T0, T0 + 3600, app="code")]  # a clock a few minutes fast is fine
+        status, answer = self.post(forged + real)
+        self.assertEqual(200, status)
+        self.assertEqual([0, 1, 2, 3, 4], [r["index"] for r in answer["rejected"]])
+        self.assertEqual(3, answer["inserted"])
+        self.assertEqual("longer than an hour", answer["rejected"][3]["error"])
+
+    def test_a_status_is_never_dated_ahead_of_the_hub(self):
+        now = time.time()
+        self.post([ev("status", now + 300, app="extension", title="ok")])  # a clock 5 minutes fast
+        kept = self.app.store.statuses("laptop")
+        self.assertLessEqual(kept[0]["ts"], time.time())
+        self.post([ev("status", time.time(), app="extension", title="no posts")])
+        self.assertEqual("no posts", self.app.store.statuses("laptop")[0]["state"])
+        # One kept from before the hub refused such times is brought back to now when it starts.
+        self.app.store.db.execute("UPDATE statuses SET ts = ?", (now + 86400,))
+        self.app.store.db.commit()
+        again = srv.App(self.data, self.users)
+        self.addCleanup(again.close)
+        self.assertLessEqual(again.store.statuses("laptop")[0]["ts"], time.time())
+
     def test_a_malformed_batch_is_refused_whole(self):
         for body in ([1, 2], {"device": "laptop"}, {"device": "laptop", "events": {"a": 1}},
                      {"device": "laptop", "events": [ev("app", T0)] * (srv.MAX_EVENTS + 1)}):
@@ -381,7 +411,7 @@ class StorageTest(HubTest):
         self.assertIsNone(store.devices()[0]["version"])
 
     def test_an_event_that_began_the_day_before_is_found(self):
-        self.post([ev("sleep", T0 - 5 * 3600, T0 + 3600), ev("app", T0 + 3600, T0 + 3700, app="code")])
+        self.post([ev("sleep", T0 - 1800, T0 + 1800), ev("app", T0 + 1800, T0 + 1900, app="code")])
         self.assertEqual(["sleep", "app"], [r[0] for r in self.app.store.rows("laptop", T0, T0 + 86400)])
 
 
@@ -1162,7 +1192,7 @@ class DayTest(HubTest):
         # The device's token is in a file the child can read. Two hours of a game already on the
         # dashboard, then one "sleep" over them posted two hours later: Active fell to nothing.
         self.stored([ev("app", T0 + i * 60, T0 + (i + 1) * 60, app="game.exe") for i in range(120)], T0 + 7200)
-        self.stored([ev("sleep", T0, T0 + 7200)], T0 + 4 * 3600)
+        self.stored([ev("sleep", T0, T0 + 3600), ev("sleep", T0 + 3600, T0 + 7200)], T0 + 4 * 3600)
         laptop = self.day()["laptop"]
         self.assertEqual(7200, laptop["active"])
         self.assertEqual([["game.exe", 7200, None]], laptop["apps"])
@@ -1180,7 +1210,8 @@ class DayTest(HubTest):
 
     def test_first_and_last_are_when_someone_was_there(self):
         # A night asleep made the day start at midnight.
-        self.post([ev("sleep", T0 - 3600, T0 + 8 * 3600), ev("app", T0 + 8 * 3600, T0 + 9 * 3600, app="code"),
+        self.post([*(ev("sleep", T0 + h * 3600, T0 + (h + 1) * 3600) for h in range(-1, 8)),
+                   ev("app", T0 + 8 * 3600, T0 + 9 * 3600, app="code"),
                    ev("idle", T0 + 9 * 3600, T0 + 10 * 3600)])
         laptop = self.day()["laptop"]
         self.assertEqual((T0 + 8 * 3600, T0 + 9 * 3600), (laptop["first"], laptop["last"]))
