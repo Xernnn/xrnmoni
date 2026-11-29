@@ -46,7 +46,8 @@ def _init_x11():
 
     _display = _d.Display()
     root = _display.screen().root
-    for a in ("_NET_ACTIVE_WINDOW", "_NET_WM_NAME", "_NET_WM_PID", "UTF8_STRING"):
+    for a in ("_NET_ACTIVE_WINDOW", "_NET_WM_NAME", "_NET_WM_PID", "UTF8_STRING",
+              "_NET_WM_STATE", "_NET_WM_STATE_FULLSCREEN"):
         _atoms[a] = _display.intern_atom(a)
     _atoms["root"] = root
     NAME = "x11"
@@ -125,6 +126,17 @@ def _x11_active_window():
     return (app or "unknown"), (title or "")
 
 
+def _x11_fullscreen():
+    from Xlib import X
+
+    prop = _atoms["root"].get_full_property(_atoms["_NET_ACTIVE_WINDOW"], X.AnyPropertyType)
+    if not prop or not prop.value or not prop.value[0]:
+        return False
+    win = _display.create_resource_object("window", prop.value[0])
+    state = win.get_full_property(_atoms["_NET_WM_STATE"], X.AnyPropertyType)
+    return bool(state) and _atoms["_NET_WM_STATE_FULLSCREEN"] in list(state.value)
+
+
 def _x11_idle():
     # xprintidle prints idle time in milliseconds
     try:
@@ -185,6 +197,16 @@ def _hypr_active_window(instance=None):
         return (data.get("class") or "unknown"), (data.get("title") or "")
     except Exception:
         return None, None
+
+
+def hypr_fullscreen(data):
+    """Whether Hyprland's activewindow (JSON) is in fullscreen, not merely maximised."""
+    value = data.get("fullscreen") if isinstance(data, dict) else None
+    if isinstance(value, bool):   # before 0.42: a flag, with fullscreenMode 1 for maximised
+        return value and data.get("fullscreenMode", 0) == 0
+    if isinstance(value, int):    # 0.42 on: 0 none, 1 maximised, 2 fullscreen, 3 both
+        return bool(value & 2)
+    return False
 
 
 def parse_hypr_event(line):
@@ -527,6 +549,7 @@ class LogindWatcher:
         self.command = list(command)
         self.locked = False
         self.sleep_since = None   # wall time of PrepareForSleep(true), until (false)
+        self.on_sleep = None      # called with True before a suspend, False after it
         self.proc = None
         self.retry_s = 10.0       # before starting gdbus again
         self.stopping = False
@@ -566,6 +589,11 @@ class LogindWatcher:
             self.locked = value
         if self.on_change:
             self.on_change()
+        if kind == "sleep" and self.on_sleep:
+            try:
+                self.on_sleep(value)
+            except Exception as e:
+                print(f"[linux] sleep notice handler failed: {e}", flush=True)
 
     def run(self):
         while not self.stopping:
@@ -607,6 +635,81 @@ def configure(afk_threshold=None, on_change=None):
 
 
 _LOGIND = {"started": False, "watcher": None}
+
+
+class SleepDelay:
+    """A logind delay lock on sleep, held while the agent runs, so that after
+    PrepareForSleep(true) the agent has a moment (logind waits up to InhibitDelayMaxSec, 5 s
+    by default) to tell the hub before the machine suspends. Released as soon as it has,
+    taken again after the wake. It is `systemd-inhibit ... cat` reading a pipe: closing the
+    pipe ends it, and the lock with it. Without systemd-inhibit there is none, and the post
+    is only tried."""
+
+    COMMAND = ["systemd-inhibit", "--what=sleep", "--mode=delay", "--who=xrnmoni",
+               "--why=Telling the xrnmoni hub the machine is going to sleep", "cat"]
+
+    def __init__(self, command=None):
+        self.command = list(command or self.COMMAND)
+        self.proc = None
+        self._lock = threading.Lock()
+
+    def take(self):
+        with self._lock:
+            if self.proc and self.proc.poll() is None:
+                return True
+            if not shutil.which(self.command[0]):
+                return False
+            try:
+                self.proc = subprocess.Popen(self.command, stdin=subprocess.PIPE,
+                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError:
+                self.proc = None
+                return False
+            return True
+
+    def release(self):
+        with self._lock:
+            proc, self.proc = self.proc, None
+        if proc and proc.poll() is None:
+            try:
+                proc.stdin.close()
+                proc.wait(timeout=2)
+            except (OSError, subprocess.SubprocessError):
+                proc.kill()
+
+
+_DELAY = {"lock": None}
+_power = {"suspend": None, "resume": None}
+
+
+def _on_sleep(going):
+    delay = _DELAY["lock"]
+    if going:
+        try:
+            if _power["suspend"]:
+                _power["suspend"]()
+        finally:
+            if delay:
+                delay.release()   # done: let the machine sleep
+    else:
+        if delay:
+            delay.take()
+        if _power["resume"]:
+            _power["resume"]()
+
+
+def watch_power(on_suspend=None, on_resume=None, delay=None):
+    """The agent's callbacks for logind's PrepareForSleep: on_suspend before a suspend
+    (while the delay lock holds it back), on_resume after the wake."""
+    _power["suspend"], _power["resume"] = on_suspend, on_resume
+    watcher = _start_logind()
+    if not watcher:
+        return False
+    watcher.on_sleep = _on_sleep
+    _DELAY["lock"] = delay or SleepDelay()
+    atexit.register(_DELAY["lock"].release)
+    _DELAY["lock"].take()
+    return True
 
 
 def _start_logind():
@@ -675,6 +778,21 @@ def get_active_window():
     return None, None
 
 
+def is_fullscreen():
+    """True when the window in front is in fullscreen (a video or a game): watching, though
+    nobody touches anything. None when this desktop can't tell."""
+    mode = _detect()
+    try:
+        if mode == "hyprland":
+            return hypr_fullscreen(json.loads(_hypr_request(_HYPR["instance"], b"j/activewindow")
+                                              or b"{}"))
+        if mode == "x11":
+            return _x11_fullscreen()
+    except Exception:
+        return None
+    return None
+
+
 def describe():
     """For the agent's banner: the backends actually in use."""
     mode = _detect()
@@ -698,6 +816,29 @@ def sleep_started():
     """Wall time logind announced the machine is going to sleep, until it's back."""
     watcher = _start_logind()
     return watcher.sleep_since if watcher else None
+
+
+def _systemctl(*args):
+    try:
+        out = subprocess.run(["systemctl", *args], capture_output=True, text=True, timeout=2)
+        return out.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def stop_reason(signum=None, systemctl=_systemctl):
+    """Why a SIGTERM came: "system" while the machine shuts down or the graphical session
+    ends (the unit is PartOf graphical-session.target), else "stopped" (systemctl --user
+    stop, kill). Ctrl-C and a closed terminal are "stopped"."""
+    import signal as _signal
+    if signum != _signal.SIGTERM:
+        return "stopped"
+    if systemctl("is-system-running") == "stopping":
+        return "system"
+    session = systemctl("--user", "is-active", "graphical-session.target")
+    if session is not None and session != "active":
+        return "system"
+    return "stopped"
 
 
 def boot_id(path="/proc/sys/kernel/random/boot_id"):

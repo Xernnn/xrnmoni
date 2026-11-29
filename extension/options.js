@@ -4,8 +4,13 @@
 const $ = (id) => document.getElementById(id);
 const DEFAULTS = { bridgePort: 8129, bridgeSecret: "", lastPost: null };
 
+const HUB = { ok: "hub ok", refused: "hub refused the token", unreachable: "hub not reachable" };
+
 function showLast(p) {
-  $("last").textContent = p ? `${new Date(p.at).toLocaleTimeString()} · ${p.status}` : "—";
+  if (!p) { $("last").textContent = "—"; return; }
+  const parts = [new Date(p.at).toLocaleTimeString(), p.status];
+  if (p.hub && HUB[p.hub]) parts.push(HUB[p.hub]);
+  $("last").textContent = parts.join(" · ");
 }
 
 async function load() {

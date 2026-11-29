@@ -1,8 +1,10 @@
-# Turns private browsing off in the Chromium browsers on this PC, for every account on it:
-# Chrome's and Chromium's Incognito, Edge's InPrivate, and Brave's private and Tor windows.
+# Turns private browsing off in the browsers on this PC, for every account on it: Chrome's and
+# Chromium's Incognito, Edge's InPrivate, Brave's private and Tor windows, and Firefox's private
+# windows.
 # A private window is where xrnmoni sees only "Private" and the time, so on a child's PC the
 # parent may close it. Each browser reads these as machine policy, which a standard (not
-# administrator) account can't change; chrome://policy and edge://policy list them.
+# administrator) account can't change; chrome://policy, edge://policy and Firefox's
+# about:policies list them.
 #
 # Run it once, as an administrator (right-click PowerShell, Run as administrator):
 #
@@ -27,7 +29,8 @@ $Policies = @(
     @{ Browser = 'Chromium'; Key = 'HKLM:\SOFTWARE\Policies\Chromium';             Name = 'IncognitoModeAvailability'; Off = 1 },
     @{ Browser = 'Edge';     Key = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge';       Name = 'InPrivateModeAvailability'; Off = 1 },
     @{ Browser = 'Brave';    Key = 'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave';  Name = 'IncognitoModeAvailability'; Off = 1 },
-    @{ Browser = 'Brave';    Key = 'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave';  Name = 'TorDisabled';               Off = 1 }
+    @{ Browser = 'Brave';    Key = 'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave';  Name = 'TorDisabled';               Off = 1 },
+    @{ Browser = 'Firefox';  Key = 'HKLM:\SOFTWARE\Policies\Mozilla\Firefox';       Name = 'DisablePrivateBrowsing';    Off = 1 }
 )
 
 function Get-Value($p) {
@@ -66,5 +69,5 @@ foreach ($p in $Policies) {
 if ($Undo) {
     Write-Host 'Private windows are allowed again. Each browser takes it at its next start.'
 } else {
-    Write-Host 'Private windows are off in Chrome, Chromium, Edge and Brave. Each browser takes it at its next start.'
+    Write-Host 'Private windows are off in Chrome, Chromium, Edge, Brave and Firefox. Each browser takes it at its next start.'
 }

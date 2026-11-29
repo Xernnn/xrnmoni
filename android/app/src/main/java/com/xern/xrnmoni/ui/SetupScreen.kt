@@ -59,6 +59,7 @@ fun SetupScreen(status: Status, access: Access, recording: Boolean, actions: Set
     var hub by remember(status.hub) { mutableStateOf(status.hub) }
     var token by remember { mutableStateOf("") }
     var note by remember { mutableStateOf<String?>(null) }
+    var savedAt by remember { mutableStateOf(0L) }
     val c = MaterialTheme.colorScheme
     Column(
         Modifier.fillMaxSize().background(c.background).safeDrawingPadding().verticalScroll(rememberScrollState())
@@ -68,22 +69,30 @@ fun SetupScreen(status: Status, access: Access, recording: Boolean, actions: Set
         Image(painterResource(R.drawable.tile), contentDescription = "xrnmoni", modifier = Modifier.size(40.dp))
         Panel {
             OutlinedTextField(
-                value = hub, onValueChange = { hub = it; note = null }, label = { Text("Hub") }, singleLine = true,
+                value = hub, onValueChange = { hub = it; note = null; savedAt = 0 }, label = { Text("Hub") }, singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri), modifier = Modifier.fillMaxWidth(),
             )
             Spacer(Modifier.height(8.dp))
             OutlinedTextField(
-                value = token, onValueChange = { token = it.trim(); note = null }, label = { Text("Token") }, singleLine = true,
+                value = token, onValueChange = { token = it.trim(); note = null; savedAt = 0 }, label = { Text("Token") }, singleLine = true,
                 placeholder = { if (status.hasToken) Text("Saved") }, visualTransformation = PasswordVisualTransformation(),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password), modifier = Modifier.fillMaxWidth(),
             )
             Spacer(Modifier.height(12.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Button(onClick = {
-                    note = actions.save(hub, token) ?: "Saved"
-                    if (note == "Saved") token = ""
+                    val at = System.currentTimeMillis()
+                    note = actions.save(hub, token)
+                    if (note == null) {
+                        token = ""
+                        savedAt = at
+                    }
                 }) { Text("Save") }
-                note?.let { Text(it, style = MaterialTheme.typography.labelMedium, color = if (it == "Saved") c.onSurfaceVariant else c.error, modifier = Modifier.padding(start = 12.dp)) }
+                val shown = note ?: savedAt.takeIf { it > 0 }?.let { checkLabel(status, it) }
+                shown?.let {
+                    val fine = note == null && it in setOf("Saved", "Token accepted")
+                    Text(it, style = MaterialTheme.typography.labelMedium, color = if (fine) c.onSurfaceVariant else c.error, modifier = Modifier.padding(start = 12.dp))
+                }
             }
         }
         Panel {
@@ -114,17 +123,31 @@ fun SetupScreen(status: Status, access: Access, recording: Boolean, actions: Set
     }
 }
 
-/** The last post as a short label: its time and status, or what went wrong. */
+/** The last post as a short label: the time the hub last took one, or what went wrong. */
 fun postLabel(s: Status): String = when {
     s.tokenRefused -> "Token refused"
     !s.hasToken -> "No token"
     s.lastPost < 0 -> "—"
-    s.lastPost == 0 -> "Hub unreachable"
-    s.lastPost == 403 -> "Refused"
-    else -> "${time(s.lastPostAt)} · ${s.lastPost}"
+    else -> answerLabel(s.lastPost) ?: time(s.lastOkAt)
 }
 
-private fun time(ms: Long): String = if (ms <= 0) "—" else DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(ms))
+/** Beside Save: "Saved" until the hub answers the check after [savedAt], then what it said. */
+fun checkLabel(s: Status, savedAt: Long): String = when {
+    s.tokenRefused -> "Token refused"
+    s.lastPostAt < savedAt || s.lastPost < 0 -> "Saved"
+    else -> answerLabel(s.lastPost) ?: "Token accepted"
+}
+
+/** What a post's status says when it isn't a 2xx; null for one the hub took. */
+private fun answerLabel(status: Int): String? = when {
+    status in 200..299 -> null
+    status == 0 -> "Hub not reachable"
+    status == 401 -> "Token refused"
+    status == 429 -> "Locked out"
+    else -> "Error $status"
+}
+
+internal fun time(ms: Long): String = if (ms <= 0) "—" else DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(ms))
 
 @Composable
 private fun Panel(content: @Composable () -> Unit) {

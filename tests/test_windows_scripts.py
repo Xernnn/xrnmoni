@@ -114,13 +114,15 @@ class PerUserInstallTest(unittest.TestCase):
                           (r"HKLM:\SOFTWARE\Policies\Chromium", "IncognitoModeAvailability"),
                           (r"HKLM:\SOFTWARE\Policies\Microsoft\Edge", "InPrivateModeAvailability"),
                           (r"HKLM:\SOFTWARE\Policies\BraveSoftware\Brave", "IncognitoModeAvailability"),
-                          (r"HKLM:\SOFTWARE\Policies\BraveSoftware\Brave", "TorDisabled")):
+                          (r"HKLM:\SOFTWARE\Policies\BraveSoftware\Brave", "TorDisabled"),
+                          (r"HKLM:\SOFTWARE\Policies\Mozilla\Firefox", "DisablePrivateBrowsing")):
             with self.subTest(name=name, key=key):
                 self.assertRegex(text, re.escape(f"Key = '{key}';") + r"\s+Name = '" + name + r"';\s+Off = 1 }")
         self.assertIn("WindowsBuiltInRole]::Administrator", text)
         self.assertIn("-PropertyType DWord", text)
         self.assertNotRegex(text, r"(?i)Remove-Item\s+-LiteralPath \$p\.Key")  # never the whole key
         self.assertIn("Private windows are off", text)
+        self.assertIn("Firefox", text[text.index("Private windows are off"):])
         self.assertIn("private-windows.ps1", read_readme_windows())
 
     def test_binds_nothing_to_every_address(self):
@@ -151,6 +153,35 @@ class PerUserInstallTest(unittest.TestCase):
         for param in ("[string]$HubUrl", "[string]$DeviceToken", "[string]$DeviceName"):
             self.assertIn(param, text)
         self.assertIn("-AsSecureString", text)   # the token isn't echoed while typed
+
+
+class TokenCheckTest(unittest.TestCase):
+    """install.ps1 and status.ps1 ask the hub whether it takes the token, not just whether it
+    answers: a mistyped token used to install "fine" and status.bat said "hub answers: yes"."""
+
+    def test_the_check_posts_an_empty_batch_with_the_token(self):
+        common = read("common.ps1")
+        body = common[common.index("function Test-XrnToken"):]
+        body = body[:body.index("\n}\n") + 3]
+        self.assertIn("/api/events", body)
+        self.assertIn('Authorization = "Bearer $Token"', body)
+        self.assertIn("events = @()", body)
+        self.assertIn("-Method Post", body)
+        for code in ("401", "403", "429"):
+            self.assertIn(code, body)
+        self.assertIn("$reply.ok -eq $true", body)   # the hub's own answer, not a portal's 200
+
+    def test_install_stops_on_a_refused_token_after_writing_the_config(self):
+        text = read("install.ps1")
+        check = text.index("$check = Test-XrnToken $url $token $device")
+        self.assertLess(text.index("Write-XrnConfig $values"), check)
+        self.assertLess(check, text.index("Register-XrnTask $XrnAgentTask"))
+        self.assertRegex(text[check:check + 300], r"if \(\$check -eq 'refused'\) \{ Fail ")
+
+    def test_status_checks_the_token_not_only_healthz(self):
+        text = read("status.ps1")
+        self.assertIn("Test-XrnToken $hub (Read-XrnConfigValue 'token')", text)
+        self.assertNotIn("/healthz", "".join(line for _, line in code_lines(os.path.join(WINDOWS, "status.ps1"))))
 
 
 class BrowserBridgeTest(unittest.TestCase):
@@ -309,6 +340,14 @@ class ExeTest(unittest.TestCase):
         text = read("build-exe.ps1")
         self.assertIn("-m PyInstaller", text)
         self.assertIn("'xrnmoni-agent.spec'", text)
+
+    def test_the_package_carries_the_admin_scripts(self):
+        # private-windows.ps1 lives in windows/admin/, so the package a parent copies to the child's
+        # PC must include it; the top-level file copy above would miss the subfolder.
+        self.assertTrue(os.path.isfile(os.path.join(WINDOWS, "admin", "private-windows.ps1")))
+        text = read("build-exe.ps1")
+        self.assertRegex(text, r"Join-Path \$PSScriptRoot 'admin'")
+        self.assertRegex(text, r"Copy-Item -Recurse \$admin")
 
     def test_installer_can_use_the_exe_instead_of_python(self):
         text = read("install.ps1")
