@@ -434,6 +434,23 @@ class SessionEndTest(unittest.TestCase):
         self.assertEqual(watch.on_message(platform_win.WM_ENDSESSION, 1), 0)
         self.assertEqual(calls, ["session end"])
 
+    def test_restart_manager_closing_the_agent_is_a_stop_not_the_session_ending(self):
+        # ENDSESSION_CLOSEAPP in lParam: an installer replacing files the agent holds, not a
+        # logoff; recorded as "system", the gap until its restart showed nothing at all
+        watch, calls = self.make()
+        self.assertEqual(watch.on_message(platform_win.WM_ENDSESSION, 1, platform_win.ENDSESSION_CLOSEAPP), 0)
+        self.assertEqual(calls, ["close app"])
+        global_reason = platform_win._stop_reason
+        try:
+            import unittest.mock as mock
+            with mock.patch.object(platform_win._thread, "interrupt_main", lambda *a: None):
+                platform_win._interrupt_main("close app")
+                self.assertEqual(platform_win.stop_reason(), "stopped")
+                platform_win._interrupt_main("session end")
+                self.assertEqual(platform_win.stop_reason(), "system")
+        finally:
+            platform_win._stop_reason = global_reason
+
     def test_cancelled_end_session_keeps_running(self):
         watch, calls = self.make()
         watch.on_message(platform_win.WM_ENDSESSION, 0)
