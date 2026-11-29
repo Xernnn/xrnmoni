@@ -573,7 +573,12 @@ class RealWin32Test(unittest.TestCase):
         self.assertLess(abs(platform_win.boot_time() - psutil.boot_time()), 5)
         self.assertGreater(platform_win.elapsed_seconds(), 0.0)
         self.assertLess(abs(platform_win.boot_time() + platform_win.elapsed_seconds() - time.time()), 1)
-        print(f"\n[real win32] app={app!r} title={title!r} idle={idle} locked={platform_win.is_locked()}")
+        # the System log of sleeps, as a standard user reads it through wevtutil
+        slept = platform_win.sleep_periods(time.time() - 7 * 86400, time.time())
+        self.assertIsInstance(slept, list)
+        self.assertTrue(all(a < b for a, b in slept))
+        print(f"\n[real win32] app={app!r} title={title!r} idle={idle} locked={platform_win.is_locked()}"
+              f" slept={len(slept)}")
 
     def test_own_process_name(self):
         name = platform_win._process_name(platform_win._get_api(), os.getpid())
