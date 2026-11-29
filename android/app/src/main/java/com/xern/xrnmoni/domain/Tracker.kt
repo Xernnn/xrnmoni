@@ -38,6 +38,8 @@ data class Open(val type: String, val pkg: String? = null, val label: String? = 
  * [boot], [wall] and [elapsed]: the boot, the clock (System.currentTimeMillis) and the time since
  * boot (SystemClock.elapsedRealtime) at the last run, for [Tracker.clock]. [offset]: how far the
  * phone's clock is ahead of the time (ms), from the changes seen; every time sent has it taken off.
+ * [anchored]: the boot in which this state was last checked against the hub's clock
+ * ([Tracker.rebase]); the history is read only in that boot.
  */
 @Serializable
 data class TrackState(
@@ -52,6 +54,7 @@ data class TrackState(
     val wall: Long? = null,
     val elapsed: Long? = null,
     val offset: Long = 0,
+    val anchored: String? = null,
 )
 
 /** A run's outcome: the state for the next run and the events to send. */
@@ -99,15 +102,15 @@ class Tracker(
     /**
      * Checks the phone's clock before a run: [wall] is System.currentTimeMillis, [elapsed]
      * SystemClock.elapsedRealtime, [boot] names this boot. Within one boot the two move together,
-     * so a difference of more than [CLOCK_SLACK_MS] since the last run is the clock being set (a
-     * child moving it on a day for a game, and back). Android's usage history moves with the clock
-     * (UsageStatsService shifts the days it has kept by the change), so the state moves by the same
+     * so a difference since the last run is the clock being set. Android's usage history moves with
+     * the clock once it moves more than [SHIFT_SLACK_MS] (UsageStatsService shifts the days it has
+     * kept by the change, as network time stepping it does too), so the state moves by the same
      * amount: nothing is read twice or skipped, and what was in front isn't stretched over the jump.
-     * [TrackState.offset] adds up the changes and is taken off every time sent, so the hub gets the
-     * times as they happened. Each change goes as a `clock` point titled with it ("+2d 3h", "-45m").
-     *
-     * A cursor ahead of the clock that no change explains (set back while xrnmoni didn't run in that
-     * boot) would read nothing until the clock caught up: reading starts again from now instead.
+     * A change of more than [CLOCK_SLACK_MS] is a person setting it (a child moving it on a day for
+     * a game, and back): [TrackState.offset] adds those up and is taken off every time sent, so the
+     * hub gets the times as they happened, and each goes as a `clock` point titled with it ("+2d 3h",
+     * "-45m"). A smaller one is network time putting the clock right, which the offset leaves alone.
+     * A change in a boot no run saw is [rebase]'s.
      */
     fun clock(state: TrackState, wall: Long, elapsed: Long, boot: String): Step {
         val out = mutableListOf<Event>()
@@ -116,25 +119,63 @@ class Tracker(
         val lastElapsed = s.elapsed
         if (s.boot == boot && lastWall != null && lastElapsed != null && elapsed >= lastElapsed) {
             val jump = (wall - lastWall) - (elapsed - lastElapsed)
-            if (abs(jump) > CLOCK_SLACK_MS) {
-                s = s.copy(
-                    cursor = s.cursor + jump,
-                    alive = s.alive + jump,
-                    open = s.open?.let { it.copy(start = it.start + jump, sent = it.sent + jump) },
-                    offset = s.offset + jump,
-                )
-                out += clockPoint(jump, wall - s.offset, boot, lastElapsed)
+            if (abs(jump) > SHIFT_SLACK_MS) {
+                s = shift(s, jump)
+                if (abs(jump) > CLOCK_SLACK_MS) {
+                    s = s.copy(offset = s.offset + jump)
+                    out += clockPoint(jump, wall - s.offset, boot, lastElapsed)
+                }
             }
-        }
-        if (s.cursor > wall + CLOCK_SLACK_MS) {
-            s = close(s, maxOf(s.alive, s.open?.sent ?: 0), out)
-            out += clockPoint(wall - s.cursor, wall - s.offset, boot, elapsed)
-            s = TrackState(cursor = wall, offset = s.offset)
         }
         return Step(s.copy(boot = boot, wall = wall, elapsed = elapsed), out)
     }
 
-    private fun clockPoint(jump: Long, at: Long, boot: String, key: Long) = Event(
+    /**
+     * Checks [state] against the hub's clock in a boot before its history is read: [skew] is how far
+     * the phone's clock is ahead of the hub's (ms), null when the hub couldn't be asked for long.
+     *
+     * The clock can be set in a boot before xrnmoni runs in it (Autostart off, the app stopped), and
+     * Android moves the history with it, but [clock] sees only changes between two of its runs in one
+     * boot. A state from an earlier boot that the hub vouched for then is out by how far the phone's
+     * clock has moved against the hub since: it moves by that, a `clock` point says so, and the offset
+     * becomes the hub's. Nearer than [ANCHOR_SLACK_MS] it stands, the hub's answer being the rougher.
+     * A state with no such boot (the first run, or a phone just updated) is in this boot's clock
+     * already: only its offset is taken from the hub, so a phone whose clock is wrong from the start
+     * still sends the time as it is.
+     *
+     * A cursor still ahead of the clock, which no change explains, would read nothing until the clock
+     * caught up: reading starts again from now, and the offset moves by that much where the hub
+     * couldn't say.
+     */
+    fun rebase(state: TrackState, skew: Long?, wall: Long, boot: String): Step {
+        val out = mutableListOf<Event>()
+        var s = state
+        if (skew != null) {
+            val moved = skew - s.offset
+            if (s.anchored != null && s.anchored != boot && abs(moved) > ANCHOR_SLACK_MS) {
+                s = shift(s, moved).copy(offset = skew)
+                out += clockPoint(moved, wall - skew, boot, "rebase")
+            }
+            s = anchor(s, skew)
+        }
+        if (s.cursor > wall + SHIFT_SLACK_MS) {
+            val back = wall - s.cursor
+            s = close(s, maxOf(s.alive, s.open?.sent ?: 0), out)
+            val offset = if (skew == null) s.offset + back else s.offset
+            out += clockPoint(back, wall - offset, boot, "reset")
+            s = TrackState(cursor = wall, offset = offset, boot = s.boot, wall = s.wall, elapsed = s.elapsed)
+        }
+        return Step(s.copy(anchored = boot), out)
+    }
+
+    /** [s] with its times in the phone's clock moved by [by] ms, as Android moves the history. */
+    private fun shift(s: TrackState, by: Long) = s.copy(
+        cursor = s.cursor + by,
+        alive = s.alive + by,
+        open = s.open?.let { it.copy(start = it.start + by, sent = it.sent + by) },
+    )
+
+    private fun clockPoint(jump: Long, at: Long, boot: String, key: Any) = Event(
         id = Ids.derived("android", install, "clock", boot, key),
         type = "clock",
         title = jumpLabel(jump),
@@ -264,11 +305,19 @@ class Tracker(
          */
         val SCREEN_OFF_ROUNDS_MS = longArrayOf(5_000, 67_000)
 
-        /** A clock that moves this much against the time since boot was set; less is drift and network time. */
+        /** A change of the clock this big moves Android's usage history (UsageStatsService's TIME_CHANGE_THRESHOLD_MILLIS). */
+        const val SHIFT_SLACK_MS = 2_000L
+
+        /** A clock that moves this much against the time since boot was set by a person; less is network time. */
         const val CLOCK_SLACK_MS = 60_000L
 
-        /** The hub's clock is believed over [TrackState.offset] once they disagree by more than this. */
-        const val ANCHOR_SLACK_MS = 5 * 60_000L
+        /**
+         * The hub's clock is believed over [TrackState.offset] once they disagree by more than this: its
+         * Date is to the second and late by at most the post's 45 s of timeouts, so more is the offset
+         * being wrong (network time putting right a clock that was minutes out looks like a person
+         * setting it).
+         */
+        const val ANCHOR_SLACK_MS = 90_000L
 
         /**
          * The hub's clock says the phone's is [skew] ms ahead. Far from [TrackState.offset] (a change no

@@ -119,6 +119,7 @@ if ($UseExe) {
 Step 'Program'
 # An update: turn the tasks off (registering them again below turns them on), or their
 # 5-minute repetition could start the agent again while its files are being replaced.
+$hadTasks = @(Get-XrnTasks).Count -gt 0
 foreach ($t in @(Get-XrnTasks)) { Disable-ScheduledTask -TaskName $t.TaskName | Out-Null }
 if (@(Get-XrnProcesses).Count -gt 0) {
     Write-Host 'Stopping the running copy first...'
@@ -267,14 +268,29 @@ $values = [ordered]@{
     bridge_secret = ConvertTo-TomlString $secret
     bridge_origins = '[' + (($origins | ForEach-Object { ConvertTo-TomlString $_ }) -join ', ') + ']'
 }
+$previousConfig = $null
+if (Test-Path -LiteralPath $XrnConfig) { $previousConfig = [IO.File]::ReadAllText($XrnConfig) }
 Write-XrnConfig $values
 Write-Host "Wrote $XrnConfig"
 
 # Does the hub take this token? A typo here used to install "fine" and record into a spool the
-# hub refused for ever, which only agent.log showed.
-$check = Test-XrnToken $url $token $device
-Show-XrnToken $check
-if ($check -eq 'refused') { Fail 'Not starting with a token the hub refuses.' }
+# hub refused for ever, which only agent.log showed. A hub on this PC isn't running yet: its
+# check comes after it starts, below. On an update, a refused token puts the previous settings
+# back and starts xrnmoni with them again (it was stopped above), rather than leaving nothing
+# recording at all.
+$checkAfterStart = $WithHub -and $uri.IsLoopback
+if (-not $checkAfterStart) {
+    $check = Test-XrnToken $url $token $device
+    Show-XrnToken $check
+    if ($check -eq 'refused') {
+        if ($hadTasks -and $null -ne $previousConfig) {
+            [IO.File]::WriteAllText($XrnConfig, $previousConfig, (New-Object System.Text.UTF8Encoding($false)))
+            & (Join-Path $PSScriptRoot 'start.ps1') | Out-Null
+            Fail 'Not using a token the hub refuses: the previous settings are back, and xrnmoni runs with them.'
+        }
+        Fail 'Not starting with a token the hub refuses.'
+    }
+}
 
 # --- 5. Start at logon -----------------------------------------------------------------------
 Step 'Start at logon'
@@ -348,6 +364,15 @@ if ($NoStart) {
 Step 'Starting'
 & (Join-Path $PSScriptRoot 'start.ps1')
 $started = $LASTEXITCODE -eq 0
+if ($checkAfterStart) {
+    # the hub on this PC takes a moment to start listening
+    $check = 'unreachable'
+    for ($i = 0; $i -lt 10 -and $check -eq 'unreachable'; $i++) {
+        Start-Sleep -Seconds 2
+        $check = Test-XrnToken $url $token $device
+    }
+    Show-XrnToken $check
+}
 
 Write-Host "`nDone." -ForegroundColor Green
 Write-Host "  Hub:     $(Read-XrnConfigValue 'server_url')"

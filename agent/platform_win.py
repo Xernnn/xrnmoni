@@ -193,29 +193,38 @@ def get_idle_seconds():
     return min(diff / 1000.0, _gamepads.idle_seconds(api))
 
 
-# XInput's own dead zones and trigger threshold: a stick resting off centre, or a trigger
-# barely touched, is not input.
-LEFT_THUMB_DEADZONE, RIGHT_THUMB_DEADZONE, TRIGGER_THRESHOLD = 7849, 8689, 30
+# XInput's trigger threshold: a trigger barely touched is not input. A stick counts as moved
+# only once it is STICK_MOVE from where it was last counted (a trigger TRIGGER_MOVE): a worn
+# stick resting at the edge of its dead zone, or on any other line, flickers by a few units on
+# every read, and with fixed cells that flicker was input for ever.
+TRIGGER_THRESHOLD = 30
+STICK_MOVE, TRIGGER_MOVE = 3000, 32
 
 
-def _pad_signature(state):
-    """What of a controller's state counts as input: the buttons, the triggers past their
-    threshold, and each stick outside its dead zone, coarsely, so a stick's jitter isn't."""
+def _pad_state(state):
+    """A controller's (buttons, lt, rt, (lx, ly), (rx, ry)), a trigger under its threshold 0."""
     buttons, lt, rt, lx, ly, rx, ry = state
 
-    def stick(x, y, dead):
-        return (0, 0) if x * x + y * y <= dead * dead else (x // 4096, y // 4096)
-
     def trigger(v):
-        return v // 32 if v > TRIGGER_THRESHOLD else 0
+        return v if v > TRIGGER_THRESHOLD else 0
 
-    return (buttons, trigger(lt), trigger(rt), stick(lx, ly, LEFT_THUMB_DEADZONE),
-            stick(rx, ry, RIGHT_THUMB_DEADZONE))
+    return (buttons, trigger(lt), trigger(rt), (lx, ly), (rx, ry))
+
+
+def _pad_moved(was, now):
+    """Whether a controller's state `now` is input since `was`, the state last counted."""
+    if was[0] != now[0]:
+        return True
+    if any(abs(a - b) >= TRIGGER_MOVE for a, b in zip(was[1:3], now[1:3])):
+        return True
+    return any((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 >= STICK_MOVE ** 2
+               for a, b in zip(was[3:], now[3:]))
 
 
 class _Gamepads:
-    """When an XInput controller last changed. Each call reads the four slots; a change
-    from the previous read is input. A controller seen for the first time is not."""
+    """When an XInput controller last moved. Each call reads the four slots; a button, a
+    trigger or a stick moved from where it was last counted is input, and that becomes the
+    new place to measure from. A controller seen for the first time is not input."""
 
     SLOTS = 4
 
@@ -231,10 +240,12 @@ class _Gamepads:
                 if state is None:
                     self.seen.pop(slot, None)
                     continue
-                sig = _pad_signature(state)
-                if slot in self.seen and self.seen[slot] != sig:
+                state = _pad_state(state)
+                if slot not in self.seen:
+                    self.seen[slot] = state
+                elif _pad_moved(self.seen[slot], state):
                     self.last_input = now
-                self.seen[slot] = sig
+                    self.seen[slot] = state
         except Exception as e:
             _warn_once("gamepad state", e)
             return math.inf
@@ -323,6 +334,82 @@ def awake_seconds():
         return None
 
 
+# Windows' own record of its sleeps (Microsoft-Windows-Kernel-Power in the System log, which a
+# standard user may read): when each began and ended. 42 / 107 sleep and resume, 506 / 507
+# Modern Standby entered and left, 109 / 27 a shutdown and the boot after it (Fast Startup
+# keeps the boot, so the agent finds itself in the same one).
+SLEEP_BEGINS, SLEEP_ENDS = {42, 506, 109}, {107, 507, 27}
+WEVTUTIL_TIMEOUT_S = 10
+CREATE_NO_WINDOW = 0x08000000   # wevtutil is a console program: no window flashing up
+
+
+def _utc(text):
+    """An event's TimeCreated SystemTime ("2026-11-29T10:00:00.1234567Z"), epoch seconds."""
+    m = re.fullmatch(r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.(\d+))?Z?", text or "")
+    if not m:
+        raise ValueError(f"not a time: {text!r}")
+    import calendar
+    whole = calendar.timegm(tuple(int(g) for g in m.groups()[:6]) + (0, 0, 0))
+    return whole + (float("0." + m.group(7)) if m.group(7) else 0.0)
+
+
+def _iso(ts):
+    return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(ts))
+
+
+def parse_sleep_events(xml_text, start, end):
+    """(from, to) sleeps within [start, end] from wevtutil's /f:xml output (Event elements
+    one after another). A sleep that was going on at `start` begins there; one never seen to
+    end ends at `end`."""
+    import xml.etree.ElementTree as ET
+    root = ET.fromstring("<Events>" + (xml_text or "") + "</Events>")
+    marks = []
+    for ev in root:
+        ident = ev.find("./{*}System/{*}EventID")
+        when = ev.find("./{*}System/{*}TimeCreated")
+        if ident is None or when is None:
+            continue
+        try:
+            marks.append((_utc(when.get("SystemTime")), int(ident.text)))
+        except (TypeError, ValueError):
+            continue
+    marks.sort()
+    out, began = [], None
+    for t, ident in marks:
+        if ident in SLEEP_BEGINS:
+            if began is None:
+                began = t
+        elif ident in SLEEP_ENDS:
+            out.append((start if began is None else began, t))
+            began = None
+    if began is not None:
+        out.append((began, end))
+    return [(max(a, start), min(b, end)) for a, b in out if min(b, end) > max(a, start)]
+
+
+def sleep_periods(start, end, run=None):
+    """When Windows slept between `start` and `end` (epoch seconds), from its System log:
+    [(from, to), ...], or None when the log can't be read. The agent uses it where the awake
+    clock can't be trusted (Modern Standby), to tell a night asleep from a night the agent
+    wasn't running."""
+    import subprocess
+    ids = " or ".join(f"EventID={i}" for i in sorted(SLEEP_BEGINS | SLEEP_ENDS))
+    query = ("*[System[Provider[@Name='Microsoft-Windows-Kernel-Power'] and (" + ids + ")"
+             f" and TimeCreated[@SystemTime>='{_iso(start - 600)}']"
+             f" and TimeCreated[@SystemTime<='{_iso(end + 60)}']]]")
+    run = run or subprocess.run
+    try:
+        done = run(["wevtutil", "qe", "System", f"/q:{query}", "/f:xml", "/c:2000"],
+                   capture_output=True, text=True, errors="replace", timeout=WEVTUTIL_TIMEOUT_S,
+                   creationflags=CREATE_NO_WINDOW)
+        if done.returncode != 0:
+            raise OSError(f"wevtutil said {done.returncode}: {(done.stderr or '').strip()[:200]}")
+        return parse_sleep_events(done.stdout, start, end)
+    except Exception as e:
+        _warn_once("system sleep log", e)
+        return None
+
+
 _stop_reason = None
 
 
@@ -370,14 +457,17 @@ def _interrupt_main(reason):
         _thread.interrupt_main()
 
 
-_power = {"suspend": None, "resume": None}
+ENDSESSION_CLOSEAPP = 0x00000001
+_power = {"suspend": None, "resume": None, "display_off": None, "display_on": None}
 
 
-def watch_power(on_suspend=None, on_resume=None):
+def watch_power(on_suspend=None, on_resume=None, on_display_off=None, on_display_on=None):
     """The agent's callbacks for the hidden window's power notices: on_suspend when the
-    machine is about to suspend (or its display goes off), on_resume when it is back. They
-    run on the window's thread; on_suspend may take up to ~1.5 s (Windows waits ~2 s)."""
-    _power["suspend"], _power["resume"] = on_suspend, on_resume
+    machine is about to suspend, on_resume when it is back, on_display_off / on_display_on
+    for the display (without those, the display's notices go to on_suspend / on_resume).
+    They run on the window's thread; on_suspend may take up to ~1.5 s (Windows waits ~2 s)."""
+    _power.update(suspend=on_suspend, resume=on_resume, display_off=on_display_off,
+                  display_on=on_display_on)
 
 
 def _power_event(kind):
@@ -425,9 +515,9 @@ class _SessionEnd:
                 return 1
             if guid == GUID_CONSOLE_DISPLAY_STATE:
                 if value == DISPLAY_OFF:
-                    _power_event("suspend")
+                    _power_event("display_off" if _power.get("display_off") else "suspend")
                 elif value == DISPLAY_ON:
-                    _power_event("resume")
+                    _power_event("display_on" if _power.get("display_on") else "resume")
         return 1   # TRUE: nothing here refuses a suspend
 
     def on_message(self, msg, wparam, lparam=0):
@@ -438,7 +528,9 @@ class _SessionEnd:
             return 1      # yes, the session may end; WM_ENDSESSION follows if it does
         if msg == WM_ENDSESSION:
             if wparam:    # it is ending: once we return, Windows may end the process
-                self._stop("session end")
+                # ENDSESSION_CLOSEAPP: not the session, Restart Manager closing this program
+                # (an installer replacing files it holds); it is a stop, and a gap follows
+                self._stop("close app" if lparam & ENDSESSION_CLOSEAPP else "session end")
                 self.exited.wait(self.wait)
             return 0
         if msg == WM_CLOSE:   # taskkill /pid (without /f), windows/stop.ps1
