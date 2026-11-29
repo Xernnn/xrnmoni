@@ -929,7 +929,7 @@ async function devicesView() {
   };
   // Removing a device takes its tokens and everything it sent: the parents' test devices go before
   // the child's are set up.
-  const remove = (device) => twice("Remove", `Remove ${device}?`, `api/devices/${encodeURIComponent(device)}`, () => render());
+  const remove = (device) => twice("Remove", "Remove?", `api/devices/${encodeURIComponent(device)}`, () => render());
   const row = (t) => {
     const revoke = t.id ? twice("Revoke", "Revoke?", `api/tokens/${encodeURIComponent(t.id)}`, () => el.remove()) : null;
     const info = devices.find((x) => x.device === t.device);
