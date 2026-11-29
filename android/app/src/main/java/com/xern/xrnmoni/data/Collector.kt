@@ -1,0 +1,106 @@
+package com.xern.xrnmoni.data
+
+import com.xern.xrnmoni.domain.Health
+import com.xern.xrnmoni.domain.TrackState
+import com.xern.xrnmoni.domain.Tracker
+import com.xern.xrnmoni.domain.Usage
+import java.time.ZoneId
+
+/** What the reading keeps in the app's preferences between rounds ([Prefs]). */
+interface CollectMemo {
+    val installId: String
+    var bootKey: String?
+    var usageAccess: Boolean
+    var statusLast: String?
+    var statusAt: Long
+    fun noteRead(at: Long)
+}
+
+/** What the phone is like this round, read by the [Recorder] (none of it reachable off a phone). */
+class Round(
+    /** The clock (System.currentTimeMillis). */
+    val now: Long,
+    /** The time since boot (SystemClock.elapsedRealtime). */
+    val elapsed: Long,
+    /** Names this boot. */
+    val boot: String,
+    /** Whether Usage access is on. */
+    val allowed: Boolean,
+    /** Each part of what the phone lets xrnmoni do ([Health]). */
+    val health: () -> Map<String, String>,
+    /** The usage history from begin to end (ms). */
+    val read: (Long, Long) -> List<Usage>,
+    /** How far the phone's clock is ahead of the hub's (ms), asked of the hub; null when it didn't answer. */
+    val skew: () -> Long?,
+    /** Whether the hub can be asked at all (a hub and a token it hasn't refused). */
+    val canAsk: Boolean,
+)
+
+/**
+ * The reading half of a round: the clock check, the hub's clock in a new boot, the parts' statuses,
+ * the boot, and the usage history since the last round, into the outbox. Every time it queues is the
+ * time as it happened (the offset taken off).
+ */
+class Collector(
+    private val memo: CollectMemo,
+    private val outbox: Outbox,
+    private val track: TrackFile,
+    private val label: (String) -> String,
+    private val zone: () -> ZoneId = ZoneId::systemDefault,
+) {
+    private var statusSent = false // this start of the app hasn't sent the parts' statuses yet
+
+    fun collect(r: Round) {
+        val now = r.now
+        val bootMs = now - r.elapsed
+        val tracker = Tracker(memo.installId, zone(), label, currentBoot = bootMs)
+        // The clock first, with or without usage access: a change moves the state with the history.
+        val clock = tracker.clock(track.read() ?: TrackState(cursor = now - FIRST_MS), now, r.elapsed, r.boot)
+        var state = clock.state
+        outbox.add(clock.events, now)
+        track.write(state)
+        memo.usageAccess = r.allowed
+        if (state.anchored != r.boot) {
+            // A new boot, or the first run: the clock may have been set where no run saw it, and the
+            // history moved with it. The hub's clock says by how much; until it answers, the history
+            // waits (the phone keeps a week of it), except where the hub can't answer for a long while.
+            val skew = if (r.canAsk) r.skew() else null
+            if (skew == null && (!r.canAsk || r.elapsed < WAIT_MS)) return
+            val step = tracker.rebase(state, skew, now, r.boot)
+            state = step.state
+            outbox.add(step.events, now)
+            track.write(state)
+        }
+        // What the phone allows goes to the parents even when it allows nothing to be recorded.
+        val parts = r.health()
+        if (Health.due(parts, Health.decode(memo.statusLast), memo.statusAt, now, fresh = !statusSent)) {
+            outbox.add(Health.points(memo.installId, parts, now - state.offset), now)
+            memo.statusLast = Health.encode(parts)
+            memo.statusAt = now
+            statusSent = true
+        }
+        if (!r.allowed) return // the history stays on the phone; it is read once access is on
+        if (memo.bootKey != r.boot) {
+            outbox.add(listOf(tracker.bootEvent(bootMs, r.boot, state.offset)), now)
+            memo.bootKey = r.boot
+        }
+        val begin = maxOf(state.cursor, now - KEPT_MS)
+        val end = now - LAG_MS
+        if (end > begin) {
+            val step = tracker.run(state, r.read(begin, end), begin, end)
+            outbox.add(step.events, now)
+            track.write(step.state)
+        }
+        memo.noteRead(now)
+        outbox.trim(now)
+    }
+
+    companion object {
+        const val FIRST_MS = 3_600_000L // the first round reads the last hour
+        const val KEPT_MS = 7 * 86_400_000L // never further back than the phone keeps
+        const val LAG_MS = 2_000L // events that land a moment late are still read
+
+        /** A new boot whose hub hasn't answered for this long reads its history without the hub's clock. */
+        const val WAIT_MS = 12 * 3_600_000L
+    }
+}

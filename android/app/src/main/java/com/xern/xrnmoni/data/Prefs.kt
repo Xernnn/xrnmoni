@@ -34,14 +34,14 @@ data class Status(
  * The hub's address, the device token (sealed with a key in the Android Keystore, never stored as
  * it is) and the figures for the setup screen, in this app's preferences.
  */
-class Prefs(context: Context, private val queued: () -> Int) {
+class Prefs(context: Context, private val queued: () -> Int) : CollectMemo {
     private val prefs = context.getSharedPreferences("xrnmoni", Context.MODE_PRIVATE)
     private val flow = MutableStateFlow(read())
 
     val status: StateFlow<Status> get() = flow
 
     /** This install's own random id: every event id is made from it, so two phones never share one. */
-    val installId: String
+    override val installId: String
         get() = prefs.getString("install", null) ?: UUID.randomUUID().toString().replace("-", "").also {
             prefs.edit().putString("install", it).commit()
         }
@@ -55,20 +55,20 @@ class Prefs(context: Context, private val queued: () -> Int) {
         get() = prefs.getBoolean("tokenRefused", false)
         set(value) = prefs.edit().putBoolean("tokenRefused", value).apply()
 
-    var bootKey: String?
+    override var bootKey: String?
         get() = prefs.getString("bootKey", null)
         set(value) = prefs.edit().putString("bootKey", value).apply()
 
-    var usageAccess: Boolean
+    override var usageAccess: Boolean
         get() = prefs.getBoolean("usageAccess", false)
         set(value) = prefs.edit().putBoolean("usageAccess", value).apply()
 
     /** The parts' statuses last sent ([com.xern.xrnmoni.domain.Health.encode]) and when (ms). */
-    var statusLast: String?
+    override var statusLast: String?
         get() = prefs.getString("statusLast", null)
         set(value) = prefs.edit().putString("statusLast", value).apply()
 
-    var statusAt: Long
+    override var statusAt: Long
         get() = prefs.getLong("statusAt", 0)
         set(value) = prefs.edit().putLong("statusAt", value).apply()
 
@@ -90,7 +90,7 @@ class Prefs(context: Context, private val queued: () -> Int) {
         edit.apply()
     }
 
-    fun noteRead(at: Long) {
+    override fun noteRead(at: Long) {
         prefs.edit().putLong("lastReadAt", at).apply()
     }
 
