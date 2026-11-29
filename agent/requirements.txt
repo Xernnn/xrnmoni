@@ -1,4 +1,5 @@
 psutil>=5.9
 requests>=2.31
+truststore>=0.9; python_version >= "3.10"
 tomli>=2.0; python_version < "3.11"
 python-xlib>=0.33; sys_platform == "linux"

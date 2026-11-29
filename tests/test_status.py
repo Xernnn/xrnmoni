@@ -76,6 +76,18 @@ class ExtensionWatchTest(unittest.TestCase):
         self.watch.posted()
         self.assertEqual(self.states(), ["no posts", "ok"])
 
+    def test_only_time_with_real_input_counts(self):
+        # a silent fullscreen video or controller play in the browser: the agent counts the
+        # time as somebody there, but the browser says idle and the extension stops posting
+        browser = {"type": "app", "app": "chrome.exe", "title": "A game - Google Chrome"}
+        end = self.clock.t + 900
+        while self.clock.t < end:
+            self.watch.tick(self.clock.t, browser, idle=120.0)
+            self.clock.t += 2
+        self.assertEqual(self.states(), [])
+        self.run_for(310, browser)                     # with input again: it counts
+        self.assertEqual(self.states(), ["no posts"])
+
     def test_other_apps_idle_and_private_windows_do_not_count(self):
         for part in ({"type": "app", "app": "game.exe", "title": "A game"},
                      {"type": "idle", "app": None, "title": None},
@@ -128,6 +140,78 @@ class BridgeTellsTheWatchTest(unittest.TestCase):
         self.assertEqual(events, [])           # a refused post isn't the extension working
         self.assertEqual(post(secret), 200)
         self.assertEqual([(e["app"], e["title"]) for e in events], [("extension", "ok")])
+
+
+class HubStateFileTest(unittest.TestCase):
+    """How the hub last answered the agent itself is kept beside the spool, for status.bat: its
+    token check goes out through PowerShell's network path, which may differ from the agent's."""
+
+    def test_the_state_is_written_when_it_changes(self):
+        import contextlib, io, json, os, shutil, tempfile
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        answers = iter([(401, {"error": "bad token"}), (200, {"ok": True, "inserted": 1})])
+        server = FakeServer(lambda body: next(answers))
+        self.addCleanup(server.close)
+        spool = agent.Spool(os.path.join(d, "spool.sqlite"))
+        self.addCleanup(spool.close)
+        s = agent.Sender(config(server_url=server.url), spool)
+        s.put({"type": "boot", "ts_start": T0})
+        path = os.path.join(d, agent.HUB_STATE_FILE)
+        with contextlib.redirect_stdout(io.StringIO()):
+            s.send_once()
+        with open(path, encoding="utf-8") as f:
+            first = json.load(f)
+        self.assertEqual((first["hub"], first["code"]), ("refused", 401))
+        with contextlib.redirect_stdout(io.StringIO()):
+            s.send_once()
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["hub"], "ok")
+        self.assertFalse(os.path.exists(path + ".tmp"))
+
+    def test_no_file_for_an_in_memory_spool(self):
+        s = agent.Sender(config(), agent.Spool(":memory:"))
+        self.assertIsNone(s.state_path)
+
+
+class SystemTrustTest(unittest.TestCase):
+    """The agent checks the hub's certificate against the system's trust store, as the
+    installers' PowerShell check does: an HTTPS-scanning antivirus puts its root there."""
+
+    def test_truststore_is_used_when_there(self):
+        import sys, types
+        calls = []
+        fake = types.SimpleNamespace(inject_into_ssl=lambda: calls.append(1))
+        saved = sys.modules.get("truststore")
+        sys.modules["truststore"] = fake
+        try:
+            self.assertTrue(agent.use_system_trust())
+        finally:
+            if saved is None:
+                sys.modules.pop("truststore", None)
+            else:
+                sys.modules["truststore"] = saved
+        self.assertEqual(calls, [1])
+
+    def test_without_it_certifi_as_before(self):
+        import sys
+        saved = sys.modules.get("truststore")
+        sys.modules["truststore"] = None          # import fails
+        try:
+            self.assertFalse(agent.use_system_trust())
+        finally:
+            if saved is None:
+                sys.modules.pop("truststore", None)
+            else:
+                sys.modules["truststore"] = saved
+
+    def test_it_is_installed_and_built_into_the_exe(self):
+        import os
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "agent", "requirements.txt")) as f:
+            self.assertIn("truststore", f.read())
+        with open(os.path.join(root, "windows", "xrnmoni-agent.spec")) as f:
+            self.assertIn('"truststore"', f.read())
 
 
 class HubStateTest(unittest.TestCase):

@@ -1,18 +1,10 @@
 package com.xern.xrnmoni.data
 
-import android.app.ActivityManager
-import android.app.NotificationManager
 import android.content.Context
 import android.os.Build
-import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
-import androidx.core.app.NotificationManagerCompat
-import com.xern.xrnmoni.MoniApp
-import com.xern.xrnmoni.domain.Health
-import com.xern.xrnmoni.domain.TrackState
 import com.xern.xrnmoni.domain.Tracker
-import java.time.ZoneId
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -31,7 +23,7 @@ class Recorder(
     private val usage: UsageSource,
 ) {
     private val mutex = Mutex()
-    private var statusSent = false // this start of the app hasn't sent the parts' statuses yet
+    private val collector = Collector(prefs, outbox, track, usage::label)
     private var failures = 0
     private var nextTry = 0L
 
@@ -43,7 +35,7 @@ class Recorder(
     suspend fun tick(force: Boolean = false) = mutex.withLock {
         withContext(Dispatchers.IO) {
             val now = System.currentTimeMillis()
-            runCatching { collect(now) }
+            runCatching { collect(now, force) }
             runCatching { send(now, force) }
             prefs.publish()
         }
@@ -57,82 +49,96 @@ class Recorder(
     suspend fun check() = mutex.withLock {
         withContext(Dispatchers.IO) {
             val now = System.currentTimeMillis()
-            runCatching { collect(now) }
+            runCatching { collect(now, force = true) }
             runCatching { send(now, force = true, check = true) }
             prefs.publish()
         }
     }
 
-    private fun collect(now: Long) {
+    private fun collect(now: Long, force: Boolean) {
         val elapsed = SystemClock.elapsedRealtime()
-        val bootMs = now - elapsed
-        val tracker = Tracker(prefs.installId, ZoneId.systemDefault(), usage::label, currentBoot = bootMs)
         val count = Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1)
         // Without a boot count, the boot time to the nearest 10 s stands for the boot, as on the desktop.
-        val key = if (count >= 0) "count $count" else "time ${bootMs / 10_000}"
-        // The clock first, with or without usage access: a change moves the state with the history.
-        val clock = tracker.clock(track.read() ?: TrackState(cursor = now - FIRST_MS), now, elapsed, key)
-        outbox.add(clock.events, now)
-        track.write(clock.state)
-        val saved = clock.state
+        val key = if (count >= 0) "count $count" else "time ${(now - elapsed) / 10_000}"
+        val canAsk = prefs.token != null && hubAddress(prefs.hub, local = com.xern.xrnmoni.BuildConfig.DEBUG) != null &&
+            !prefs.tokenRefused
         val allowed = usage.allowed()
-        prefs.usageAccess = allowed
-        // What the phone allows goes to the parents even when it allows nothing to be recorded.
-        val parts = health(allowed)
-        if (Health.due(parts, Health.decode(prefs.statusLast), prefs.statusAt, now, fresh = !statusSent)) {
-            outbox.add(Health.points(prefs.installId, parts, now - saved.offset), now)
-            prefs.statusLast = Health.encode(parts)
-            prefs.statusAt = now
-            statusSent = true
+        collector.collect(
+            Round(
+                now = now,
+                elapsed = elapsed,
+                boot = key,
+                allowed = allowed,
+                health = { health(allowed) },
+                read = usage::read,
+                skew = { probe(now, force) },
+                canAsk = canAsk,
+            ),
+        )
+    }
+
+    /**
+     * Asks the hub for its clock with an empty batch (the token check the hub answers 200 or 401):
+     * how far the phone's clock is ahead of it, or null when it didn't answer. It backs off as [send]
+     * does, so a phone with no network doesn't ask every minute.
+     */
+    private fun probe(now: Long, force: Boolean): Long? {
+        val gen = prefs.tokenGen
+        val token = prefs.token ?: return null
+        val hub = hubAddress(prefs.hub, local = com.xern.xrnmoni.BuildConfig.DEBUG) ?: return null
+        if (prefs.tokenRefused || (!force && now < nextTry)) return null
+        val sender = sender(hub, token)
+        val post = sender.post(emptyList())
+        prefs.posted(System.currentTimeMillis(), post.status)
+        when (post) {
+            is Post.Ok -> {
+                failures = 0
+                needsNetwork = false
+                return sender.skewMs
+            }
+            Post.Unauthorized -> prefs.refuse(gen)
+            is Post.Keep -> backOff(post, now)
+            is Post.Refused -> {}
         }
-        if (!allowed) return // the history stays on the phone; it is read once access is on
-        if (prefs.bootKey != key) {
-            outbox.add(listOf(tracker.bootEvent(bootMs, key, saved.offset)), now)
-            prefs.bootKey = key
-        }
-        val begin = maxOf(saved.cursor, now - KEPT_MS)
-        val end = now - LAG_MS
-        if (end > begin) {
-            val step = tracker.run(saved, usage.read(begin, end), begin, end)
-            outbox.add(step.events, now)
-            track.write(step.state)
-        }
-        prefs.noteRead(now)
-        outbox.trim(now)
+        return null
+    }
+
+    private fun sender(hub: String, token: String) = Sender(
+        hub, token, Build.MODEL?.takeIf { it.isNotBlank() } ?: "phone", outbox,
+        version = com.xern.xrnmoni.BuildConfig.VERSION_NAME,
+    )
+
+    private fun backOff(post: Post, now: Long) {
+        failures++
+        val backoff = minOf(RETRY_MS shl minOf(failures - 1, 10), MAX_RETRY_MS)
+        val asked = ((post as? Post.Keep)?.retryAfterS ?: 0) * 1000
+        nextTry = now + maxOf(backoff, minOf(asked, MAX_RETRY_MS))
+        needsNetwork = post.status == 0
     }
 
     /** Each part of what the phone lets xrnmoni do: "ok" or what's wrong ([Health]). */
     private fun health(usageAllowed: Boolean): Map<String, String> {
         val parts = linkedMapOf<String, String>()
         parts["usage access"] = if (usageAllowed) "ok" else "off"
-        // The app's notifications, and its Recording channel on its own: either off hides that it records.
-        val channel = context.getSystemService(NotificationManager::class.java)?.getNotificationChannel(MoniApp.CHANNEL)
-        val shown = NotificationManagerCompat.from(context).areNotificationsEnabled() &&
-            channel?.importance != NotificationManager.IMPORTANCE_NONE
-        parts["notifications"] = if (shown) "ok" else "off"
-        val power = context.getSystemService(PowerManager::class.java)
-        val activity = context.getSystemService(ActivityManager::class.java)
-        val free = power?.isIgnoringBatteryOptimizations(context.packageName) == true && activity?.isBackgroundRestricted != true
-        parts["battery"] = if (free) "ok" else "restricted"
+        parts["notifications"] = if (Checks.notifications(context)) "ok" else "off"
+        parts["battery"] = if (Checks.battery(context)) "ok" else "restricted"
         // Only where the phone says (Xiaomi's HyperOS and MIUI); elsewhere it isn't sent at all.
         OemAutostart.enabled(context)?.let { parts["autostart"] = if (it) "ok" else "off" }
         return parts
     }
 
     private fun send(now: Long, force: Boolean, check: Boolean = false) {
+        val gen = prefs.tokenGen
         val token = prefs.token ?: return
         val hub = hubAddress(prefs.hub, local = com.xern.xrnmoni.BuildConfig.DEBUG) ?: return
         if (prefs.tokenRefused || (!force && now < nextTry)) return
-        val sender = Sender(
-            hub, token, Build.MODEL?.takeIf { it.isNotBlank() } ?: "phone", outbox,
-            version = com.xern.xrnmoni.BuildConfig.VERSION_NAME,
-        )
+        val sender = sender(hub, token)
         try {
             repeat(MAX_BATCHES) {
                 when (val sent = sender.sendOnce()) {
                     Sent.Empty -> {
                         if (check && sender.last == null && sender.post(emptyList()) == Post.Unauthorized) {
-                            prefs.tokenRefused = true
+                            prefs.refuse(gen)
                         }
                         failures = 0
                         needsNetwork = false
@@ -140,15 +146,11 @@ class Recorder(
                     }
                     Sent.Some -> failures = 0
                     is Sent.Retry -> {
-                        failures++
-                        val backoff = minOf(RETRY_MS shl minOf(failures - 1, 10), MAX_RETRY_MS)
-                        val asked = ((sent.post as? Post.Keep)?.retryAfterS ?: 0) * 1000
-                        nextTry = now + maxOf(backoff, minOf(asked, MAX_RETRY_MS))
-                        needsNetwork = sent.post.status == 0
+                        backOff(sent.post, now)
                         return
                     }
                     Sent.Stopped -> {
-                        prefs.tokenRefused = true
+                        prefs.refuse(gen)
                         return
                     }
                 }
@@ -171,9 +173,7 @@ class Recorder(
     }
 
     companion object {
-        const val FIRST_MS = 3_600_000L // the first round reads the last hour
-        const val KEPT_MS = 7 * 86_400_000L // never further back than the phone keeps
-        const val LAG_MS = 2_000L // events that land a moment late are still read
+        const val LAG_MS = Collector.LAG_MS
         const val RETRY_MS = 60_000L
         const val MAX_RETRY_MS = 30 * 60_000L
         const val MAX_BATCHES = 40

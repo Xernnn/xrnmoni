@@ -698,9 +698,11 @@ def _on_sleep(going):
             _power["resume"]()
 
 
-def watch_power(on_suspend=None, on_resume=None, delay=None):
+def watch_power(on_suspend=None, on_resume=None, delay=None, on_display_off=None,
+                on_display_on=None):
     """The agent's callbacks for logind's PrepareForSleep: on_suspend before a suspend
-    (while the delay lock holds it back), on_resume after the wake."""
+    (while the delay lock holds it back), on_resume after the wake. Linux gives no display
+    notices here (on_display_off / on_display_on are taken for the same call as Windows)."""
     _power["suspend"], _power["resume"] = on_suspend, on_resume
     watcher = _start_logind()
     if not watcher:

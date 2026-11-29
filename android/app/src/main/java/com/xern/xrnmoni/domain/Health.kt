@@ -27,6 +27,20 @@ object Health {
         )
     }
 
+    /**
+     * Notifications show that xrnmoni records only while the app's notifications are on and its
+     * Recording channel isn't blocked ([channelImportance] 0, NotificationManager.IMPORTANCE_NONE):
+     * either off hides it. The setup screen's row and the status point both ask this.
+     */
+    fun notificationsOk(appEnabled: Boolean, channelImportance: Int?): Boolean = appEnabled && channelImportance != 0
+
+    /**
+     * The phone leaves xrnmoni alone only while it is exempt from battery optimisation and not
+     * restricted in the background (Settings › Apps › Battery, "Restricted"): either can stop it.
+     */
+    fun batteryOk(ignoringOptimizations: Boolean, backgroundRestricted: Boolean): Boolean =
+        ignoringOptimizations && !backgroundRestricted
+
     /** [parts] as kept between runs, one "part=state" a line. */
     fun encode(parts: Map<String, String>): String = parts.entries.joinToString("\n") { "${it.key}=${it.value}" }
 

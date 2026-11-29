@@ -44,6 +44,25 @@ if ($hub) {
     }
 }
 
+# How the hub last answered the agent itself (its own network path: proxy, certificates),
+# which the check above can't show: the agent writes it beside its spool.
+$state = Join-Path $XrnHome 'hub-state.json'
+if (Test-Path -LiteralPath $state) {
+    try {
+        $s = Get-Content -LiteralPath $state -Raw -Encoding UTF8 | ConvertFrom-Json
+        $when = [DateTimeOffset]::FromUnixTimeSeconds([int64]$s.at).LocalDateTime.ToString('g')
+        switch ($s.hub) {
+            'ok'      { Show 'agent posts' "hub ok ($when)" 'Green' }
+            'refused' { Show 'agent posts' "hub refused the token, $($s.code) ($when)" 'Red' }
+            default   { Show 'agent posts' "hub not reachable from the agent ($when): see the log below" 'Yellow' }
+        }
+    } catch {
+        Show 'agent posts' "unreadable $state" 'Yellow'
+    }
+} else {
+    Show 'agent posts' 'nothing posted yet' 'Yellow'
+}
+
 $port = 8129
 if (Test-Path -LiteralPath $XrnConfig) {
     $m = Select-String -LiteralPath $XrnConfig -Pattern '^\s*bridge_port\s*=\s*(\d+)' | Select-Object -First 1

@@ -188,6 +188,36 @@ class IngestTest(HubTest):
         self.assertEqual("ts_start must be a number", answer["rejected"][0]["error"])
         self.assertEqual(["a", "d"], [r[0] for r in self.rows("SELECT app FROM events ORDER BY id")])
 
+    def test_times_ahead_of_the_hub_and_stretches_over_an_hour_are_refused(self):
+        # The device's token is in a file the child can read. One "sleep" from now to tomorrow hid
+        # every game played after it, a shutdown dated tomorrow kept a killed agent from ever being
+        # "not heard from", and a status "ok" dated tomorrow outranked the real "no posts".
+        now = time.time()
+        forged = [ev("sleep", now, now + 23 * 3600), ev("shutdown", now + 20 * 3600),
+                  ev("status", now + 86400, app="extension", title="ok"), ev("app", T0, T0 + 7 * 86400, app="game.exe"),
+                  ev("app", now + 700, now + 760, app="game.exe")]
+        real = [ev("app", now - 60, now, app="game.exe"), ev("app", now, now + 300, app="game.exe"),
+                ev("app", T0, T0 + 3600, app="code")]  # a clock a few minutes fast is fine
+        status, answer = self.post(forged + real)
+        self.assertEqual(200, status)
+        self.assertEqual([0, 1, 2, 3, 4], [r["index"] for r in answer["rejected"]])
+        self.assertEqual(3, answer["inserted"])
+        self.assertEqual("longer than an hour", answer["rejected"][3]["error"])
+
+    def test_a_status_is_never_dated_ahead_of_the_hub(self):
+        now = time.time()
+        self.post([ev("status", now + 300, app="extension", title="ok")])  # a clock 5 minutes fast
+        kept = self.app.store.statuses("laptop")
+        self.assertLessEqual(kept[0]["ts"], time.time())
+        self.post([ev("status", time.time(), app="extension", title="no posts")])
+        self.assertEqual("no posts", self.app.store.statuses("laptop")[0]["state"])
+        # One kept from before the hub refused such times is brought back to now when it starts.
+        self.app.store.db.execute("UPDATE statuses SET ts = ?", (now + 86400,))
+        self.app.store.db.commit()
+        again = srv.App(self.data, self.users)
+        self.addCleanup(again.close)
+        self.assertLessEqual(again.store.statuses("laptop")[0]["ts"], time.time())
+
     def test_a_malformed_batch_is_refused_whole(self):
         for body in ([1, 2], {"device": "laptop"}, {"device": "laptop", "events": {"a": 1}},
                      {"device": "laptop", "events": [ev("app", T0)] * (srv.MAX_EVENTS + 1)}):
@@ -381,7 +411,7 @@ class StorageTest(HubTest):
         self.assertIsNone(store.devices()[0]["version"])
 
     def test_an_event_that_began_the_day_before_is_found(self):
-        self.post([ev("sleep", T0 - 5 * 3600, T0 + 3600), ev("app", T0 + 3600, T0 + 3700, app="code")])
+        self.post([ev("sleep", T0 - 1800, T0 + 1800), ev("app", T0 + 1800, T0 + 1900, app="code")])
         self.assertEqual(["sleep", "app"], [r[0] for r in self.app.store.rows("laptop", T0, T0 + 86400)])
 
 
@@ -1117,6 +1147,27 @@ class DownloadsTest(HubTest):
             self.assertIn(b'src="get.js"', body)
 
 
+class UneraseTest(unittest.TestCase):
+    def test_a_long_stored_stretch_doesnt_make_every_lookup_scan_the_range(self):
+        # Each away stretch looked back as far as the longest active one. One week-long row (made
+        # up, or from an old agent) made every lookup walk every stretch before it: a week's view
+        # took minutes on the server phone. Counted here by the end comparisons the scan makes.
+        calls = [0]
+
+        class End(float):
+            def __gt__(self, other):
+                calls[0] += 1
+                return float.__gt__(self, other)
+
+        n = 1500
+        active = [(T0 + i * 120, End(T0 + i * 120 + 60), T0 + i * 120 + 60) for i in range(n)]
+        active.append((T0, T0 + 7 * 86400, T0 + 7 * 86400))  # received after the idle minutes: it erases none
+        aways = [(T0 + i * 120 + 60, T0 + i * 120 + 120, "idle", T0 + i * 120 + 120) for i in range(n)]
+        out = srv.unerased(aways, active)
+        self.assertEqual(n, len(out))  # each idle minute stands: it came with the app time
+        self.assertLess(calls[0], 10 * n)
+
+
 class DayTest(HubTest):
     """What the dashboard draws a day from."""
 
@@ -1162,7 +1213,7 @@ class DayTest(HubTest):
         # The device's token is in a file the child can read. Two hours of a game already on the
         # dashboard, then one "sleep" over them posted two hours later: Active fell to nothing.
         self.stored([ev("app", T0 + i * 60, T0 + (i + 1) * 60, app="game.exe") for i in range(120)], T0 + 7200)
-        self.stored([ev("sleep", T0, T0 + 7200)], T0 + 4 * 3600)
+        self.stored([ev("sleep", T0, T0 + 3600), ev("sleep", T0 + 3600, T0 + 7200)], T0 + 4 * 3600)
         laptop = self.day()["laptop"]
         self.assertEqual(7200, laptop["active"])
         self.assertEqual([["game.exe", 7200, None]], laptop["apps"])
@@ -1180,7 +1231,8 @@ class DayTest(HubTest):
 
     def test_first_and_last_are_when_someone_was_there(self):
         # A night asleep made the day start at midnight.
-        self.post([ev("sleep", T0 - 3600, T0 + 8 * 3600), ev("app", T0 + 8 * 3600, T0 + 9 * 3600, app="code"),
+        self.post([*(ev("sleep", T0 + h * 3600, T0 + (h + 1) * 3600) for h in range(-1, 8)),
+                   ev("app", T0 + 8 * 3600, T0 + 9 * 3600, app="code"),
                    ev("idle", T0 + 9 * 3600, T0 + 10 * 3600)])
         laptop = self.day()["laptop"]
         self.assertEqual((T0 + 8 * 3600, T0 + 9 * 3600), (laptop["first"], laptop["last"]))
@@ -1353,10 +1405,14 @@ class GapTest(HubTest):
         self.stored([ev("app", now - 400, now - 300, app="code")], now - 300)
         self.assertIsNone(self.device()["silent"])
         self.assertEqual([], self.day(now - 3600, now + 600)["gaps"])
-        for name, last in (("asleep", ev("sleep", now - 3700, now - 3600)), ("locked", ev("locked", now - 3700, now - 3600)),
-                           ("off", ev("shutdown", now - 3700)), ("stopped", ev("shutdown", now - 3700, title="stopped"))):
-            self.stored([ev("app", now - 4000, now - 3700, app="code"), last], now - 3600, device=name)
-            self.assertEqual(name == "stopped", self.device(name)["silent"] is not None, name)
+        # The words that explain a desktop's quiet: going to sleep (a point said just before) and a
+        # shutdown. A sleep stretch ending at a wake, or a locked minute, says it was there after.
+        cases = (("asleep", ev("sleep", now - 3700, now - 3700), False), ("off", ev("shutdown", now - 3700), False),
+                 ("stopped", ev("shutdown", now - 3700, title="stopped"), True),
+                 ("woke", ev("sleep", now - 7200, now - 3700), True), ("locked", ev("locked", now - 3760, now - 3700), True))
+        for name, last, silent in cases:
+            self.stored([ev("app", now - 4000, now - 3760, app="code"), last], now - 3600, device=name)
+            self.assertEqual(silent, self.device(name)["silent"] is not None, name)
 
     def test_idle_minutes_after_the_word_it_was_going_to_sleep_are_not_silence(self):
         # A Modern Standby laptop says it sleeps when its screen goes off, then may post idle
@@ -1369,6 +1425,44 @@ class GapTest(HubTest):
         self.stored([ev("app", now - 4000, now - 3700, app="code"), ev("idle", now - 3700, now - 3640)],
                     now - 3640, device="quiet")
         self.assertIsNotNone(self.device("quiet")["silent"])
+
+    def test_a_day_ending_after_the_word_it_went_to_sleep_has_no_no_data(self):
+        # The laptop says it is going to sleep at 22:00 and posts the sleep itself only when it
+        # wakes. Each morning, before it woke, the evening before showed "No data 2h".
+        night = T0 + 22 * 3600
+        self.stored([ev("app", night - 600, night, app="game.exe"), ev("sleep", night, night)], night + 5)
+        self.assertEqual([], self.day()["gaps"])
+        # Idle minutes a Modern Standby laptop posts after that word don't undo it, today or tomorrow.
+        self.stored([ev("idle", night, night + 60), ev("idle", night + 60, night + 120)], night + 120)
+        self.assertEqual([], self.day()["gaps"])
+        self.assertEqual([], self.day(T0 + 86400, T0 + 2 * 86400)["gaps"])
+        # Without that word the same evening is missing.
+        self.stored([ev("app", night - 600, night, app="game.exe")], night + 5, device="pc")
+        self.assertEqual([[night, T0 + 86400]], self.day(device="pc")["gaps"])
+
+    def test_a_gap_with_a_boot_in_it_was_the_device_off_up_to_the_boot(self):
+        # The battery ran out at T0 + 600 with no shutdown said; the machine started again at 2 h.
+        self.stored([ev("app", T0, T0 + 600, app="code"), ev("boot", T0 + 7200),
+                     ev("app", T0 + 7260, T0 + 7800, app="code"), ev("shutdown", T0 + 7800)], T0 + 7800)
+        self.assertEqual([], self.day()["gaps"])
+        # Ten minutes from the boot to the first word is the device on and saying nothing.
+        self.stored([ev("app", T0, T0 + 600, app="code"), ev("boot", T0 + 7200),
+                     ev("app", T0 + 7800, T0 + 8400, app="code"), ev("shutdown", T0 + 8400)], T0 + 8400, device="pc")
+        self.assertEqual([[T0 + 7200, T0 + 7800]], self.day(device="pc")["gaps"])
+
+    def test_a_phone_asleep_overnight_is_neither_no_data_nor_silent(self):
+        # Android holds a phone's posts back while its screen is off: its last word is a stretch
+        # asleep, and nothing more comes until morning.
+        night = T0 + 22 * 3600
+        self.stored([ev("app", night - 600, night, app="com.example.game"),
+                     ev("sleep", night, night + 60), ev("sleep", night + 60, night + 120)], night + 120,
+                    device="phone", os_name="android")
+        self.assertEqual([], self.day(device="phone")["gaps"])
+        now = time.time()
+        self.stored([ev("app", now - 4 * 3600, now - 4 * 3600 + 60, app="com.example.game"),
+                     ev("locked", now - 4 * 3600 + 60, now - 4 * 3600 + 120)], now - 4 * 3600 + 120,
+                    device="tablet", os_name="android")
+        self.assertIsNone(self.device("tablet")["silent"])
 
     def test_a_phone_is_given_longer(self):
         now = time.time()
