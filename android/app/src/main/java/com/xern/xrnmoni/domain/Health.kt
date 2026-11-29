@@ -1,0 +1,35 @@
+package com.xern.xrnmoni.domain
+
+/**
+ * What the phone lets xrnmoni do, sent as `status` points the hub shows the parents: the part in
+ * `app`, "ok" or the problem in `title`. "usage access" off: nothing is recorded. "notifications"
+ * off: the phone no longer shows that xrnmoni records. "battery" restricted, "autostart" off: the
+ * phone may stop it. Every part goes when the app starts, when any changes, and at least every
+ * [EVERY_MS], so the hub always has a picture of each part, even from a phone that records nothing.
+ */
+object Health {
+    const val EVERY_MS = 6 * 3_600_000L
+
+    /** Whether [parts] go now: a fresh start of the app, a change since [last], or [EVERY_MS] since [lastAt] (ms). */
+    fun due(parts: Map<String, String>, last: Map<String, String>?, lastAt: Long, now: Long, fresh: Boolean): Boolean =
+        fresh || parts != last || now - lastAt >= EVERY_MS || now < lastAt
+
+    /** One point per part at [at] (ms, the time as it is, the clock's offset taken off). */
+    fun points(install: String, parts: Map<String, String>, at: Long): List<Event> = parts.map { (part, state) ->
+        Event(
+            id = Ids.derived("android", install, "status", part, at),
+            type = "status",
+            app = part,
+            title = state,
+            start = at / 1000.0,
+            end = at / 1000.0,
+            duration = 0.0,
+        )
+    }
+
+    /** [parts] as kept between runs, one "part=state" a line. */
+    fun encode(parts: Map<String, String>): String = parts.entries.joinToString("\n") { "${it.key}=${it.value}" }
+
+    fun decode(text: String?): Map<String, String>? =
+        text?.lines()?.filter { '=' in it }?.associate { it.substringBefore('=') to it.substringAfter('=') }
+}

@@ -40,7 +40,7 @@ jobs:
         run: python -m unittest server/test_deploy.py
 
       - name: Dashboard date tests, the extension's posts and icons
-        run: node --test server/test_web.mjs tests/test_background.mjs tests/test_icons.mjs
+        run: node --test server/test_web.mjs tests/test_background.mjs tests/test_icons.mjs tests/test_options.mjs
 
       - name: Tests
         run: python -m unittest discover tests

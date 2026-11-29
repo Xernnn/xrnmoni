@@ -33,6 +33,7 @@ may not strip that prefix. Standard library only, plus `bcrypt` to read the user
     GET    /api/viewers               who can sign in (the owner only): the owner, then the monitors
     POST   /api/viewers               {"name", "password"}: adds a monitor who may watch, not manage
     DELETE /api/viewers/<name>        removes a monitor (the owner's own account stays)
+    DELETE /api/devices/<name>        removes a device (the owner only): revokes its tokens, deletes its events
     GET    /api/downloads             what the downloads folder holds, with size, SHA-256 and a link
                                       good for an hour; for a viewer or a device token
     GET    /downloads/<name>?k=       one of them, by that link
@@ -54,6 +55,7 @@ lists (the agents' installers, put there by hand) and, by default, the users fil
 """
 import argparse
 import base64
+import bisect
 import csv
 import fnmatch
 import hashlib
@@ -74,7 +76,7 @@ import time
 import zlib
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 try:
     import fcntl
@@ -91,14 +93,20 @@ MAX_DAYS = 62
 EXPORT_PAGE = 5000
 EARLIEST = 946684800.0  # 2000-01-01: a clock that far back is wrong
 AHEAD_S = 86400  # a clock that far ahead is wrong too
-FIELD_MAX = {"app": 200, "title": 1000, "url": 4000, "domain": 253, "os": 32}
+FIELD_MAX = {"app": 200, "title": 1000, "url": 4000, "domain": 253, "os": 32, "version": 40}
 EVENT_ID = re.compile(r"[0-9a-f]{32}")
 EVENT_TYPE = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 LEGACY_TYPES = {"browser": "web", "afk": "idle"}  # what the first agent called them
 AWAY = ("sleep", "locked", "idle")  # time nobody was at the device, strongest first
+STOPPED = "stopped"  # the device was on but its agent wasn't recording (killed, stopped, paused)
+QUIET_POINTS = ("status", "clock", "boot")  # points that say nothing about what came after them
+NO_DATA_S = 300  # time no event covers shows as "No data" once it is this long
+SILENT_S = 600  # a device not heard from this long, and not asleep, locked or shut down, is silent
+SILENT_PHONE_S = 2700  # a phone posts at least every 15 minutes, and later when Android holds it back
 PRIVATE = "Private"  # what agents send for a private window's title and a private tab's page
 DEVICE_NAME = re.compile(r"[^\x00-\x1f\x7f]{1,64}")
 MERGE_GAP_S = 5  # pieces of the same thing this close are one stretch on the timeline
+LATE_AWAY_S = 600  # an away stretch received this much later than app time over it doesn't erase it
 TOP = 50
 RETAIN_DAYS = 400
 PRUNE_EVERY_S = 86400
@@ -110,9 +118,12 @@ LOG_MAX = 5 * 1024 * 1024
 AUTH_CACHE_S = 600  # a bcrypt check costs ~0.3s on a phone; don't pay it per request
 FAIL_DELAY_S = 2  # after a wrong one, as Radicale does
 MAX_HELD = 8  # wrong logins held for FAIL_DELAY_S at once; any more are answered at once
-FAIL_LIMIT = 10  # different wrong logins from one address within FAIL_WINDOW_S, then 429
+FAIL_LIMIT = 10  # different wrong passwords for one name from one address within FAIL_WINDOW_S, then 429
+ADDRESS_FAIL_LIMIT = 50  # wrong passwords from one address for all names together: trying many names
 FAIL_WINDOW_S = 15 * 60
-SESSION_COOKIE = "xrn_session"
+# Its own name: the other xrn services on the same address keep theirs in xrn_session, signed with
+# their own key, and one cookie for both signed the browser out of each whenever it signed in to the other.
+SESSION_COOKIE = "xrnmoni_session"
 SESSION_S = 30 * 86400
 SIGNED_OUT = "signed-out.json"
 USER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
@@ -145,6 +156,7 @@ WEB_TYPES = {
     ".css": "text/css; charset=utf-8",
     ".svg": "image/svg+xml",
     ".png": "image/png",
+    ".webmanifest": "application/manifest+json",
 }
 WEB_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,80}")
 JSON = "application/json; charset=utf-8"
@@ -156,7 +168,7 @@ BASE_HEADERS = {
     "Referrer-Policy": "no-referrer",
     "Content-Security-Policy": (
         "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; "
-        "connect-src 'self'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'"
+        "connect-src 'self'; manifest-src 'self'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'"
     ),
 }
 
@@ -314,7 +326,7 @@ def clean_event(e, now):
             start, end, end - start if duration is None else duration)
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -335,6 +347,13 @@ CREATE TABLE IF NOT EXISTS devices (
     os         TEXT,
     first_seen REAL,
     last_seen  REAL
+);
+CREATE TABLE IF NOT EXISTS statuses (
+    device     TEXT NOT NULL,
+    part       TEXT NOT NULL,
+    state      TEXT,
+    ts         REAL NOT NULL,
+    PRIMARY KEY (device, part)
 );
 """
 
@@ -363,8 +382,11 @@ class Store:
         columns = {r[1] for r in self.db.execute("PRAGMA table_info(events)")}
         if "uid" not in columns:
             self.db.execute("ALTER TABLE events ADD COLUMN uid TEXT")
-        if "max_span" not in {r[1] for r in self.db.execute("PRAGMA table_info(devices)")}:
+        device_columns = {r[1] for r in self.db.execute("PRAGMA table_info(devices)")}
+        if "max_span" not in device_columns:
             self.db.execute("ALTER TABLE devices ADD COLUMN max_span REAL NOT NULL DEFAULT 0")
+        if "version" not in device_columns:
+            self.db.execute("ALTER TABLE devices ADD COLUMN version TEXT")
         for old, new in LEGACY_TYPES.items():
             self.db.execute("UPDATE events SET type=? WHERE type=?", (new, old))
         self.db.execute("UPDATE events SET ts_end = ts_start + MAX(COALESCE(duration, 0), 0) WHERE ts_end IS NULL")
@@ -374,12 +396,17 @@ class Store:
         self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_events_uid ON events(uid)")
         self.db.execute("""UPDATE devices SET max_span = COALESCE(
             (SELECT MAX(ts_end - ts_start) FROM events WHERE events.device = devices.device), 0)""")
+        self.db.execute("""INSERT OR REPLACE INTO statuses (device, part, state, ts)
+            SELECT device, app, title, MAX(ts_start) FROM events WHERE type = 'status' AND app IS NOT NULL
+            GROUP BY device, app""")
         self.db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
-    def insert(self, device, os_name, rows, now):
+    def insert(self, device, os_name, rows, now, version=None):
         """Stores [rows] (from clean_event) for [device]; one already here by its id is left out.
-        Returns how many were new."""
+        Each part's newest `status` is kept apart too, so the devices list needn't search the events
+        for it. Returns how many were new."""
         span = max((r[7] - r[6] for r in rows), default=0.0)
+        statuses = [(device, r[2], r[3], r[6]) for r in rows if r[1] == "status" and r[2]]
         with self.lock, self.db:
             before = self.db.total_changes
             self.db.executemany(
@@ -388,20 +415,44 @@ class Store:
                    VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
                 [(r[0], device, *r[1:], now) for r in rows])
             inserted = self.db.total_changes - before
+            self.db.executemany(
+                """INSERT INTO statuses (device, part, state, ts) VALUES (?,?,?,?)
+                   ON CONFLICT(device, part) DO UPDATE SET state = excluded.state, ts = excluded.ts
+                   WHERE excluded.ts >= statuses.ts""", statuses)
             self.db.execute(
-                """INSERT INTO devices (device, os, first_seen, last_seen, max_span) VALUES (?,?,?,?,?)
+                """INSERT INTO devices (device, os, first_seen, last_seen, max_span, version) VALUES (?,?,?,?,?,?)
                    ON CONFLICT(device) DO UPDATE SET
                        last_seen = excluded.last_seen,
                        os = COALESCE(excluded.os, devices.os),
-                       max_span = MAX(devices.max_span, excluded.max_span)""",
-                (device, os_name, now, now, span))
+                       max_span = MAX(devices.max_span, excluded.max_span),
+                       version = COALESCE(excluded.version, devices.version)""",
+                (device, os_name, now, now, span, version))
             self.spans[device] = max(self.spans.get(device, 0.0), span)
         return inserted
 
     def devices(self):
         with self.lock:
-            cur = self.db.execute("SELECT device, os, first_seen, last_seen FROM devices ORDER BY device")
-            return [dict(zip(("device", "os", "first_seen", "last_seen"), r)) for r in cur]
+            cur = self.db.execute("SELECT device, os, first_seen, last_seen, version FROM devices ORDER BY device")
+            return [dict(zip(("device", "os", "first_seen", "last_seen", "version"), r)) for r in cur]
+
+    def statuses(self, device):
+        """Each part's newest status from [device]: {part, state, ts}, by part."""
+        with self.lock:
+            cur = self.db.execute("SELECT part, state, ts FROM statuses WHERE device=? ORDER BY part", (device,))
+            return [dict(zip(("part", "state", "ts"), r)) for r in cur]
+
+    def before(self, device, at, skip=()):
+        """(type, title, end) of [device]'s event that ended last at or before [at], leaving out
+        the points that say nothing about what came after them and the types in [skip]; None if
+        there is none."""
+        left_out = tuple(QUIET_POINTS) + tuple(skip)
+        with self.lock:
+            rows = self.db.execute(
+                f"""SELECT type, title, ts_end FROM events WHERE device=? AND ts_start <= ?
+                   AND type NOT IN ({",".join("?" * len(left_out))})
+                   ORDER BY ts_start DESC LIMIT 50""", (device, at, *left_out)).fetchall()
+        rows = [r for r in rows if r[2] <= at + 1]
+        return max(rows, key=lambda r: (r[2], r[0] == "shutdown"), default=None)
 
     def latest(self, device):
         """The device's newest events, newest first."""
@@ -411,13 +462,13 @@ class Store:
                    WHERE device=? ORDER BY ts_start DESC LIMIT 50""", (device,)).fetchall()
 
     def rows(self, device, since, until):
-        """(type, app, title, url, domain, start, end) of each event of [device] that reaches into
-        [since, until), earliest first. An event that began before [since] counts too: reads start
-        as far back as the device's longest event."""
+        """(type, app, title, url, domain, start, end, received) of each event of [device] that
+        reaches into [since, until), earliest first. An event that began before [since] counts too:
+        reads start as far back as the device's longest event."""
         with self.lock:
             low = since - self.spans.get(device, 0.0) - 1
             return self.db.execute(
-                """SELECT type, app, title, url, domain, ts_start, ts_end FROM events
+                """SELECT type, app, title, url, domain, ts_start, ts_end, created_at FROM events
                    WHERE device=? AND ts_start >= ? AND ts_start < ? AND ts_end >= ?
                    ORDER BY ts_start, id""", (device, low, until, since)).fetchall()
 
@@ -425,13 +476,16 @@ class Store:
         """Up to [limit] events of [devices] starting in [since, until), oldest first, after the
         (ts_start, id) [after]: an export reads in pages, so posts aren't held up behind it."""
         marks = ",".join("?" * len(devices))
+        # The cursor's time is the range's start as well, so the index starts each page there,
+        # not at [since]: with only the OR below, the last page of a year read the whole year.
+        low = max(since, after[0])
         with self.lock:
             return self.db.execute(
                 f"""SELECT id, uid, device, type, app, title, url, domain, ts_start, ts_end, duration
                     FROM events WHERE device IN ({marks}) AND ts_start >= ? AND ts_start < ?
                     AND (ts_start > ? OR (ts_start = ? AND id > ?))
                     ORDER BY ts_start, id LIMIT ?""",
-                (*devices, since, until, after[0], after[0], after[1], limit)).fetchall()
+                (*devices, low, until, after[0], after[0], after[1], limit)).fetchall()
 
     def newest(self, devices, since, until, limit):
         marks = ",".join("?" * len(devices))
@@ -440,6 +494,15 @@ class Store:
                 f"""SELECT uid, device, type, app, title, url, domain, ts_start, ts_end, duration
                     FROM events WHERE device IN ({marks}) AND ts_start >= ? AND ts_start < ?
                     ORDER BY ts_start DESC, id DESC LIMIT ?""", (*devices, since, until, limit)).fetchall()
+
+    def forget(self, device):
+        """Deletes [device]: its events, statuses and row. False if there was no such device."""
+        with self.lock, self.db:
+            gone = self.db.execute("DELETE FROM devices WHERE device=?", (device,)).rowcount
+            self.db.execute("DELETE FROM events WHERE device=?", (device,))
+            self.db.execute("DELETE FROM statuses WHERE device=?", (device,))
+            self.spans.pop(device, None)
+        return bool(gone)
 
     def prune(self, before):
         """Deletes every event that began before [before]; how many went."""
@@ -487,6 +550,45 @@ def away_layer(pieces):
     return out
 
 
+def without(start, end, cuts):
+    """[start, end) less every (a, b) in [cuts], as a list of what's left."""
+    out, at = [], start
+    for a, b in sorted(cuts):
+        if b <= at:
+            continue
+        if a >= end:
+            break
+        if a > at:
+            out.append((at, a))
+        at = max(at, b)
+    if at < end:
+        out.append((at, end))
+    return out
+
+
+def unerased(aways, active):
+    """[aways] (start, end, kind, received) less the app and page time in [active] (start, end,
+    received) that reached the hub more than LATE_AWAY_S before them. An agent dates idle back to the
+    last input, over time it sent a minute before, and one back from days offline sends its app and
+    sleep time together, so an away stretch normally wins. But the device's token sits in a file the
+    child can read, and one made-up "sleep" posted hours later wiped hours already shown."""
+    active = sorted(active)
+    starts = [a[0] for a in active]
+    longest = max((b - a for a, b, _ in active), default=0.0)
+    out = []
+    for start, end, kind, received in aways:
+        cuts = []
+        if received is not None:
+            i = bisect.bisect_left(starts, start - longest)
+            while i < len(active) and active[i][0] < end:
+                a, b, got = active[i]
+                if b > start and got is not None and got < received - LATE_AWAY_S:
+                    cuts.append((a, b))
+                i += 1
+        out.extend((x, y, kind) for x, y in (without(start, end, cuts) if cuts else [(start, end)]))
+    return out
+
+
 def add(table, key, seconds):
     table[key] = table.get(key, 0.0) + seconds
 
@@ -510,33 +612,75 @@ class Day:
         self.details = {}  # the titles or pages behind [want] = ("app"|"site"|"category", name)
         self.segments, self.web, self.marks = [], [], []
         self.first = self.last = None
-        apps, webs, aways = [], [], []
-        for kind, app, title, url, domain, start, end in rows:
+        self.since, self.until = since, until
+        self.covered = []  # (start, end) of every interval, whatever its kind: the device was there
+        self.after = []  # (moment, kind, title) of each interval's end and each point, for what a gap follows
+        apps, webs, aways, stops, received = [], [], [], [], []
+        for kind, app, title, url, domain, start, end, *got in rows:
+            got = got[0] if got else None
             if end <= start:
-                if since <= start < until:
-                    self.marks.append([round(start, 1), kind])
+                if kind not in QUIET_POINTS:
+                    self.after.append((start, kind, title))
+                if since <= start < until and kind != "status":
+                    # A status is on the device's card, not a mark: one comes every few hours.
+                    self.marks.append([round(start, 1), kind, title] if title else [round(start, 1), kind])
                 continue
+            self.after.append((end, kind, title))
             s, e = max(start, since), min(end, until)
             if e <= s:
                 continue
-            if kind == "app":
+            self.covered.append((s, e))
+            if kind == STOPPED:
+                stops.append((s, e, title or ""))
+            elif kind == "app":
                 apps.append((s, e, (app or "?", title or "")))
+                received.append((s, e, got))
             elif kind == "web":
                 # A private tab comes with no address: its time is the site "Private".
                 site = domain or (PRIVATE if title == PRIVATE and not url else "?")
                 webs.append((s, e, (site, title or "", url or "")))
+                received.append((s, e, got))
             elif kind in AWAY:
-                aways.append((s, e, kind))
+                aways.append((s, e, kind, got))
             else:
                 add(self.totals, kind, e - s)
         apps.sort(key=lambda p: p[0])
         webs.sort(key=lambda p: p[0])
-        self.sweep(one_layer(apps), one_layer(webs), away_layer(aways), category, want)
+        stops.sort(key=lambda p: p[0])
+        self.sweep(one_layer(apps), one_layer(webs), away_layer(unerased(aways, received)), one_layer(stops),
+                   category, want)
 
-    def sweep(self, apps, webs, aways, category, want):
-        cuts = sorted({t for layer in (apps, webs, aways) for p in layer for t in p[:2]})
-        at = [0, 0, 0]
-        layers = (apps, webs, aways)
+    def no_data(self, until, before):
+        """The stretches of at least NO_DATA_S in [since, until) that no event covers, and that
+        don't follow a shutdown: the device was on, as far as anyone knows, and said nothing. A
+        shutdown its agent was stopped for by hand ("stopped") isn't one the device went off for.
+        [before] is (type, title, end) of the device's last event before [since], None if it has
+        none: the time before its first event ever isn't missing."""
+        gaps, at = [], self.since
+        for s, e in sorted(self.covered) + [(until, until)]:
+            if s - at >= NO_DATA_S and at < until:
+                gaps.append((at, min(s, until)))
+            at = max(at, e)
+        marks = sorted(self.after)
+        times = [m[0] for m in marks]
+        earlier = (before[2], before[0], before[1]) if before else None
+        out = []
+        for a, b in gaps:
+            i = bisect.bisect_right(times, a + 1)
+            last = marks[i - 1] if i else earlier
+            if last is None:
+                continue
+            # An agent closes its stretch, then says it stops: the shutdown comes just after.
+            near = marks[bisect.bisect_left(times, a - 60):bisect.bisect_right(times, a + 60)]
+            if any(m[1] == "shutdown" and m[2] != STOPPED for m in [last, *near]):
+                continue
+            out.append([round(a, 1), round(b, 1)])
+        return out
+
+    def sweep(self, apps, webs, aways, stops, category, want):
+        cuts = sorted({t for layer in (apps, webs, aways, stops) for p in layer for t in p[:2]})
+        at = [0, 0, 0, 0]
+        layers = (apps, webs, aways, stops)
         for x, y in zip(cuts, cuts[1:]):
             now = []
             for n, layer in enumerate(layers):
@@ -544,13 +688,16 @@ class Day:
                     at[n] += 1
                 piece = layer[at[n]] if at[n] < len(layer) and layer[at[n]][0] <= x else None
                 now.append(piece)
-            app, web, away = now
+            app, web, away, stop = now
             d = y - x
             if away:
                 add(self.totals, away[2], d)
                 self.stretch(self.segments, x, y, away[2], "", None)
                 continue
             if not app and not web:
+                if stop:  # only where nothing else was recorded: it never takes time from activity
+                    add(self.totals, STOPPED, d)
+                    self.stretch(self.segments, x, y, STOPPED, stop[2], None)
                 continue
             self.active += d
             # The first and last moments someone was at it, not the night the device slept through.
@@ -772,6 +919,15 @@ class Tokens:
     def revoke(self, token_id):
         with self.writing:
             return self._revoke(token_id)
+
+    def revoke_device(self, device):
+        """Revokes every token of [device]; how many there were."""
+        with self.writing:
+            found = self.read()
+            kept = [t for t in found if t.get("device") != device]
+            if len(kept) != len(found):
+                write_private(self.path, json.dumps({"tokens": kept}, ensure_ascii=False, indent=1))
+            return len(found) - len(kept)
 
     def _revoke(self, token_id):
         found = self.read()
@@ -1001,7 +1157,7 @@ def basic_login(header):
 
 
 def session_token(cookie_header):
-    """The xrn_session cookie's value in a Cookie header, or ""."""
+    """The sign-in cookie's value in a Cookie header, or ""."""
     token = ""
     for part in (cookie_header or "").split(";"):
         name, _, value = part.strip().partition("=")
@@ -1011,7 +1167,7 @@ def session_token(cookie_header):
 
 
 def session_cookie(value, max_age, secure=True):
-    # Path=/: other xrn services on the same address share this sign-in when they share the users file.
+    # Path=/, so it holds with or without the proxy's prefix; the name is this hub's alone.
     return (f"{SESSION_COOKIE}={value}; Path=/; Max-Age={max_age}; HttpOnly; "
             f"{'Secure; ' if secure else ''}SameSite=Strict")
 
@@ -1078,7 +1234,7 @@ class SignedOut:
 
 
 class Login:
-    """Basic auth against an htpasswd file of bcrypt hashes, the xrn_session cookie made from it,
+    """Basic auth against an htpasswd file of bcrypt hashes, the sign-in cookie made from it,
     and the count of wrong logins per address."""
 
     def __init__(self, users_path):
@@ -1089,11 +1245,13 @@ class Login:
         self.cache = {}  # sha256(user:secret) -> (user, expires, users-file mtime)
         self.fail_lock = threading.Lock()
         self.fail_settled = threading.Condition(self.fail_lock)
-        # client address -> {fail_id of a wrong Authorization: (monotonic time it last came, user
-        # name, users_stamp when it was found wrong)}
+        # client address -> {fail_id of a wrong Authorization: (monotonic time it last came, what
+        # it was a guess at (bucket), users_stamp when it was found wrong)}
         self.failures = {}
         self.fail_key = secrets.token_bytes(32)  # this process's only: no password can be looked up
-        self.checking = {}  # client address -> how many of its logins are being checked right now
+        # (client address, bucket) -> how many of its logins are being checked right now, and
+        # client address -> how many of its passwords are
+        self.checking = {}
         self.held = threading.BoundedSemaphore(MAX_HELD)
 
     def users_mtime(self):
@@ -1237,17 +1395,37 @@ class Login:
             self.failures.pop(addr, None)
         return recent
 
-    def locked_out(self, addr):
+    @staticmethod
+    def bucket(header):
+        """What a login is a guess at: one name's password, or a device token. Each has its own
+        count, so wrong passwords for one name lock out neither another name nor any device: every
+        device at home and both parents there share the one public address the proxy sees."""
+        if (header or "").startswith("Bearer "):
+            return "token"
+        return "name:" + (basic_login(header)[0] or "")[:64]
+
+    def retry_after(self, addr, header):
+        """Seconds until this address may try [header]'s bucket again."""
+        bucket = self.bucket(header)
         with self.fail_lock:
-            return len(self.recent_failures(addr, time.monotonic())) >= FAIL_LIMIT
+            now = time.monotonic()
+            recent = self.recent_failures(addr, now)
+            times = sorted(f[0] for f in recent.values() if f[1] == bucket)
+            if bucket.startswith("name:") and len(recent) >= ADDRESS_FAIL_LIMIT:
+                times = sorted(f[0] for f in recent.values() if f[1].startswith("name:"))
+            if not times:
+                return FAIL_WINDOW_S
+            return max(1, math.ceil(times[0] + FAIL_WINDOW_S - now))
 
     def reserve_guess(self, addr, header):
         """Waits for a place to check a login from this address in; False once the address has used
-        up its wrong logins. A login being checked holds a place until settle_guess, so guesses sent
-        at once can't all pass the limit while the first are still in bcrypt; one that finds no
-        place waits rather than being turned away. A wrong login sent again needs no place: it is
-        counted already."""
+        up its wrong logins for that name (or for tokens), or for every name together. A login being
+        checked holds a place until settle_guess, so guesses sent at once can't all pass the limit
+        while the first are still in bcrypt; one that finds no place waits rather than being turned
+        away. A wrong login sent again needs no place: it is counted already."""
         key = self.fail_id(header)
+        bucket = self.bucket(header)
+        is_name = bucket.startswith("name:")
         with self.fail_settled:
             now = time.monotonic()
             if len(self.failures) > 10000:  # a flood from many addresses: forget the stale ones
@@ -1256,10 +1434,16 @@ class Login:
                     del self.failures[a]
             while True:
                 recent = self.recent_failures(addr, time.monotonic())
-                if len(recent) >= FAIL_LIMIT:
+                mine = sum(1 for f in recent.values() if f[1] == bucket)
+                names = sum(1 for f in recent.values() if f[1].startswith("name:")) if is_name else 0
+                if mine >= FAIL_LIMIT or names >= ADDRESS_FAIL_LIMIT:
                     return False
-                if key in recent or len(recent) + self.checking.get(addr, 0) < FAIL_LIMIT:
-                    self.checking[addr] = self.checking.get(addr, 0) + 1
+                busy = self.checking.get((addr, bucket), 0)
+                busy_names = self.checking.get(addr, 0) if is_name else 0
+                if key in recent or (mine + busy < FAIL_LIMIT and names + busy_names < ADDRESS_FAIL_LIMIT):
+                    self.checking[(addr, bucket)] = busy + 1
+                    if is_name:
+                        self.checking[addr] = self.checking.get(addr, 0) + 1
                     return True
                 self.fail_settled.wait(1)
 
@@ -1271,17 +1455,18 @@ class Login:
         users file's [stamp], so it isn't checked again while that stays the same (known_wrong). A
         right one clears that name's mistakes from this address, no one else's. None settles
         nothing."""
-        name = (basic_login(header)[0] or "")[:64]
+        bucket = self.bucket(header)
         with self.fail_settled:
-            left = self.checking.get(addr, 1) - 1
-            if left > 0:
-                self.checking[addr] = left
-            else:
-                self.checking.pop(addr, None)
+            for held in ((addr, bucket), addr) if bucket.startswith("name:") else ((addr, bucket),):
+                left = self.checking.get(held, 1) - 1
+                if left > 0:
+                    self.checking[held] = left
+                else:
+                    self.checking.pop(held, None)
             if right is False:
-                self.failures.setdefault(addr, {})[self.fail_id(header)] = (time.monotonic(), name, stamp)
+                self.failures.setdefault(addr, {})[self.fail_id(header)] = (time.monotonic(), bucket, stamp)
             elif right:
-                kept = {k: f for k, f in self.failures.get(addr, {}).items() if f[1] != name}
+                kept = {k: f for k, f in self.failures.get(addr, {}).items() if f[1] != bucket}
                 if kept:
                     self.failures[addr] = kept
                 else:
@@ -1400,6 +1585,11 @@ class App:
         self.changes = Changes()
         self.pages = {}  # web file -> (stamp, ETag, bytes)
 
+    def close(self):
+        """Closes the database. An App dropped without this is held in a reference cycle until the
+        garbage collector runs, and on Windows its open file keeps its folder from being deleted."""
+        self.store.db.close()
+
     def is_viewer(self, user):
         return user in self.viewers or user in self.monitors.names() or self.is_owner(user)
 
@@ -1426,6 +1616,25 @@ class App:
     def device_names(self, only):
         names = [d["device"] for d in self.store.devices()]
         return [n for n in names if n == only] if only is not None else names
+
+    def silence(self, d, now=None):
+        """{"since": when it was last heard from} for a device ([d] from Store.devices) that has
+        gone quiet when it shouldn't have: not heard from for SILENT_S (SILENT_PHONE_S for a phone)
+        and its last word wasn't that it was going to sleep, locking or shutting down. A killed
+        agent, a removed one, a revoked token and a phone whose usage access was turned off all
+        look like this; a laptop with its lid shut doesn't, once its agent says so, even when idle
+        minutes come after that. None otherwise."""
+        now = time.time() if now is None else now
+        limit = SILENT_PHONE_S if (d.get("os") or "").lower() == "android" else SILENT_S
+        if d.get("last_seen") is None or now - d["last_seen"] <= limit:
+            return None
+        # Idle stretches after the word that it was going to sleep don't undo it: a Modern Standby
+        # laptop says so when its screen goes off, then may post idle minutes before Windows
+        # pauses its agent.
+        newest = self.store.before(d["device"], now + AHEAD_S, skip=("idle",))
+        if newest and (newest[0] in ("sleep", "locked") or (newest[0] == "shutdown" and newest[1] != STOPPED)):
+            return None
+        return {"since": d["last_seen"]}
 
     def now_doing(self, device):
         """What [device] last said it was doing: its event that reached furthest, and the page that
@@ -1555,10 +1764,14 @@ class Handler(BaseHTTPRequestHandler):
         login = self.app.login
         addr = client_address(self)
         header = self.headers.get("Authorization")
-        # Turned away unchecked, a login guesses nothing, so its 429 isn't held.
-        if not (login.reserve_guess(addr, header) if header else not login.locked_out(addr)):
+        # Turned away unchecked, a login guesses nothing, so its 429 isn't held. A request with no
+        # password guesses nothing either: it is asked for one (a browser whose cookie ran out must
+        # be shown the sign-in, not told to wait).
+        # A password already found right still waits out a lockout: let past it, the auth cache
+        # would answer a guesser's every try at the speed of a hash.
+        if header and not login.reserve_guess(addr, header):
             self.send(429, "too many wrong passwords; try again later",
-                      headers={"Retry-After": str(FAIL_WINDOW_S)})
+                      headers={"Retry-After": str(login.retry_after(addr, header))})
             return None
         user, right, stamp = None, None, None
         if header:
@@ -1599,7 +1812,7 @@ class Handler(BaseHTTPRequestHandler):
         """The signed-in owner, or None once a refusal has been answered."""
         user = self.viewer()
         if user and not self.app.is_owner(user):
-            self.send(403, "only the owner manages devices")
+            self.send(403, "only the owner can change this")
             return None
         return user
 
@@ -1609,8 +1822,18 @@ class Handler(BaseHTTPRequestHandler):
         login = self.app.login
         addr = client_address(self)
         header = self.headers.get("Authorization")
-        if not (login.reserve_guess(addr, header) if header else not login.locked_out(addr)):
-            self.send(429, "too many wrong tokens; try again later", headers={"Retry-After": str(FAIL_WINDOW_S)})
+        # A device token's secret is 32 random bytes, which no guessing reaches, and checking one
+        # costs a hash: a right one is taken before any lockout. Behind the proxy every device at
+        # home shares one address, and wrong passwords typed there used to stop them all posting.
+        # The old shared token may be short, so it waits its turn like a password.
+        given = header[7:].strip() if header and header.startswith("Bearer ") else ""
+        if TOKEN.fullmatch(given):
+            ok, device = self.app.tokens.device_for(header)
+            if ok:
+                return device, True
+        if header and not login.reserve_guess(addr, header):
+            self.send(429, "too many wrong tokens; try again later",
+                      headers={"Retry-After": str(login.retry_after(addr, header))})
             return None, False
         ok, device = False, None
         if header:
@@ -1709,6 +1932,8 @@ class Handler(BaseHTTPRequestHandler):
         device = bound or device.strip()
         os_name = doc.get("os")
         os_name = os_name[:FIELD_MAX["os"]] if isinstance(os_name, str) and os_name else None
+        version = doc.get("version")
+        version = version.strip()[:FIELD_MAX["version"]] or None if isinstance(version, str) else None
         now = time.time()
         rows, rejected = [], []
         for i, e in enumerate(events):
@@ -1718,7 +1943,7 @@ class Handler(BaseHTTPRequestHandler):
                 uid = e.get("id") if isinstance(e, dict) and isinstance(e.get("id"), str) else None
                 rejected.append({"index": i, "id": uid[:64] if uid else None, "error": str(err)})
         try:
-            inserted = self.app.store.insert(device, os_name, rows, now)
+            inserted = self.app.store.insert(device, os_name, rows, now, version)
         except sqlite3.Error as e:
             log(f"database: {e}")
             return self.send(503, "the database can't be written")
@@ -1729,7 +1954,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_PUT(self):
         if self.route() != "/api/categories":
             return self.send(404, "not found")
-        if not self.viewer():
+        if not self.owner():  # a monitor watches; the rules are the owner's
             return None
         doc = self.body()
         if doc is None:
@@ -1821,6 +2046,29 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(404, "no such monitor")
         return self.send_json({"ok": True})
 
+    def delete_device(self, name):
+        """Removes a device for good, for the owner only: its tokens are revoked, and everything it
+        sent is deleted. The parents try xrnmoni on their own devices first and remove those before
+        the child's are set up."""
+        if not self.owner():
+            return None
+        if not DEVICE_NAME.fullmatch(name):
+            return self.send(404, "no such device")
+        try:
+            revoked = self.app.tokens.revoke_device(name)
+            gone = self.app.store.forget(name)
+        except OSError as e:
+            log(f"tokens: {e}")
+            return self.send(503, "the tokens can't be written")
+        except sqlite3.Error as e:
+            log(f"database: {e}")
+            return self.send(503, "the database can't be written")
+        if not gone and not revoked:
+            return self.send(404, "no such device")
+        log(f"device {name!r} removed, with {revoked} token(s)")
+        self.app.changes.bump()
+        return self.send_json({"ok": True})
+
     def do_DELETE(self):
         path = self.route()
         if path.startswith("/api/tokens/"):
@@ -1832,6 +2080,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"ok": True})
         if path.startswith("/api/viewers/"):
             return self.delete_viewer(path[len("/api/viewers/"):])
+        if path.startswith("/api/devices/"):
+            return self.delete_device(unquote(path[len("/api/devices/"):]))
         if path != "/api/session":
             return self.send(404, "not found")
         # Emptying the browser's cookie alone left any copy of it signing in for its full 30 days.
@@ -1846,12 +2096,14 @@ class Handler(BaseHTTPRequestHandler):
         for d in store.devices():
             if q.get("device") is not None and d["device"] != q["device"]:
                 continue
-            out.append({**d, "now": self.app.now_doing(d["device"])})
+            out.append({**d, "now": self.app.now_doing(d["device"]), "statuses": store.statuses(d["device"]),
+                        "silent": self.app.silence(d)})
         return self.send_json({"devices": out, "now": time.time(), "seq": self.app.changes.seq,
                                "owner": self.app.is_owner(self.viewer())})
 
     def get_day(self, q):
         since, until = time_range(q, MAX_RANGE_S)
+        now = time.time()
         category = self.app.categories.matcher()
         timeline = q.get("timeline") != "0"
         out = []
@@ -1859,7 +2111,18 @@ class Handler(BaseHTTPRequestHandler):
             if q.get("device") is not None and d["device"] != q["device"]:
                 continue
             day = Day(self.app.store.rows(d["device"], since, until), since, until, category)
-            out.append({"device": d["device"], "os": d["os"], **day.answer(timeline)})
+            doc = day.answer(timeline)
+            if until > now:
+                # Today: the time since its last event is missing only once the device has gone
+                # silent; till then its next post is on its way.
+                end = now if self.app.silence(d, now) else max((e for _, e in day.covered), default=since)
+            else:
+                end = until
+            gaps = day.no_data(end, self.app.store.before(d["device"], since))
+            doc["nodata"] = round(sum(b - a for a, b in gaps), 1)
+            if timeline:
+                doc["gaps"] = gaps
+            out.append({"device": d["device"], "os": d["os"], **doc})
         return self.send_json({"since": since, "until": until, "devices": out})
 
     def get_days(self, q):

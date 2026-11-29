@@ -183,5 +183,23 @@ class TrackerLockSleepTest(unittest.TestCase):
         self.assertEqual(self.total("sleep"), 602)  # one sleep, not one per signal and gap
 
 
+class LinuxStopReasonTest(unittest.TestCase):
+    def test_sigterm_while_the_system_or_the_session_ends_is_system(self):
+        import signal
+
+        def systemctl(answers):
+            return lambda *args: answers.get(args)
+
+        running = {("is-system-running",): "running",
+                   ("--user", "is-active", "graphical-session.target"): "active"}
+        self.assertEqual("stopped", pl.stop_reason(signal.SIGTERM, systemctl(running)))
+        self.assertEqual("system", pl.stop_reason(signal.SIGTERM, systemctl(
+            {**running, ("is-system-running",): "stopping"})))
+        self.assertEqual("system", pl.stop_reason(signal.SIGTERM, systemctl(
+            {**running, ("--user", "is-active", "graphical-session.target"): "deactivating"})))
+        self.assertEqual("stopped", pl.stop_reason(signal.SIGTERM, systemctl({})))  # no systemctl
+        self.assertEqual("stopped", pl.stop_reason(signal.SIGINT, systemctl(running)))
+
+
 if __name__ == "__main__":
     unittest.main()

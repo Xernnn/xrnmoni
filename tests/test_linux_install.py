@@ -9,7 +9,7 @@ import tempfile
 import tomllib
 import unittest
 
-from agent_helpers import ROOT
+from agent_helpers import ROOT, FakeServer
 
 INSTALL = os.path.join(ROOT, "linux", "install.sh")
 UNIT = os.path.join(ROOT, "linux", "xrnmoni-agent.service")
@@ -51,13 +51,29 @@ class InstallTest(unittest.TestCase):
             os.chmod(stub, stat.S_IRWXU)
         self.config_home = os.path.join(self.home, ".config")
 
-    def install(self, *args):
+    def install(self, *args, code=0):
         env = dict(os.environ, HOME=self.home, XDG_CONFIG_HOME=self.config_home,
                    XRNMONI_VENV=self.venv, PATH=self.bin + os.pathsep + os.environ["PATH"])
         env.pop("XRNMONI_CONFIG", None)
         r = subprocess.run(["bash", INSTALL, *args], env=env, capture_output=True, text=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        return r.stdout
+        self.assertEqual(r.returncode, code, r.stderr)
+        return r.stdout + r.stderr
+
+    def hub(self, tokens):
+        """A hub on this machine that takes the given device tokens."""
+        def reply(body):
+            return (200, {"ok": True, "inserted": 0}) if self.seen[-1] in tokens else (401, {"error": "bad token"})
+        self.seen = []
+        server = FakeServer(reply)
+        real = server.httpd.RequestHandlerClass.do_POST
+
+        def do_POST(handler):
+            self.seen.append(handler.headers.get("Authorization", "").removeprefix("Bearer "))
+            real(handler)
+
+        server.httpd.RequestHandlerClass.do_POST = do_POST
+        self.addCleanup(server.close)
+        return server.url + "/xrnmoni"
 
     def calls(self):
         with open(self.log) as f:
@@ -93,13 +109,16 @@ class InstallTest(unittest.TestCase):
 
     def test_the_hub_token_and_name_given_start_it_at_once(self):
         token = "xrnmoni_0a1b2c3d_" + "Q" * 43
-        out = self.install("--hub", "https://hub.example.net/xrnmoni", "--token", token,
+        hub = self.hub({token, "xrnmoni_99999999_" + "R" * 43})
+        out = self.install("--hub", hub, "--token", token,
                            "--device", 'Sam\'s "laptop" \u00e9')
+        self.assertIn("token accepted", out)
+        self.assertEqual(self.seen, [token])
         config = os.path.join(self.config_home, "xrnmoni", "agent.toml")
         with open(config, "rb") as f:
             cfg = tomllib.load(f)
         self.assertEqual((cfg["server_url"], cfg["token"], cfg["device"]),
-                         ("https://hub.example.net/xrnmoni", token, 'Sam\'s "laptop" \u00e9'))
+                         (hub, token, 'Sam\'s "laptop" \u00e9'))
         self.assertEqual(cfg["poll_interval"], 2.0)  # the rest of the example is kept
         self.assertEqual(self.calls()[-1], "systemctl --user restart xrnmoni-agent.service")
         self.assertIn(cfg["bridge_secret"], out)
@@ -113,6 +132,24 @@ class InstallTest(unittest.TestCase):
             again = tomllib.load(f)
         self.assertEqual(again["token"], "xrnmoni_99999999_" + "R" * 43)
         self.assertEqual((again["server_url"], again["bridge_secret"]), (cfg["server_url"], cfg["bridge_secret"]))
+
+    def test_a_token_the_hub_refuses_is_not_started(self):
+        hub = self.hub({"xrnmoni_right_" + "A" * 43})
+        out = self.install("--hub", hub, "--token", "xrnmoni_typo_" + "A" * 43, "--device", "sam-laptop",
+                           code=1)
+        self.assertIn("token refused", out)
+        self.assertNotIn("systemctl --user restart xrnmoni-agent.service", self.calls() if os.path.exists(self.log) else [])
+
+    def test_a_hub_that_cant_be_reached_is_said_but_installs(self):
+        import socket
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()                              # nothing listens there now
+        out = self.install("--hub", f"http://127.0.0.1:{port}/xrnmoni", "--token", "xrnmoni_" + "B" * 43,
+                           "--device", "sam-laptop")
+        self.assertIn("hub not reachable", out)
+        self.assertEqual(self.calls()[-1], "systemctl --user restart xrnmoni-agent.service")
 
     def test_an_unknown_option_changes_nothing(self):
         env = dict(os.environ, HOME=self.home, XDG_CONFIG_HOME=self.config_home,

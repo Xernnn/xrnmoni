@@ -173,5 +173,18 @@ class BannerTest(unittest.TestCase):
         self.assertEqual(agent.describe_backend(types.SimpleNamespace(NAME="win32")), "win32")
 
 
+class HyprFullscreenTest(unittest.TestCase):
+    def test_fullscreen_but_not_maximised(self):
+        self.assertTrue(pl.hypr_fullscreen({"fullscreen": 2, "fullscreenClient": 2}))
+        self.assertTrue(pl.hypr_fullscreen({"fullscreen": 3}))
+        self.assertFalse(pl.hypr_fullscreen({"fullscreen": 1}))     # maximised
+        self.assertFalse(pl.hypr_fullscreen({"fullscreen": 0}))
+        self.assertTrue(pl.hypr_fullscreen({"fullscreen": True, "fullscreenMode": 0}))   # < 0.42
+        self.assertFalse(pl.hypr_fullscreen({"fullscreen": True, "fullscreenMode": 1}))
+        self.assertFalse(pl.hypr_fullscreen({"fullscreen": False}))
+        self.assertFalse(pl.hypr_fullscreen({}))
+        self.assertFalse(pl.hypr_fullscreen([]))
+
+
 if __name__ == "__main__":
     unittest.main()
