@@ -457,6 +457,7 @@ def _interrupt_main(reason):
         _thread.interrupt_main()
 
 
+ENDSESSION_CLOSEAPP = 0x00000001
 _power = {"suspend": None, "resume": None, "display_off": None, "display_on": None}
 
 
@@ -527,7 +528,9 @@ class _SessionEnd:
             return 1      # yes, the session may end; WM_ENDSESSION follows if it does
         if msg == WM_ENDSESSION:
             if wparam:    # it is ending: once we return, Windows may end the process
-                self._stop("session end")
+                # ENDSESSION_CLOSEAPP: not the session, Restart Manager closing this program
+                # (an installer replacing files it holds); it is a stop, and a gap follows
+                self._stop("close app" if lparam & ENDSESSION_CLOSEAPP else "session end")
                 self.exited.wait(self.wait)
             return 0
         if msg == WM_CLOSE:   # taskkill /pid (without /f), windows/stop.ps1
