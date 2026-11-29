@@ -394,12 +394,16 @@ class TrackerTest {
 
     @Test fun aCursorAheadOfTheClockAfterAnUnseenChangeReadsAgainFromNow() {
         val one = tracker.run(state(at(9, 59)), listOf(Usage(at(10, 0), ACTIVITY_RESUMED, "com.example.chat")), at(9, 59), at(10, 1, 30))
-        // Set back an hour in a boot xrnmoni didn't see.
-        val step = tracker.clock(one.state.copy(boot = "count 5", wall = at(10, 1, 30), elapsed = 1_000), at(9, 2), elapsed = 60_000, boot = "count 6")
+        // Set back an hour in a boot xrnmoni didn't see, and the hub couldn't be asked.
+        val clock = tracker.clock(one.state.copy(boot = "count 5", wall = at(10, 1, 30), elapsed = 1_000), at(9, 2), elapsed = 60_000, boot = "count 6")
+        val step = tracker.rebase(clock.state, skew = null, wall = at(9, 2), boot = "count 6")
         assertEquals(listOf(listOf("app", "Chat", secs(at(10, 1)), secs(at(10, 1, 30)))), shape(step.events.filter { it.type == "app" }))
         assertEquals(listOf("-1h"), step.events.filter { it.type == "clock" }.map { it.title })
         assertEquals(at(9, 2), step.state.cursor)
         assertNull(step.state.open)
+        // The clock went back at least that far: the offset says so, until the hub can say better.
+        assertEquals(at(9, 2) - at(10, 1, 30), step.state.offset)
+        assertEquals("count 6", step.state.anchored)
         val next = tracker.run(step.state, listOf(Usage(at(9, 2, 10), ACTIVITY_RESUMED, "com.example.maps")), at(9, 2), at(9, 3))
         assertEquals("com.example.maps", next.state.open?.pkg)
     }
