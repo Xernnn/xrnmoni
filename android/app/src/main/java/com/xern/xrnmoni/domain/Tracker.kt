@@ -277,8 +277,13 @@ class Tracker(
         /** A clock that moves this much against the time since boot was set by a person; less is network time. */
         const val CLOCK_SLACK_MS = 60_000L
 
-        /** The hub's clock is believed over [TrackState.offset] once they disagree by more than this. */
-        const val ANCHOR_SLACK_MS = 5 * 60_000L
+        /**
+         * The hub's clock is believed over [TrackState.offset] once they disagree by more than this: its
+         * Date is to the second and late by at most the post's 45 s of timeouts, so more is the offset
+         * being wrong (network time putting right a clock that was minutes out looks like a person
+         * setting it).
+         */
+        const val ANCHOR_SLACK_MS = 90_000L
 
         /**
          * The hub's clock says the phone's is [skew] ms ahead. Far from [TrackState.offset] (a change no
