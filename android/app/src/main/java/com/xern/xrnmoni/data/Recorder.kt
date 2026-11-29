@@ -1,14 +1,9 @@
 package com.xern.xrnmoni.data
 
-import android.app.ActivityManager
-import android.app.NotificationManager
 import android.content.Context
 import android.os.Build
-import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
-import androidx.core.app.NotificationManagerCompat
-import com.xern.xrnmoni.MoniApp
 import com.xern.xrnmoni.domain.Tracker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -124,15 +119,8 @@ class Recorder(
     private fun health(usageAllowed: Boolean): Map<String, String> {
         val parts = linkedMapOf<String, String>()
         parts["usage access"] = if (usageAllowed) "ok" else "off"
-        // The app's notifications, and its Recording channel on its own: either off hides that it records.
-        val channel = context.getSystemService(NotificationManager::class.java)?.getNotificationChannel(MoniApp.CHANNEL)
-        val shown = NotificationManagerCompat.from(context).areNotificationsEnabled() &&
-            channel?.importance != NotificationManager.IMPORTANCE_NONE
-        parts["notifications"] = if (shown) "ok" else "off"
-        val power = context.getSystemService(PowerManager::class.java)
-        val activity = context.getSystemService(ActivityManager::class.java)
-        val free = power?.isIgnoringBatteryOptimizations(context.packageName) == true && activity?.isBackgroundRestricted != true
-        parts["battery"] = if (free) "ok" else "restricted"
+        parts["notifications"] = if (Checks.notifications(context)) "ok" else "off"
+        parts["battery"] = if (Checks.battery(context)) "ok" else "restricted"
         // Only where the phone says (Xiaomi's HyperOS and MIUI); elsewhere it isn't sent at all.
         OemAutostart.enabled(context)?.let { parts["autostart"] = if (it) "ok" else "off" }
         return parts
