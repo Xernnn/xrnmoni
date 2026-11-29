@@ -178,6 +178,12 @@ class TokenCheckTest(unittest.TestCase):
         self.assertLess(check, text.index("Register-XrnTask $XrnAgentTask"))
         self.assertRegex(text[check:check + 300], r"if \(\$check -eq 'refused'\) \{ Fail ")
 
+    def test_status_shows_how_the_hub_last_answered_the_agent_itself(self):
+        text = read("status.ps1")
+        self.assertIn("Join-Path $XrnHome 'hub-state.json'", text)
+        self.assertIn("ConvertFrom-Json", text)
+        self.assertIn("FromUnixTimeSeconds", text)
+
     def test_status_checks_the_token_not_only_healthz(self):
         text = read("status.ps1")
         self.assertIn("Test-XrnToken $hub (Read-XrnConfigValue 'token')", text)
