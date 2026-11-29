@@ -99,12 +99,14 @@ class Tracker(
     /**
      * Checks the phone's clock before a run: [wall] is System.currentTimeMillis, [elapsed]
      * SystemClock.elapsedRealtime, [boot] names this boot. Within one boot the two move together,
-     * so a difference of more than [CLOCK_SLACK_MS] since the last run is the clock being set (a
-     * child moving it on a day for a game, and back). Android's usage history moves with the clock
-     * (UsageStatsService shifts the days it has kept by the change), so the state moves by the same
+     * so a difference since the last run is the clock being set. Android's usage history moves with
+     * the clock once it moves more than [SHIFT_SLACK_MS] (UsageStatsService shifts the days it has
+     * kept by the change, as network time stepping it does too), so the state moves by the same
      * amount: nothing is read twice or skipped, and what was in front isn't stretched over the jump.
-     * [TrackState.offset] adds up the changes and is taken off every time sent, so the hub gets the
-     * times as they happened. Each change goes as a `clock` point titled with it ("+2d 3h", "-45m").
+     * A change of more than [CLOCK_SLACK_MS] is a person setting it (a child moving it on a day for
+     * a game, and back): [TrackState.offset] adds those up and is taken off every time sent, so the
+     * hub gets the times as they happened, and each goes as a `clock` point titled with it ("+2d 3h",
+     * "-45m"). A smaller one is network time putting the clock right, which the offset leaves alone.
      *
      * A cursor ahead of the clock that no change explains (set back while xrnmoni didn't run in that
      * boot) would read nothing until the clock caught up: reading starts again from now instead.
@@ -116,14 +118,12 @@ class Tracker(
         val lastElapsed = s.elapsed
         if (s.boot == boot && lastWall != null && lastElapsed != null && elapsed >= lastElapsed) {
             val jump = (wall - lastWall) - (elapsed - lastElapsed)
-            if (abs(jump) > CLOCK_SLACK_MS) {
-                s = s.copy(
-                    cursor = s.cursor + jump,
-                    alive = s.alive + jump,
-                    open = s.open?.let { it.copy(start = it.start + jump, sent = it.sent + jump) },
-                    offset = s.offset + jump,
-                )
-                out += clockPoint(jump, wall - s.offset, boot, lastElapsed)
+            if (abs(jump) > SHIFT_SLACK_MS) {
+                s = shift(s, jump)
+                if (abs(jump) > CLOCK_SLACK_MS) {
+                    s = s.copy(offset = s.offset + jump)
+                    out += clockPoint(jump, wall - s.offset, boot, lastElapsed)
+                }
             }
         }
         if (s.cursor > wall + CLOCK_SLACK_MS) {
@@ -134,7 +134,14 @@ class Tracker(
         return Step(s.copy(boot = boot, wall = wall, elapsed = elapsed), out)
     }
 
-    private fun clockPoint(jump: Long, at: Long, boot: String, key: Long) = Event(
+    /** [s] with its times in the phone's clock moved by [by] ms, as Android moves the history. */
+    private fun shift(s: TrackState, by: Long) = s.copy(
+        cursor = s.cursor + by,
+        alive = s.alive + by,
+        open = s.open?.let { it.copy(start = it.start + by, sent = it.sent + by) },
+    )
+
+    private fun clockPoint(jump: Long, at: Long, boot: String, key: Any) = Event(
         id = Ids.derived("android", install, "clock", boot, key),
         type = "clock",
         title = jumpLabel(jump),
@@ -264,7 +271,10 @@ class Tracker(
          */
         val SCREEN_OFF_ROUNDS_MS = longArrayOf(5_000, 67_000)
 
-        /** A clock that moves this much against the time since boot was set; less is drift and network time. */
+        /** A change of the clock this big moves Android's usage history (UsageStatsService's TIME_CHANGE_THRESHOLD_MILLIS). */
+        const val SHIFT_SLACK_MS = 2_000L
+
+        /** A clock that moves this much against the time since boot was set by a person; less is network time. */
         const val CLOCK_SLACK_MS = 60_000L
 
         /** The hub's clock is believed over [TrackState.offset] once they disagree by more than this. */
