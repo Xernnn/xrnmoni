@@ -87,8 +87,9 @@ class Sender(
         private set
 
     /**
-     * How far this phone's clock is ahead of the hub's (ms), from the Date of the last answer that
-     * took a batch; null before one. It finds a clock that was set where no run could see it.
+     * How far this phone's clock is ahead of the hub's (ms), from the Date of the last answer from
+     * the hub itself: one that took a batch, or refused the token; null before one. It finds a clock
+     * that was set where no run could see it.
      */
     var skewMs: Long? = null
         private set
@@ -114,8 +115,9 @@ class Sender(
                     (if (status < 400) c.inputStream else c.errorStream)?.use { it.readBytes().decodeToString() }
                 }.getOrNull().orEmpty()
                 answer(status, text, c.getHeaderField("Retry-After")).also {
-                    // The hub's Date is to the second; half a second is its middle.
-                    if (it is Post.Ok && c.date > 0) skewMs = clock() - (c.date + 500)
+                    // The hub's Date is to the second; half a second is its middle. A refused token
+                    // is the hub answering too, and its clock is as good.
+                    if ((it is Post.Ok || it == Post.Unauthorized) && c.date > 0) skewMs = clock() - (c.date + 500)
                 }
             } finally {
                 c.disconnect()

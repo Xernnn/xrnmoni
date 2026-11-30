@@ -101,6 +101,17 @@ class SenderTest {
         assertNull(other.skewMs)
     }
 
+    @Test fun aRefusedTokensAnswerSaysHowFarThePhonesClockIsOffToo() {
+        val ahead = 3 * 3_600_000L
+        reply = { it, _ -> it.answer(401, "bad or missing token") }
+        outbox.add(listOf(event(1)))
+        val sender = Sender(hub, token, "Phone 7", outbox, clock = { System.currentTimeMillis() + ahead })
+        assertEquals(Sent.Stopped, sender.sendOnce())
+        val skew = sender.skewMs
+        assertTrue("skew $skew", skew != null && skew in ahead - 5_000..ahead + 5_000)
+        assertEquals(1, outbox.size)
+    }
+
     @Test fun anEmptyBatchIsTheTokenCheck() {
         reply = { it, body ->
             if (it.requestHeaders.getFirst("Authorization") == "Bearer $token") {
