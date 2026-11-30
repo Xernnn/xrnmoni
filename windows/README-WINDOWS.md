@@ -13,9 +13,9 @@ main [README](../README.md)).
 
 ## 1. Before you start
 
-- **A device token for this PC.** On the hub:
-  `python3 server/xrnmoni.py token add den-pc --data <hub data folder>` prints one.
-  It belongs to that device name, so use the same name below.
+- **A device token for this PC.** On the dashboard: **Devices**, type a name (`den-pc`),
+  **Add**, **Copy** (or on the hub: `python3 server/xrnmoni.py token add den-pc --data
+  <hub data folder>`). The PC takes that name on the dashboard.
 - **The hub's address**, with its path if it has one: `https://hub.example.net/xrnmoni`.
 - **The files**, any of:
   - the **Windows** download on the hub's Get page (`<hub>/get`, opened with the device
@@ -39,13 +39,19 @@ Sign in to Windows **as the person whose activity is recorded**, then double-cli
 powershell -ExecutionPolicy Bypass -File windows\install.ps1
 ```
 
-It asks for the hub's address, the device token (not shown while you type or paste it)
-and the PC's name, then:
+Double-click it in the account it should record; never **Run as administrator** (it
+refuses, as the agent would then run for the administrator). It asks for the hub's address,
+then the device token, and checks the token with the hub before it changes anything: a
+refused token or an address that isn't the hub stops it with nothing installed (or, on an
+update, nothing changed), so running it again asks again. The PC takes the name the token
+was made for. Then it:
 
 1. finds Python, or installs Python 3.13 for this user with winget (not with `-UseExe`);
 2. copies the agent to `%LOCALAPPDATA%\xrnmoni\app` with a venv beside it (or the exe to
    `...\xrnmoni\bin`), and the extension to `...\xrnmoni\extension`;
 3. writes `%APPDATA%\xrnmoni\config.toml`, with a new secret for the browser extension;
+   the token and the secret are sealed with DPAPI for this account (`dpapi:...`), so they
+   don't show in a text editor;
 4. registers the scheduled task **xrnmoni agent**: at this user's logon, as this user,
    only while they are signed in, not elevated, `pythonw.exe` (or the exe) so there is no
    window, no time limit, kept running on battery, and started again within 5 minutes if
@@ -55,13 +61,14 @@ and the PC's name, then:
 Every question can be answered on the command line instead, for example:
 
 ```powershell
-.\windows\install.ps1 -HubUrl https://hub.example.net/xrnmoni -DeviceToken xrnmoni_... -DeviceName den-pc
+.\windows\install.ps1 -HubUrl https://hub.example.net/xrnmoni -DeviceToken xrnmoni_...
 ```
 
 | Option | What it does |
 |---|---|
-| `-HubUrl`, `-DeviceToken`, `-DeviceName` | the answers to the three questions |
-| `-Reconfigure` | ask all three again (otherwise a second run keeps the settings) |
+| `-HubUrl`, `-DeviceToken` | the answers to the two questions |
+| `-DeviceName` | the PC's name, only for a hub older than 1.2.2 (newer ones name it from the token) |
+| `-Reconfigure` | ask again (otherwise a second run keeps the settings) |
 | `-BridgeOrigin <origin>` | let one more browser's extension post (see 3) |
 | `-UseExe`, `-ExePath <exe>` | install `xrnmoni-agent.exe` instead of Python and a venv |
 | `-Python <python.exe>` | use this Python |
@@ -69,7 +76,7 @@ Every question can be answered on the command line instead, for example:
 | `-WithHub`, `-HubBind`, `-HubPort`, `-HubArgs` | also run a hub on this PC (see 8) |
 
 Several people use the PC? Run the installer once while signed in as each of them; each
-gets their own task, config and device name.
+gets their own task, config and device token.
 
 The exe isn't signed, so SmartScreen may say "Windows protected your PC" when you first
 run a script from a downloaded folder: **More info**, **Run anyway**. If antivirus
@@ -120,11 +127,14 @@ every Firefox profile) into `windows\install.bat -BridgeOrigin moz-extension://.
 
 A private window is where xrnmoni records only "Private" and its time. On a child's PC you can
 close them in Chrome, Chromium, Edge, Brave and Firefox at once, for every account, as machine
-policy that a standard (not administrator) account can't change. In an **administrator**
-PowerShell:
+policy that a standard (not administrator) account can't change. Double-click
+`windows\admin\private-windows.bat` (the installer also puts it in
+`%LOCALAPPDATA%\xrnmoni\app\windows\admin\`), in any account, and type the administrator's
+password when Windows asks; it runs `private-windows.ps1` as administrator and shows the
+result. From an administrator PowerShell instead:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File windows\admin\private-windows.ps1
+powershell -ExecutionPolicy Bypass -File <folder>\windows\admin\private-windows.ps1
 ```
 
 It turns off Chrome's and Chromium's Incognito, Edge's InPrivate, Brave's private and Tor
@@ -190,7 +200,8 @@ Secure then). `-HubArgs` passes more of the hub's options, such as `'--viewer sa
 ## 9. If something is wrong
 
 Run `windows\status.bat` first. It shows the task, the processes, the settings, whether
-the hub answers, whether the extension's port is open, and the end of the log.
+the hub takes the token (**token**), how the hub last answered the agent itself (**agent
+posts**), whether the extension's port is open, and the end of the log.
 
 **It isn't running**
 
@@ -208,13 +219,12 @@ the hub answers, whether the extension's port is open, and the end of the log.
 
 **The hub isn't reached**
 
-- *status says "hub answers: no"*: open `<hub address>/healthz` in a browser on this PC;
+- *status's **token** line says "hub not reachable"*: open `<hub address>/healthz` in a browser on this PC;
   it should show `{"ok":true}`. If not, the address (with its path) is wrong, or the PC
   can't reach the hub (VPN, firewall, the hub is down). Fix the address with
   `install.bat -Reconfigure`.
-- *`agent.log` shows 401 or 403 from the server*: the token is wrong, revoked, or was made
-  for another device name. Make a new one on the hub and run
-  `install.bat -DeviceToken <token> -DeviceName <the name it was made for>`.
+- *status's **token** line says "token refused", or `agent.log` shows 401 or 403*: the token is wrong or
+  revoked. Make a new one on the dashboard (**Devices**) and run `install.bat -Reconfigure`.
 - *`agent.log` shows certificate (SSL) errors while the browser opens the hub fine*: an
   antivirus that inspects HTTPS is in the way; turn its HTTPS scanning off for
   `pythonw.exe` / `xrnmoni-agent.exe`.

@@ -55,26 +55,37 @@ files (`server/put-downloads.sh FILE...`).
 1. On your own device, sign in to the dashboard: **Devices**, type a name (`sam-laptop`),
    **Add**, **Copy** the token. It is shown once.
 2. On the child's device, open `<hub>/get`, paste the token, **Show**. The page lists each
-   download with its SHA-256, and the **Hub** address to paste below. Your password is
-   never typed there.
+   download with its SHA-256, and shows the **Hub** address and the **Token**, each with a
+   **Copy** button, to paste into the installer. Your password is never typed there.
 
 **Windows laptop** (signed in as the child)
 
-3. Download **Windows**, unzip it, double-click `windows\install.bat`, and answer with the
-   hub address, the token and the device name. SmartScreen: **More info**, **Run anyway**.
-   It says **token accepted by the hub**; a token the hub refuses stops the install there.
-4. Edge or Chrome: `edge://extensions`, **Developer mode**, **Load unpacked**,
-   `%LOCALAPPDATA%\xrnmoni\extension`; **Details**: **Allow in InPrivate**; **Extension
-   options**: paste the secret the installer printed, **Save**.
+3. Download **Windows**, unzip it, **double-click** `windows\install.bat` (never **Run as
+   administrator**: it refuses, since it must install into the child's account), and paste
+   the hub address, then the token. The device takes the name you gave it on the dashboard.
+   SmartScreen: **More info**, **Run anyway** (on Windows 11 with Smart App Control on,
+   unsigned programs can't run at all; turn it off in Windows Security, App & browser control).
+   It says **token accepted by the hub**. A refused token or a wrong address stops the
+   install with nothing installed, so the next double-click asks again.
+4. The browser: Edge `edge://extensions` (Chrome `chrome://extensions`), **Developer mode**,
+   **Load unpacked**, `%LOCALAPPDATA%\xrnmoni\extension`; **Details**: **Allow in InPrivate**
+   (Chrome: **Allow in Incognito**); **Extension options**: paste the secret the installer
+   printed, **Save**. Pin it (the puzzle-piece menu) so its button shows. At each start the
+   browser may offer to **Turn off** extensions in developer mode: show the child to close
+   that with **×**; turning it off shows on the dashboard as **Extension · no posts**.
 5. Within a minute the device shows on the dashboard; the extension's **Last post** says
    `200 · hub ok`. `windows\status.bat` checks it all again later: the token, and how the
    hub last answered the agent itself (**agent posts**).
-6. To close private windows: sign in as an administrator, open PowerShell with **Run as
-   administrator**, and run `powershell -ExecutionPolicy Bypass -File windows\admin\private-windows.ps1`
-   (Chrome, Edge, Brave and Firefox; `-Undo` reverses it). The child's own account should be
-   a standard one. Opera and Vivaldi have no such switch and install without an administrator.
-7. Keep the laptop to the child's account and your administrator account: the agent records
-   only the account it was installed in, so time in any other account shows as **No data**.
+6. To close private windows: double-click `windows\admin\private-windows.bat` (also in
+   `%LOCALAPPDATA%\xrnmoni\app\windows\admin\`) and type your administrator password when
+   Windows asks. It covers Chrome, Edge, Brave and Firefox (`private-windows.bat -Undo`
+   reverses it); the browsers then say they are "managed by your organization". The child's
+   own account should be a standard one. Opera and Vivaldi have no such switch and install
+   without an administrator.
+7. Keep the laptop to two accounts: the child's, and your administrator account with a
+   password the child doesn't know. The agent records only the account it was installed in:
+   time after the child signs out shows as **Not recording · signed out**, and **Switch user**
+   to another account shows as **Locked**.
 
 **Linux laptop** (signed in as the child)
 
@@ -111,11 +122,14 @@ it sent is deleted. The same **Remove**, then uninstalling, stops monitoring a d
 **Not recording** (the agent was ended, stopped or paused while the device was on), **No data**
 (time nothing was heard and the device hadn't said it was going off), **Not heard from since**
 (a laptop silent for 10 minutes, a phone for 45, that didn't say it was going to sleep or off;
-a laptop says so just before it sleeps, and a phone's screen-off is its sleep; a gap with a
-boot in it was the device off up to the boot),
+a laptop says so just before it sleeps or its screen goes off, and takes it back the moment
+it wakes; a phone's screen-off is its sleep, unless its Usage access is off; a shutdown
+explains the quiet after it, a sign-out doesn't; a gap with a boot in it was the device off
+up to the boot),
 the problems a device reports (**Extension · no posts**, **Browser bridge · port busy**, **Usage access · off**,
-**Notifications · off**, **Battery · restricted**, **Autostart · off**), and **Clock** when a
-device's clock was changed. On top, **Hub not answering since** when the page can't reach the hub.
+**Notifications · off**, **Battery · restricted**, **Autostart · off**, and **Clock · ahead**
+when a device's clock runs ahead so far that the hub refuses what it sends), and **Clock**
+with each change of a device's clock that day. On top, **Hub not answering since** when the page can't reach the hub.
 
 ### Let another parent watch too
 
@@ -249,9 +263,16 @@ that). The screenshots in this README come from it. Delete the folder afterwards
 Days are the viewer's own: the page sends its local midnights. Time counts as active
 when an app or page is in front and the device isn't idle, locked or asleep, so a page
 left open while nobody is there doesn't count; a video playing with sound, a fullscreen
-window or a game controller in use counts as somebody there. An idle, locked or asleep
-stretch that reaches the hub more than 10 minutes after the app time it overlaps doesn't
-take that time away.
+window or a game controller in use counts as somebody there.
+
+What came first stands, so a program posting made-up events with the device's token can't
+rewrite what was already shown:
+- an idle, locked or asleep stretch never takes away app or page time that reached the hub
+  before it, nor any time after its own arrival (a genuine idle minute the agent dates back
+  then stays active: under a minute a day);
+- where app or page stretches overlap, the one that arrived first wins;
+- nothing is drawn or counted more than 3 minutes past when it reached the hub;
+- a sleep, shutdown or boot sent after what followed it doesn't explain the gap before it.
 
 ![The Week view coloured by category: a stacked column per day, the same figures as a table, and the week's apps, sites and categories](docs/screenshots/week.png)
 
@@ -284,10 +305,13 @@ each with a field to give it one.*
   websites you visit nor other extensions can feed it made-up activity. It checks every
   field and answers 400 to anything malformed. Page addresses are kept without their
   `?query` and `#fragment` unless `keep_url_query = true`.
-- The agent runs as the person using the machine, so its config (the device token and
-  `bridge_secret`) is theirs to read, and a program they run could post made-up activity
-  for that device. It can't read anything, post as another device, or erase time the hub
-  already showed. On the phone the token is sealed in the Android Keystore.
+- The agent runs as the person using the machine. On Windows its device token and
+  `bridge_secret` are sealed with DPAPI for that account (`dpapi:` in `config.toml`), so they
+  can't be read in Notepad; a program the person writes and runs in their own account could
+  still unseal them and post made-up activity for that device. It can't read anything, post
+  as another device, or rewrite what was already shown (see the dashboard's rules), but it
+  can add made-up app time where nothing was recorded, such as over a stretch the agent was
+  stopped. On the phone the token is sealed in the Android Keystore.
 - There is no stealth mode: the agent is an ordinary process or service, listed by the
   system like any other, and the extension shows in the browser's extension list.
 
@@ -502,8 +526,15 @@ uninstall; and the `xrnmoni-agent.exe` build, installed with `-UseExe` and kept 
 - Agents before 1.2 don't say they are going to sleep, so their nights show as Not heard
   from and No data: install the newest on every device.
 - Opera's and Vivaldi's private windows can't be turned off by policy.
-- A program run on a monitored desktop can read the agent's token and post made-up
-  activity for that device (see Security).
+- A program written for it and run in the child's account can unseal the agent's token and
+  add made-up app time where nothing was recorded (see Security). A forged "going to sleep"
+  followed by stopping the agent looks like a real sleep until the agent runs again; it then
+  shows as Not recording.
+- A device whose clock runs more than 3 minutes ahead shows nothing live; **Clock · ahead**
+  says why. Desktops keep their clock by the internet, and the phone corrects itself by the
+  hub's.
+- On a Modern Standby laptop whose System log can't be read, an End task followed by sleep
+  shows at most 10 minutes as Not recording and the rest as No data until the agent runs.
 
 ---
 
@@ -521,8 +552,9 @@ that the agent gives it, and intervals are at most 60 s long:
 | `sleep`    | machine asleep (or, before 1.2, the agent not running) |                     |
 | `stopped`  | the machine on, the agent not recording    | app (`agent`), title: `ended`, `stopped` or `paused` |
 | `boot`     | machine boot time (a point: no end)        |                                 |
-| `shutdown` | agent stopping (a point)                   | title: `system` or `stopped`    |
-| `status`   | how one part is (a point)                  | app: the part, title: `ok` or the problem |
+| `wake`     | the screen came on or the machine woke (a point) |                           |
+| `shutdown` | agent stopping (a point)                   | title: `system` (the machine shutting down), `logoff` (signing out) or `stopped` (by hand) |
+| `status`   | how one part is (a point)                  | app: the part, title: `ok` or the problem; part `clock` (`ahead`) is set by the hub |
 | `clock`    | the device's clock was changed (a point)   | title: the change, e.g. `+2d 3h` |
 
 Each has `ts_start` and `ts_end` (epoch seconds). The first agent's `browser` and
@@ -559,7 +591,10 @@ covers. The hub keeps each device's newest `status` per part (`statuses` table) 
 - Up to 10,000 events and 8 MB per post; `Content-Encoding: gzip` is accepted.
 - `version` (optional, up to 40 characters) is the agent's; the Devices page shows it.
 - A post with `"events": []` checks a token: `200` for one the hub takes, `401` for a
-  wrong or revoked one. The installers and the phone's Save use it.
+  wrong or revoked one. The installers and the phone's Save use it. Every `200` names the
+  device the token posts as (`"device"`), which the installers use as the PC's name.
+- Events refused for their time (more than 10 minutes ahead, or longer than an hour) set
+  the device's `clock` status to `ahead` until a post is taken cleanly.
 
 A well-formed batch is answered `200` even if some events in it fail their check:
 

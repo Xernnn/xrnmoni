@@ -6,7 +6,10 @@
 # administrator) account can't change; chrome://policy, edge://policy and Firefox's
 # about:policies list them.
 #
-# Run it once, as an administrator (right-click PowerShell, Run as administrator):
+# Run it once, as an administrator: double-click private-windows.bat beside it, in any account
+# (the child's too), and Windows asks for an administrator's password; the .bat then shows how
+# each browser is set. install.bat copies this folder to %LOCALAPPDATA%\xrnmoni\app\windows\admin,
+# so it is there later too. Or, in a PowerShell opened with Run as administrator:
 #
 #   powershell -ExecutionPolicy Bypass -File windows\admin\private-windows.ps1
 #   powershell -ExecutionPolicy Bypass -File windows\admin\private-windows.ps1 -Undo
@@ -51,7 +54,7 @@ if ($Status) {
 $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $admin) {
-    Write-Host 'Run this in an administrator PowerShell: these are machine policies.' -ForegroundColor Red
+    Write-Host 'Double-click private-windows.bat, or run this in an administrator PowerShell: these are machine policies.' -ForegroundColor Red
     exit 1
 }
 

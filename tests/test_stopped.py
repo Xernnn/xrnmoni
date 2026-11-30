@@ -102,8 +102,23 @@ class RecoverTest(unittest.TestCase):
         self.assertEqual({g[3] for g in got}, {"stopped"})
         self.assertEqual((got[0][1], got[-1][2]), (0, 300))
 
-    def test_a_logoff_is_no_gap(self):
+    def test_a_shutdown_is_no_gap(self):
         self.assertEqual(self.got(self.saved(clean="system", open=None)), [])
+
+    def test_a_sign_out_and_back_in_in_the_same_boot_is_signed_out(self):
+        # A logoff left no gap at all, like a shutdown, so a child could disable the logon
+        # task, sign out and back in, and the time until the agent ran again showed nothing.
+        got = self.got(self.saved(clean="logoff", open=None))
+        self.assertEqual({g[0] for g in got}, {"stopped"})
+        self.assertEqual({g[3] for g in got}, {"signed out"})
+        self.assertEqual((got[0][1], got[-1][2]), (0, 300))
+        self.assertEqual(self.got(self.saved(clean="logoff", open=None), boot_id="another"), [])
+
+    def test_the_stop_reason_passes_a_logoff_on(self):
+        import types
+        for why in ("system", "logoff", "stopped"):
+            self.assertEqual(agent.stop_reason(types.SimpleNamespace(stop_reason=lambda s, w=why: w), 15), why)
+        self.assertEqual(agent.stop_reason(types.SimpleNamespace(stop_reason=lambda s: "odd"), 15), "stopped")
 
     def test_another_boot_is_no_gap_but_a_crash_still_gets_its_minute_back(self):
         self.assertEqual(self.got(self.saved(), boot_id="another-boot"),
@@ -155,9 +170,16 @@ class OvernightTest(RecoverTest):
         got = self.events(self.saved(clean="stopped", open=None, awake=5000.0), awake=5030.0)
         self.assertEqual(self.joined(self.spans(got, "stopped")), (0, 30))
         self.assertEqual(self.joined(self.spans(got, "sleep")), (30, self.NIGHT))
-        # a real logoff before it is still no gap at all
+        # a real shutdown before it is still no gap at all
         self.assertEqual(self.events(self.saved(clean="system", open=None, awake=5000.0),
                                      awake=5030.0), [])
+
+    def test_a_night_signed_out_is_signed_out_only_while_the_machine_was_awake(self):
+        # signed out at 21:00, the sign-in screen up 15 minutes before the machine slept
+        got = self.events(self.saved(clean="logoff", open=None, awake=5000.0), awake=5900.0)
+        self.assertEqual(self.joined(self.spans(got, "stopped")), (0, 900))
+        self.assertEqual({t for k, _, _, t in got if k == "stopped"}, {"signed out"})
+        self.assertEqual(self.joined(self.spans(got, "sleep")), (900, self.NIGHT))
 
     def test_awake_all_along_is_ended_all_along(self):
         got = self.events(self.saved(awake=5000.0), now=T0 + 3600, awake=5000.0 + 3600)
@@ -187,6 +209,75 @@ class OvernightTest(RecoverTest):
     def test_a_state_saved_by_1_2_0_has_no_awake_clock(self):
         got = self.events(self.saved(), awake=5120.0)     # saved without "awake"
         self.assertEqual(self.joined(self.spans(got, "stopped")), (0, agent.ENDED_UNKNOWN_S))
+
+
+class AnotherBootTest(unittest.TestCase):
+    """End task, hours of use, then a real shutdown: the next start is in another boot. It sent
+    nothing for the gap, and the hub takes a boot inside a gap as the device off up to that boot,
+    so the hours the agent was ended (with its task turned off) showed nothing the next morning.
+    Now Windows' System log says when that boot shut down, and the awake part until then is
+    "ended"; with no shutdown in the log (power lost) or no log, nothing, as before."""
+
+    BOOT_AT = T0 + 9 * 3600          # this boot began at 06:00 next morning, say
+    NOW = BOOT_AT + 90               # and the agent started at the sign-in
+
+    def saved(self, **kw):
+        return dict({"wall": T0, "boot_id": None, "boot_at": T0 - 3600, "open": None,
+                     "clean": None, "awake": 4000.0}, **kw)
+
+    def events(self, saved, shutdowns=None, sleeps=lambda start, end: []):
+        return [(e["type"], e["ts_start"] - T0, e["ts_end"] - T0, e.get("title"))
+                for e in agent.recover(saved, self.NOW, None, self.BOOT_AT, 12, awake=50.0,
+                                       sleeps=sleeps, shutdowns=shutdowns)]
+
+    def stopped(self, got):
+        return sum(b - a for k, a, b, _ in got if k == "stopped")
+
+    def test_hours_of_use_then_a_clean_shutdown_are_ended_up_to_the_shutdown(self):
+        asked = []
+
+        def shutdowns(start, end):
+            asked.append((start - T0, end - T0))
+            return T0 + 7200
+
+        got = self.events(self.saved(), shutdowns)
+        self.assertEqual(asked, [(0, self.BOOT_AT - T0)])     # from the last tick to this boot
+        self.assertEqual(self.stopped(got), 7200)
+        self.assertEqual({t for k, _, _, t in got if k == "stopped"}, {"ended"})
+        self.assertEqual(max(b for _, _, b, _ in got), 7200)  # nothing after the shutdown
+
+    def test_a_shutdown_right_after_the_kill_is_only_those_minutes(self):
+        got = self.events(self.saved(), lambda start, end: T0 + 90)
+        self.assertEqual(self.stopped(got), 90)
+
+    def test_power_lost_or_no_log_is_nothing_as_before(self):
+        for shutdowns in (lambda start, end: None, lambda start, end: 1 / 0, None):
+            with self.subTest(shutdowns=shutdowns):
+                self.assertEqual(self.events(self.saved(), shutdowns), [])
+
+    def test_a_shutdown_the_agent_was_told_of_is_nothing_and_isnt_looked_for(self):
+        asked = []
+        got = self.events(self.saved(clean="system"),
+                          lambda start, end: asked.append(1) or T0 + 7200)
+        self.assertEqual((got, asked), ([], []))
+
+    def test_sleeps_before_the_shutdown_are_sleep(self):
+        got = self.events(self.saved(), lambda start, end: T0 + 7200,
+                          sleeps=lambda start, end: [(T0 + 1800, T0 + 5400)])
+        self.assertEqual(self.stopped(got), 3600)
+        sleep = [(a, b) for k, a, b, _ in got if k == "sleep"]
+        self.assertEqual((sleep[0][0], sleep[-1][1]), (1800, 5400))
+
+    def test_without_the_sleep_log_at_most_ten_minutes(self):
+        for sleeps in (None, lambda start, end: None):
+            got = self.events(self.saved(), lambda start, end: T0 + 7200, sleeps=sleeps)
+            self.assertEqual(self.stopped(got), agent.ENDED_UNKNOWN_S)
+
+    def test_stopped_by_hand_or_signed_out_before_it_says_so(self):
+        for clean, title in (("stopped", "stopped"), ("logoff", "signed out")):
+            got = self.events(self.saved(clean=clean), lambda start, end: T0 + 600)
+            self.assertEqual({t for k, _, _, t in got if k == "stopped"}, {title})
+            self.assertEqual(self.stopped(got), 600)
 
 
 class SleepLogTest(unittest.TestCase):
@@ -220,6 +311,45 @@ class SleepLogTest(unittest.TestCase):
         got = self.pw.parse_sleep_events(text, start, start + 7200)
         self.assertEqual([(a - start, b - start) for a, b in got], [(0, 1800)])
 
+    def test_modern_standby_that_hibernated_is_one_sleep_from_its_own_start(self):
+        # End task at 20:00, the laptop used until 22:00, then Modern Standby (506), which
+        # hibernated at 02:00 (42); woken at 07:00, Windows logs 107 for the hibernation and
+        # then 507 for the standby. Any end closed any begin, so 107 closed the standby and the
+        # 507 left over "closed" a sleep from the start of the window: the night and the two
+        # hours of use before it were all asleep, and End task sent nothing at all.
+        start = self.pw._utc("2026-11-29T20:00:00Z")
+        end = self.pw._utc("2026-11-30T07:00:00Z")
+        text = self.xml((506, "2026-11-29T22:00:00Z"), (42, "2026-11-30T02:00:00Z"),
+                        (107, "2026-11-30T06:59:50Z"), (507, "2026-11-30T06:59:55Z"))
+        got = self.pw.parse_sleep_events(text, start, end)
+        self.assertEqual([(a - start, b - start) for a, b in got], [(7200, 39595)])
+        gap = agent._gap(start, end, "ended", 12, slept=got)
+        self.assertEqual(sum(e["duration"] for e in gap if e["type"] == "stopped"), 7200)
+
+    def test_an_end_with_no_begin_closes_a_sleep_only_as_the_first_mark(self):
+        start = self.pw._utc("2026-11-29T10:00:00Z")
+        end = start + 6 * 3600
+        # a 507 whose 506 isn't in the log, after a sleep and a wake: it says nothing more
+        text = self.xml((42, "2026-11-29T11:00:00Z"), (107, "2026-11-29T12:00:00Z"),
+                        (507, "2026-11-29T13:00:00Z"))
+        got = self.pw.parse_sleep_events(text, start, end)
+        self.assertEqual([(a - start, b - start) for a, b in got], [(3600, 7200)])
+        # each begin has its own end: a 107 doesn't end Modern Standby, nor a 507 a sleep
+        text = self.xml((506, "2026-11-29T11:00:00Z"), (107, "2026-11-29T12:00:00Z"),
+                        (507, "2026-11-29T13:00:00Z"), (42, "2026-11-29T14:00:00Z"),
+                        (507, "2026-11-29T14:30:00Z"), (107, "2026-11-29T15:00:00Z"))
+        got = self.pw.parse_sleep_events(text, start, end)
+        self.assertEqual([(a - start, b - start) for a, b in got], [(3600, 10800), (14400, 18000)])
+
+    def test_the_boot_after_a_shutdown_is_not_in_this_log(self):
+        # 27 is Kernel-Boot's ("the boot type was ..."), not Kernel-Power's, so the query never
+        # returns it: a shutdown (109) is off until the window ends, the agent's start
+        self.assertNotIn(27, self.pw.SLEEP_ENDS)
+        start = self.pw._utc("2026-11-29T10:00:00Z")
+        text = self.xml((109, "2026-11-29T12:00:00Z"))
+        got = self.pw.parse_sleep_events(text, start, start + 4 * 3600)
+        self.assertEqual([(a - start, b - start) for a, b in got], [(7200, 14400)])
+
     def test_the_query_and_a_failing_wevtutil(self):
         import types
         calls = []
@@ -245,12 +375,99 @@ class SleepLogTest(unittest.TestCase):
         self.assertIsNone(self.pw.sleep_periods(1795000000.0, 1795036000.0, run=slow))
 
 
+class ShutdownLogTest(unittest.TestCase):
+    """When the previous boot shut down, from Windows' System log (wevtutil's XML)."""
+
+    def setUp(self):
+        sys.path.insert(0, AGENT)
+        import platform_win
+        self.pw = platform_win
+        self.start = platform_win._utc("2026-11-29T18:00:00Z")
+        self.end = platform_win._utc("2026-11-30T06:00:00Z")
+
+    def xml(self, *events):
+        ns = "http://schemas.microsoft.com/win/2004/08/events/event"
+        return "".join(
+            f'<Event xmlns="{ns}"><System><Provider Name="{p}"/>'
+            f'<EventID>{i}</EventID><TimeCreated SystemTime="{t}"/></System></Event>'
+            for p, i, t in events)
+
+    def at(self, text):
+        got = self.pw.parse_shutdown(text, self.start, self.end)
+        return None if got is None else got - self.start
+
+    def test_a_clean_shutdown_ends_when_it_was_asked_for(self):
+        text = self.xml(("User32", 1074, "2026-11-29T20:00:00Z"),
+                        ("Microsoft-Windows-Kernel-Power", 109, "2026-11-29T20:00:20Z"),
+                        ("EventLog", 6006, "2026-11-29T20:00:25Z"),
+                        ("Microsoft-Windows-Kernel-General", 13, "2026-11-29T20:00:30.5Z"))
+        self.assertEqual(self.at(text), 7200)
+
+    def test_without_user32_the_first_of_the_others(self):
+        text = self.xml(("EventLog", 6006, "2026-11-29T20:00:25Z"),
+                        ("Microsoft-Windows-Kernel-General", 13, "2026-11-29T20:00:30Z"))
+        self.assertEqual(self.at(text), 7225)
+
+    def test_the_first_shutdown_after_the_kill_is_the_boots_end(self):
+        # the machine was then started again and shut down once more before this boot
+        text = self.xml(("EventLog", 6006, "2026-11-29T19:00:00Z"),
+                        ("EventLog", 6006, "2026-11-29T23:00:00Z"))
+        self.assertEqual(self.at(text), 3600)
+
+    def test_a_shutdown_asked_for_and_called_off_isnt_one(self):
+        # 1074 alone: an app or the user stopped it, or the power went before Windows went down
+        self.assertIsNone(self.at(self.xml(("User32", 1074, "2026-11-29T19:00:00Z"))))
+        text = self.xml(("User32", 1074, "2026-11-29T19:00:00Z"),
+                        ("User32", 1074, "2026-11-29T21:00:00Z"),
+                        ("EventLog", 6006, "2026-11-29T21:00:30Z"))
+        self.assertEqual(self.at(text), 3 * 3600)
+
+    def test_power_lost_other_providers_and_outside_the_window_are_nothing(self):
+        text = self.xml(("Microsoft-Windows-Kernel-Power", 41, "2026-11-30T05:59:00Z"),  # at boot
+                        ("Microsoft-Windows-Kernel-Power", 13, "2026-11-29T20:00:00Z"),
+                        ("Service Control Manager", 6006, "2026-11-29T20:00:00Z"),
+                        ("EventLog", 6006, "2026-11-29T17:59:00Z"),
+                        ("EventLog", 6006, "2026-11-30T06:00:30Z"))
+        self.assertIsNone(self.at(text))
+        self.assertIsNone(self.at(""))
+
+    def test_the_query_and_a_failing_wevtutil(self):
+        import types
+        calls = []
+
+        def run(args, **kw):
+            calls.append((args, kw))
+            return types.SimpleNamespace(returncode=0, stdout=self.xml(
+                ("EventLog", 6006, "2026-11-29T20:00:00Z")), stderr="")
+
+        self.assertEqual(self.pw.shutdown_time(self.start, self.end, run=run) - self.start, 7200)
+        args, kw = calls[0]
+        self.assertEqual(args[:3], ["wevtutil", "qe", "System"])
+        for part in ("@Name='EventLog'", "@Name='User32'", "@Name='Microsoft-Windows-Kernel-General'",
+                     "@Name='Microsoft-Windows-Kernel-Power'", "EventID=6006", "EventID=1074",
+                     "EventID=13", "EventID=109"):
+            self.assertIn(part, args[3])
+        self.assertEqual(kw["creationflags"], self.pw.CREATE_NO_WINDOW)
+        self.assertLessEqual(kw["timeout"], 10)
+        failed = lambda args, **kw: types.SimpleNamespace(returncode=5, stdout="", stderr="Access denied")
+        self.assertIsNone(self.pw.shutdown_time(self.start, self.end, run=failed))
+
+        def slow(args, **kw):
+            import subprocess
+            raise subprocess.TimeoutExpired(args, kw["timeout"])
+
+        self.assertIsNone(self.pw.shutdown_time(self.start, self.end, run=slow))
+
+
 FAKE_MAIN = textwrap.dedent("""
     import sys, types
     sys.path.insert(0, sys.argv[1])
     import agent
     fake = types.SimpleNamespace(NAME="fake", get_idle_seconds=lambda: 0.0,
                                  get_active_window=lambda: ("editor", "notes"))
+    if len(sys.argv) > 3:   # a System log that says the last boot shut down 100 s after the kill
+        fake.shutdown_time = lambda start, end: start + 100
+        fake.sleep_periods = lambda start, end: []
     agent.backend = fake
     sys.argv = ["agent.py", "--config", sys.argv[2]]
     agent.main()
@@ -272,8 +489,8 @@ class RestartTest(unittest.TestCase):
                     f'device = "test-pc"\npoll_interval = 0.2\nflush_interval = 0.2\n'
                     f'bridge_port = 0\nspool_path = "{self.spool}"\n')
 
-    def start(self):
-        p = subprocess.Popen([sys.executable, "-c", FAKE_MAIN, AGENT, self.cfg],
+    def start(self, *extra):
+        p = subprocess.Popen([sys.executable, "-c", FAKE_MAIN, AGENT, self.cfg, *extra],
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.addCleanup(p.stdout.close)
         self.addCleanup(lambda: p.poll() is None and p.kill())
@@ -334,6 +551,26 @@ class RestartTest(unittest.TestCase):
         apps = [e for e in self.events() if e["type"] == "app"]
         # the clean stop sent its open interval: nothing of it is sent twice
         self.assertEqual(len({(e["ts_start"], e["ts_end"]) for e in apps}), len(apps))
+
+    def test_end_task_then_a_shutdown_and_a_start_in_another_boot_sends_ended(self):
+        p = self.start()
+        p.kill()
+        p.wait(timeout=10)
+        s = agent.Spool(self.spool)
+        saved = s.get_state("last_tick")
+        booted = time.time() - time.clock_gettime(time.CLOCK_BOOTTIME)   # this boot began
+        saved["wall"] = booted - 7200           # killed two hours before ...
+        saved["boot_at"] = booted - 30 * 86400  # ... in a boot that has ended since
+        saved["open"] = None
+        s.set_state("last_tick", saved)
+        s.close()
+        p = self.start("shutdown-log")
+        p.send_signal(signal.SIGTERM)
+        p.wait(timeout=15)
+        stopped = [e for e in self.events() if e["type"] == "stopped"]
+        self.assertEqual({e["title"] for e in stopped}, {"ended"})
+        self.assertAlmostEqual(sum(e["duration"] for e in stopped), 100, delta=0.01)
+        self.assertAlmostEqual(stopped[0]["ts_start"], saved["wall"], delta=0.01)
 
 
 if __name__ == "__main__":
