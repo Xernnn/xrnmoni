@@ -252,3 +252,28 @@ function Show-XrnToken([string]$Result) {
         default         { Write-Host '  hub not reachable: check the address and this PC''s internet; the agent keeps what it records until it is' -ForegroundColor Yellow }
     }
 }
+
+function Test-XrnElevated {
+    # True when this process was raised with "Run as administrator": an elevated token split
+    # off a limited one (TokenElevationTypeFull). In a standard account that runs as the
+    # administrator who typed the password, so xrnmoni would be set up for the wrong person.
+    # An account with no limited token to give (UAC off) runs everything elevated: not that.
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { return $false }
+    try {
+        if (-not ('XrnMoni.TokenInfo' -as [type])) {
+            Add-Type -Namespace XrnMoni -Name TokenInfo -MemberDefinition @'
+[DllImport("advapi32.dll", SetLastError = true)]
+public static extern bool GetTokenInformation(IntPtr token, int infoClass, out int info, int length, out int returned);
+'@
+        }
+        $type = 0
+        $returned = 0
+        # TokenElevationType (18): 1 default (no split token), 2 full (raised), 3 limited
+        if ([XrnMoni.TokenInfo]::GetTokenInformation($identity.Token, 18, [ref]$type, 4, [ref]$returned)) {
+            return $type -eq 2
+        }
+    } catch {}
+    return $true
+}

@@ -164,6 +164,21 @@ class PerUserInstallTest(unittest.TestCase):
         self.assertIn('Write-Host "  Device:  $device"', text)
         self.assertIn("$name = $d", read("common.ps1"))   # Test-XrnToken: the reply's "device"
 
+    def test_refuses_run_as_administrator_before_anything_else(self):
+        # In a standard account "Run as administrator" runs the installer as the administrator
+        # who typed the password, so everything went to that account and the child's recorded
+        # nothing. An account with no split token (UAC off) is elevated by default: not that.
+        text = read("install.ps1")
+        refuse = text.index("if (Test-XrnElevated) { Fail \"Double-click install.bat in the child's account; "
+                            "don't use Run as administrator.\" }")
+        self.assertLess(refuse, text.index("Step 'Settings'"))
+        common = read("common.ps1")
+        body = common[common.index("function Test-XrnElevated"):]
+        body = body[:body.index("\n}\n") + 3]
+        self.assertIn("IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)", body)
+        self.assertIn("GetTokenInformation($identity.Token, 18, [ref]$type, 4, [ref]$returned)", body)
+        self.assertIn("return $type -eq 2", body)   # TokenElevationTypeFull
+        self.assertIn("\n'@\n", body)              # the here-string ends at the line's start
 
 
 class TokenCheckTest(unittest.TestCase):
