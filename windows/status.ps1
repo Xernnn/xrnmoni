@@ -33,9 +33,12 @@ $hub = Read-XrnConfigValue 'server_url'
 Show 'config' $XrnConfig
 Show 'hub' $hub
 Show 'device' (Read-XrnConfigValue 'device')
-if ($hub) {
+$token = Read-XrnConfigSecret 'token'
+if ($hub -and -not $token) {
+    Show 'token' 'missing, or sealed for another Windows account: run install.bat -Reconfigure' 'Red'
+} elseif ($hub) {
     # Not just /healthz, which answers anyone: the token itself, as the agent posts with it.
-    $check = Test-XrnToken $hub (Read-XrnConfigValue 'token') (Read-XrnConfigValue 'device')
+    $check = Test-XrnToken $hub $token (Read-XrnConfigValue 'device')
     switch ($check) {
         'accepted'   { Show 'token' 'token accepted' 'Green' }
         'refused'    { Show 'token' 'token refused: make a new one on the dashboard (Devices)' 'Red' }

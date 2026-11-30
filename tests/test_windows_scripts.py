@@ -207,8 +207,52 @@ class TokenCheckTest(unittest.TestCase):
 
     def test_status_checks_the_token_not_only_healthz(self):
         text = read("status.ps1")
-        self.assertIn("Test-XrnToken $hub (Read-XrnConfigValue 'token')", text)
+        self.assertIn("Test-XrnToken $hub $token", text)
+        self.assertIn("$token = Read-XrnConfigSecret 'token'", text)
         self.assertNotIn("/healthz", "".join(line for _, line in code_lines(os.path.join(WINDOWS, "status.ps1"))))
+
+
+class TokenAtRestTest(unittest.TestCase):
+    """The device token and the bridge secret are written sealed with DPAPI for the child's
+    Windows account, "dpapi:" and base64, so opening config.toml in Notepad shows neither. They
+    were plain text there. (A program run in that account can still unseal them.)"""
+
+    def function(self, name):
+        common = read("common.ps1")
+        body = common[common.index(f"function {name}"):]
+        return body[:body.index("\n}\n") + 3]
+
+    def test_common_seals_and_unseals_for_this_account_in_powershell_5_1(self):
+        for name, call in (("Protect-XrnText", "[Security.Cryptography.ProtectedData]::Protect("),
+                           ("Unprotect-XrnText", "[Security.Cryptography.ProtectedData]::Unprotect(")):
+            with self.subTest(name=name):
+                body = self.function(name)
+                # Windows PowerShell 5.1 has ProtectedData only once System.Security is loaded
+                self.assertLess(body.index("Add-Type -AssemblyName System.Security"), body.index(call))
+                self.assertIn("[Security.Cryptography.DataProtectionScope]::CurrentUser", body)
+                self.assertIn("'dpapi:'", body)
+        self.assertIn("StartsWith('dpapi:', [StringComparison]::Ordinal)", self.function("Unprotect-XrnText"))
+        self.assertIn("Unprotect-XrnText (Read-XrnConfigValue $Key)", self.function("Read-XrnConfigSecret"))
+
+    def test_the_agent_reads_the_same_prefix(self):
+        sys.path.insert(0, os.path.join(ROOT, "agent"))
+        import agent
+        self.assertEqual(agent.PROTECTED, "dpapi:")
+
+    def test_install_writes_both_sealed_and_reads_them_unsealed(self):
+        text = read("install.ps1")
+        self.assertIn("token = ConvertTo-TomlString (Protect-XrnText $token)", text)
+        self.assertIn("bridge_secret = ConvertTo-TomlString (Protect-XrnText $secret)", text)
+        self.assertIn("$token = Read-XrnConfigSecret 'token'", text)
+        self.assertIn("$secret = Read-XrnConfigSecret 'bridge_secret'", text)
+        # the secret to paste into the extension is the plain one, not what the file holds
+        self.assertIn("as the Secret:  $secret", text)
+
+    def test_no_script_reads_them_as_plain_values(self):
+        for path in scripts("*.ps1"):
+            text = "".join(line for _, line in code_lines(path))
+            with self.subTest(script=os.path.basename(path)):
+                self.assertNotRegex(text, r"Read-XrnConfigValue\s+'(token|bridge_secret)'")
 
 
 class BrowserBridgeTest(unittest.TestCase):
@@ -218,7 +262,7 @@ class BrowserBridgeTest(unittest.TestCase):
     def test_installer_writes_a_secret_and_the_origins(self):
         text = read("install.ps1")
         self.assertIn("if (-not $secret) { $secret = New-XrnSecret }", text)
-        self.assertIn("bridge_secret = ConvertTo-TomlString $secret", text)
+        self.assertIn("bridge_secret = ConvertTo-TomlString (Protect-XrnText $secret)", text)
         self.assertIn("bridge_origins = '[' +", text)
         self.assertIn("[string[]]$BridgeOrigin", text)
 

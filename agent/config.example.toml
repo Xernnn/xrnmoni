@@ -6,7 +6,9 @@
 server_url = "http://192.168.1.10:5240"
 
 # A device token from `xrnmoni.py token add <device>` on the hub
-# (the old shared XRNMONI_TOKEN still works).
+# (the old shared XRNMONI_TOKEN still works). windows\install.ps1 writes it, and
+# bridge_secret below, sealed with DPAPI for the Windows account ("dpapi:...");
+# plain text works too.
 token = "change-me"
 
 # Friendly name shown in the dashboard. Defaults to the hostname if omitted.

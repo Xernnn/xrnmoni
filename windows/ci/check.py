@@ -14,6 +14,11 @@
         runners) runs everything elevated, which is reported and not counted
     python check.py exe PATH                          windowed exe with its CA bundle
     python check.py toml FILE EXPECTED_JSON           FILE has the keys and values in EXPECTED_JSON
+    python check.py sealed CONFIG --token-env NAME
+        the token and bridge_secret are written sealed with DPAPI ("dpapi:"), not in plain
+        text, and the agent's own code unseals them for this account: the token to the one
+        in the environment variable NAME (never printed)
+    python check.py files DIR NAME [NAME ...]          each NAME (a path under DIR) is there
 """
 import argparse
 import base64
@@ -74,12 +79,22 @@ def chromium_origin():
     return "chrome-extension://" + "".join(chr(ord("a") + int(c, 16)) for c in digest)
 
 
+def unsealed(value):
+    """A config secret as the agent reads it: install.ps1 seals it with DPAPI ("dpapi:...")."""
+    if not (isinstance(value, str) and value.startswith("dpapi:")):
+        return value
+    sys.path.insert(0, os.path.join(ROOT, "agent"))
+    import platform_win
+    return platform_win.unprotect(base64.b64decode(value[len("dpapi:"):])).decode("utf-8")
+
+
 def bridge(a):
     import tomllib
     import urllib.request
     with open(a.config, "rb") as f:
         cfg = tomllib.load(f)
     port = cfg.get("bridge_port", 8129)
+    secret = unsealed(cfg.get("bridge_secret", ""))
     print(f"bridge_origins: {cfg.get('bridge_origins')}")
     bad = 0
     for origin in [chromium_origin(), *a.origin]:
@@ -90,7 +105,7 @@ def bridge(a):
         req = urllib.request.Request(f"http://127.0.0.1:{port}/browser", data=body, method="POST")
         req.add_header("Content-Type", "application/json")
         req.add_header("Origin", origin)
-        req.add_header("X-Xrnmoni-Secret", cfg.get("bridge_secret", ""))
+        req.add_header("X-Xrnmoni-Secret", secret)
         try:
             with urllib.request.urlopen(req, timeout=10) as r:
                 print(f"bridge on 127.0.0.1:{port} answered {r.status} to {origin}")
@@ -141,6 +156,42 @@ def exe(a):
     return 0 if sub == GUI and os.path.exists(bundle) else 1
 
 
+def sealed(a):
+    import tomllib
+    with open(a.config, "rb") as f:
+        raw = f.read()
+    cfg = tomllib.loads(raw.decode("utf-8"))
+    bad = 0
+    for key in ("token", "bridge_secret"):
+        value = cfg.get(key)
+        if not (isinstance(value, str) and value.startswith("dpapi:")):
+            print(f"{key}: NOT SEALED (plain text in the file, or missing)")
+            bad += 1
+            continue
+        try:
+            plain = unsealed(value)
+        except OSError as e:
+            print(f"{key}: sealed (dpapi), but this account can't unseal it: {e}")
+            bad += 1
+            continue
+        ok = bool(plain) and not (len(plain) >= 8 and plain.encode() in raw)   # not in plain too
+        if key == "token":
+            same = plain == os.environ.get(a.token_env)
+            ok = ok and same
+            print(f"{key}: sealed (dpapi), unseals to {'the' if same else 'ANOTHER'} token install.ps1 was given")
+        else:
+            print(f"{key}: sealed (dpapi), unseals to {len(plain)} characters")
+        bad += not ok
+    return 1 if bad else 0
+
+
+def files(a):
+    missing = [n for n in a.names if not os.path.isfile(os.path.join(a.dir, n))]
+    for n in a.names:
+        print(f"{os.path.join(a.dir, n)}: {'MISSING' if n in missing else 'there'}")
+    return 1 if missing else 0
+
+
 def toml(a):
     import tomllib
     with open(a.file, "rb") as f:
@@ -177,6 +228,12 @@ def main():
     p = sub.add_parser("toml")
     p.add_argument("file")
     p.add_argument("expected")
+    p = sub.add_parser("sealed")
+    p.add_argument("config")
+    p.add_argument("--token-env", required=True)
+    p = sub.add_parser("files")
+    p.add_argument("dir")
+    p.add_argument("names", nargs="+")
     a = ap.parse_args()
     return globals()[a.cmd](a)
 
