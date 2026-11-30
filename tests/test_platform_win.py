@@ -42,6 +42,7 @@ class FakeWin32:
         self.saver = False   # a screensaver running
         self.unbiased = 0    # 100 ns units, sleep left out
         self.aoac = False    # Modern Standby, or an exception
+        self.sealed = {}     # DPAPI: sealed bytes -> what they unseal to for this account
 
     def _maybe_raise(self, name):
         if name in self.raise_on:
@@ -118,6 +119,11 @@ class FakeWin32:
     def unbiased_ticks(self):
         self._maybe_raise("unbiased_ticks")
         return self.unbiased
+
+    def unprotect(self, blob):
+        if blob not in self.sealed:
+            raise OSError(13, "The data is invalid")
+        return self.sealed[blob]
 
     def modern_standby(self):
         if isinstance(self.aoac, BaseException):
@@ -451,6 +457,35 @@ class SessionEndTest(unittest.TestCase):
         finally:
             platform_win._stop_reason = global_reason
 
+    def test_signing_out_is_a_logoff_not_the_machine_shutting_down(self):
+        # WM_ENDSESSION's lParam: ENDSESSION_LOGOFF (0x80000000) is the user signing out; no
+        # flag is the system shutting down or restarting. Both were "system", which excused
+        # the quiet after a sign-out however long the PC was then used without recording.
+        self.assertEqual(platform_win.ENDSESSION_LOGOFF, 0x80000000)
+        self.assertEqual(platform_win.ENDSESSION_CLOSEAPP, 0x00000001)
+        critical = 0x40000000   # ENDSESSION_CRITICAL: forced, but still a sign-out
+        for lparam in (platform_win.ENDSESSION_LOGOFF, platform_win.ENDSESSION_LOGOFF | critical,
+                       -0x80000000):   # a 32-bit LPARAM arrives sign-extended
+            with self.subTest(lparam=hex(lparam)):
+                watch, calls = self.make()
+                self.assertEqual(watch.on_message(platform_win.WM_ENDSESSION, 1, lparam), 0)
+                self.assertEqual(calls, ["logoff"])
+        watch, calls = self.make()
+        watch.on_message(platform_win.WM_ENDSESSION, 1, critical)
+        self.assertEqual(calls, ["session end"])
+        watch, calls = self.make()
+        self.assertTrue(watch.on_console(platform_win.CTRL_LOGOFF_EVENT))
+        self.assertEqual(calls, ["logoff"])
+        saved = platform_win._stop_reason
+        try:
+            with unittest.mock.patch.object(platform_win._thread, "interrupt_main", lambda *a: None):
+                platform_win._interrupt_main("logoff")
+                self.assertEqual(platform_win.stop_reason(), "logoff")
+                platform_win._interrupt_main("session end")
+                self.assertEqual(platform_win.stop_reason(), "system")
+        finally:
+            platform_win._stop_reason = saved
+
     def test_cancelled_end_session_keeps_running(self):
         watch, calls = self.make()
         watch.on_message(platform_win.WM_ENDSESSION, 0)
@@ -560,10 +595,62 @@ class StopReasonTest(unittest.TestCase):
     def test_session_end_is_system_and_the_rest_is_stopped(self):
         self.assertEqual("stopped", platform_win.stop_reason())
         with unittest.mock.patch.object(platform_win._thread, "interrupt_main"):
-            for reason, want in (("session end", "system"), ("close", "stopped"),
-                                 ("console closed", "stopped")):
+            for reason, want in (("session end", "system"), ("logoff", "logoff"),
+                                 ("close", "stopped"), ("console closed", "stopped")):
                 platform_win._interrupt_main(reason)
                 self.assertEqual(want, platform_win.stop_reason())
+
+
+class UnprotectTest(Base):
+    """The config's sealed secrets (windows\\install.ps1 seals them with DPAPI) are unsealed
+    through the same API object, so a failure raises for the agent to report."""
+
+    def test_unprotect_is_dpapi_for_this_account(self):
+        self.api.sealed = {b"\x01\x00\x00\x00sealed": b"xrnmoni_token"}
+        self.assertEqual(platform_win.unprotect(b"\x01\x00\x00\x00sealed"), b"xrnmoni_token")
+        with self.assertRaises(OSError):
+            platform_win.unprotect(b"sealed for another account")
+
+    def test_the_ctypes_call_passes_the_blobs_and_frees_the_result(self):
+        # CryptUnprotectData and LocalFree as C callbacks, so the structures, pointers and
+        # the copy out are the ones Windows gets
+        import ctypes
+        from ctypes import wintypes as w
+
+        class BLOB(ctypes.Structure):
+            _fields_ = [("cbData", w.DWORD), ("pbData", ctypes.POINTER(ctypes.c_ubyte))]
+
+        seen, freed, keep = {}, [], []
+
+        @ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                          ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p)
+        def crypt_unprotect(data_in, descr, entropy, reserved, prompt, flags, data_out):
+            blob = ctypes.cast(data_in, ctypes.POINTER(BLOB)).contents
+            seen["in"] = ctypes.string_at(blob.pbData, blob.cbData)
+            ent = ctypes.cast(entropy, ctypes.POINTER(BLOB)).contents
+            seen["entropy"] = (ent.cbData, bool(ent.pbData))
+            seen["rest"] = (descr, reserved, prompt, flags)
+            plain = ctypes.create_string_buffer(b"xrnmoni_token", 13)
+            keep.append(plain)
+            out = ctypes.cast(data_out, ctypes.POINTER(BLOB)).contents
+            out.cbData, out.pbData = 13, ctypes.cast(plain, ctypes.POINTER(ctypes.c_ubyte))
+            return 1
+
+        @ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p)
+        def local_free(mem):
+            freed.append(mem)
+            return None
+
+        api = platform_win._Win32.__new__(platform_win._Win32)
+        api.w = w
+        api.kernel32 = unittest.mock.Mock(LocalFree=local_free)
+        crypt32 = unittest.mock.Mock(CryptUnprotectData=crypt_unprotect)
+        with unittest.mock.patch.object(ctypes, "WinDLL", lambda name, **kw: crypt32, create=True):
+            self.assertEqual(api.unprotect(b"\x01\x00\x00\x00sealed"), b"xrnmoni_token")
+        self.assertEqual(seen["in"], b"\x01\x00\x00\x00sealed")
+        self.assertEqual(seen["entropy"], (0, False))       # no entropy, as .NET passes it
+        self.assertEqual(seen["rest"], (None, None, None, 0x1))   # CRYPTPROTECT_UI_FORBIDDEN
+        self.assertEqual(freed, [ctypes.addressof(keep[0])])
 
 
 class BootTimeTest(Base):
@@ -611,8 +698,36 @@ class RealWin32Test(unittest.TestCase):
         slept = platform_win.sleep_periods(time.time() - 7 * 86400, time.time())
         self.assertIsInstance(slept, list)
         self.assertTrue(all(a < b for a, b in slept))
+        # and its shutdowns: wevtutil takes the query (a refusal would read as "power lost")
+        import subprocess
+        answers = []
+
+        def run(*a, **kw):
+            done = subprocess.run(*a, **kw)
+            answers.append((done.returncode, (done.stderr or "")[:200]))
+            return done
+
+        ended = platform_win.shutdown_time(time.time() - 30 * 86400, platform_win.boot_time(), run=run)
+        self.assertEqual(answers[0][0], 0, answers)
+        self.assertTrue(ended is None or ended < platform_win.boot_time())
         print(f"\n[real win32] app={app!r} title={title!r} idle={idle} locked={platform_win.is_locked()}"
               f" slept={len(slept)}")
+
+    def test_dpapi_unseals_what_the_installer_seals(self):
+        # windows\\common.ps1's Protect-XrnText ([Security.Cryptography.ProtectedData], this
+        # account), unsealed by the agent's ctypes CryptUnprotectData
+        import base64
+        import subprocess
+        common = os.path.join(ROOT, "windows", "common.ps1")
+        r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+                            f". '{common}'; Protect-XrnText 'xrnmoni_round-trip'"],
+                           capture_output=True, text=True, timeout=120)
+        sealed = (r.stdout.strip().splitlines() or [""])[-1]
+        self.assertTrue(sealed.startswith("dpapi:"), r.stdout + r.stderr)
+        self.assertNotIn("round-trip", sealed)
+        self.assertEqual(platform_win.unprotect(base64.b64decode(sealed[6:])), b"xrnmoni_round-trip")
+        with self.assertRaises(OSError):
+            platform_win.unprotect(b"not sealed by DPAPI")
 
     def test_own_process_name(self):
         name = platform_win._process_name(platform_win._get_api(), os.getpid())

@@ -101,6 +101,90 @@ class PowerNoticesTest(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 0.2)
 
 
+class WakePointTest(unittest.TestCase):
+    """A `wake` point goes to the hub the moment the display comes on or the machine resumes,
+    once per sleep point. Before, the sleep point stayed the device's newest word until the
+    next minute's post, so an agent ended right after the wake left the hub excusing the
+    quiet as sleep for the rest of the night."""
+
+    def setUp(self):
+        self.server = FakeServer()
+        self.addCleanup(self.server.close)
+        self.sender = agent.Sender(config(server_url=self.server.url), agent.Spool(":memory:"))
+        self.tracker = agent.Tracker(config(), self.sender.put_many, FakeBackend())
+        self.clock = Clock(T0)
+        self.power = agent.PowerNotices(self.sender, self.tracker, now=self.clock)
+
+    def posted(self, kind, n, wait=3.0):
+        """The `kind` points the hub has, once it has n of them (the flush runs on a thread)."""
+        deadline = time.monotonic() + wait
+        while True:
+            got = [e for e in self.server.events() if e["type"] == kind]
+            if len(got) >= n or time.monotonic() > deadline:
+                return got
+            time.sleep(0.02)
+
+    def test_display_on_after_the_display_went_off_posts_a_wake_at_once(self):
+        self.power.display_off()
+        self.posted("sleep", 1)
+        self.clock.t += 120
+        self.power.display_on()
+        wake = self.posted("wake", 1)
+        self.assertEqual([(e["ts_start"], e["ts_end"], e["duration"]) for e in wake],
+                         [(T0 + 120, T0 + 120, 0.0)])
+        self.assertTrue(agent.valid_id(wake[0]["id"]))
+        self.assertEqual(len(self.sender.spool), 0)
+
+    def test_one_wake_per_sleep_point(self):
+        # S3: the display goes off, the machine suspends, then Windows says it resumed twice
+        # (automatic, then by the user) and that the display is on
+        self.power.display_off()
+        self.power.suspend()
+        self.clock.t += 3600
+        self.power.resume()
+        self.power.resume()
+        self.power.display_on()
+        self.clock.t += 600
+        self.power.suspend()                 # Linux: PrepareForSleep(true) ...
+        self.clock.t += 600
+        self.power.resume()                  # ... and (false)
+        self.posted("wake", 2)
+        time.sleep(0.2)
+        self.assertEqual([e["ts_start"] for e in self.posted("wake", 2)], [T0 + 3600, T0 + 4800])
+        self.assertEqual(len(self.posted("sleep", 2)), 2)
+
+    def test_no_wake_without_a_sleep_point(self):
+        # Windows says the display is on when the agent registers for the notice at start
+        self.power.display_on()
+        self.power.resume()
+        time.sleep(0.2)
+        self.sender.flush(2.0)
+        self.assertEqual([e for e in self.server.events() if e["type"] == "wake"], [])
+
+    def test_the_wake_doesnt_hold_up_the_window_thread(self):
+        self.power.suspend()
+        self.sender._send_lock.acquire()          # a post in flight
+        self.addCleanup(self.sender._send_lock.release)
+        started = time.monotonic()
+        self.power.resume()
+        self.assertLess(time.monotonic() - started, 0.2)
+        self.assertTrue(self.sender.wake.is_set())
+        self.assertEqual([e["type"] for _, e in self.sender.spool.peek(10)], ["wake"])
+
+    def test_linux_prepare_for_sleep_false_posts_the_wake(self):
+        watcher = pl.LogindWatcher("/org/freedesktop/login1/session/_2")
+        saved = dict(pl._LOGIND), dict(pl._DELAY), dict(pl._power)
+        self.addCleanup(lambda: (pl._LOGIND.update(saved[0]), pl._DELAY.update(saved[1]),
+                                 pl._power.update(saved[2])))
+        pl._LOGIND.update(started=True, watcher=watcher)
+        pl.watch_power(on_suspend=self.power.suspend, on_resume=self.power.resume,
+                       delay=LinuxPowerTest.Delay([]))
+        watcher.feed(LinuxPowerTest.SLEEP % "true")
+        self.clock.t += 900
+        watcher.feed(LinuxPowerTest.SLEEP % "false")
+        self.assertEqual([e["ts_start"] for e in self.posted("wake", 1)], [T0 + 900])
+
+
 class WakeAfterNoticeTest(unittest.TestCase):
     """The sleep interval sent on the wake stays: the point and it overlap, which the hub
     takes (separate ids, sleep wins), and a real suspend is still sleep, not "paused"."""

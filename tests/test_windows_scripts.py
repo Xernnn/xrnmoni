@@ -148,11 +148,37 @@ class PerUserInstallTest(unittest.TestCase):
         self.assertIn("Programs\\Python", text)
         self.assertNotRegex(text, r"(?m)^\s*&\s*py\s")   # never run a bare `py` and hope
 
-    def test_asks_for_hub_token_and_name(self):
+    def test_asks_for_the_address_then_the_token_and_names_the_pc_as_the_hub_does(self):
+        # The README's order (the Get page shows the address, then the token), the token shown
+        # as it is pasted on this same PC, and no name to type: the hub's answer to the token
+        # check names the device (a token posts under its own device's name whatever is typed).
         text = read("install.ps1")
         for param in ("[string]$HubUrl", "[string]$DeviceToken", "[string]$DeviceName"):
             self.assertIn(param, text)
-        self.assertIn("-AsSecureString", text)   # the token isn't echoed while typed
+        self.assertNotIn("-AsSecureString", text)
+        self.assertLess(text.index("{ $url = Read-HubUrl $url }"), text.index("$typed = Read-Host $prompt"))
+        name = text.index("Read-Plain 'Name for this PC on the dashboard'")
+        self.assertEqual(text.count("Name for this PC on the dashboard"), 1)
+        self.assertIn("elseif ($makeToken -and ($ask -or -not $device)) {", text[name - 200:name])
+        self.assertIn("if ($check.Device) { $device = $check.Device }", text)
+        self.assertIn('Write-Host "  Device:  $device"', text)
+        self.assertIn("$name = $d", read("common.ps1"))   # Test-XrnToken: the reply's "device"
+
+    def test_refuses_run_as_administrator_before_anything_else(self):
+        # In a standard account "Run as administrator" runs the installer as the administrator
+        # who typed the password, so everything went to that account and the child's recorded
+        # nothing. An account with no split token (UAC off) is elevated by default: not that.
+        text = read("install.ps1")
+        refuse = text.index("if (Test-XrnElevated) { Fail \"Double-click install.bat in the child's account; "
+                            "don't use Run as administrator.\" }")
+        self.assertLess(refuse, text.index("Step 'Settings'"))
+        common = read("common.ps1")
+        body = common[common.index("function Test-XrnElevated"):]
+        body = body[:body.index("\n}\n") + 3]
+        self.assertIn("IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)", body)
+        self.assertIn("GetTokenInformation($identity.Token, 18, [ref]$type, 4, [ref]$returned)", body)
+        self.assertIn("return $type -eq 2", body)   # TokenElevationTypeFull
+        self.assertIn("\n'@\n", body)              # the here-string ends at the line's start
 
 
 class TokenCheckTest(unittest.TestCase):
@@ -171,26 +197,47 @@ class TokenCheckTest(unittest.TestCase):
             self.assertIn(code, body)
         self.assertIn("$reply.ok -eq $true", body)   # the hub's own answer, not a portal's 200
 
-    def test_install_stops_on_a_refused_token_after_writing_the_config(self):
+    def test_the_token_is_checked_before_anything_is_changed(self):
+        # The config was written, Python installed, the tasks turned off, the running agent
+        # stopped and the program replaced before the check: a refused token on a first
+        # install left a config behind, so the next double-click didn't ask again, and on an
+        # update the old settings came back over a program already replaced.
         text = read("install.ps1")
         check = text.index("$check = Test-XrnToken $url $token $device")
-        self.assertLess(text.index("Write-XrnConfig $values"), check)
-        self.assertLess(check, text.index("Register-XrnTask $XrnAgentTask"))
-        self.assertIn("Fail 'Not starting with a token the hub refuses.'", text[check:check + 900])
+        for later in ("$python = Find-Python", "winget.exe", "Disable-ScheduledTask", "Stop-XrnProcesses",
+                      "Remove-Item -Recurse -Force $XrnApp", "Copy-Item", "-m venv", "Write-XrnConfig $values",
+                      "Register-XrnTask $XrnAgentTask"):
+            with self.subTest(later=later):
+                self.assertLess(check, text.index(later))
+        branch = text[check:text.index("# --- 1. Python")]
+        self.assertIn("if ($check.Result -eq 'refused') {", branch)
+        self.assertIn("if ($check.Result -eq 'locked out') { Fail", branch)
+        self.assertIn("$nothing = 'Nothing was installed'", branch)
+        self.assertIn("$nothing = 'Nothing was changed: xrnmoni goes on as before'", branch)
+        self.assertNotIn("previousConfig", text)
+        self.assertNotIn("start.ps1') | Out-Null", text)
 
-    def test_a_refused_token_on_an_update_puts_the_previous_settings_back_and_starts(self):
-        # the update stopped the agent and turned its tasks off before the check: failing then
-        # left nothing recording, not even into the spool
+    def test_an_address_that_isnt_the_hub_is_asked_again_not_installed(self):
+        # A 404 or a page that isn't the hub's answer was "hub not reachable", and the install
+        # ended in "Done." with a config pointing nowhere.
+        common = read("common.ps1")
+        body = common[common.index("function Test-XrnToken"):]
+        body = body[:body.index("\n}\n") + 3]
+        self.assertIn("} else {\n            $result = 'wrong address'", body)   # a 2xx not from the hub
+        self.assertIn("elseif ($code -ge 300 -and $code -lt 500) { $result = 'wrong address' }", body)
+        self.assertIn("'wrong address' {", common[common.index("function Show-XrnToken"):])
         text = read("install.ps1")
-        self.assertLess(text.index("$hadTasks = @(Get-XrnTasks).Count -gt 0"),
-                        text.index("Disable-ScheduledTask"))
-        self.assertLess(text.index("$previousConfig = [IO.File]::ReadAllText($XrnConfig)"),
-                        text.index("Write-XrnConfig $values"))
-        check = text.index("if ($check -eq 'refused') {")
-        branch = text[check:check + 600]
-        self.assertIn("if ($hadTasks -and $null -ne $previousConfig)", branch)
-        self.assertIn("[IO.File]::WriteAllText($XrnConfig, $previousConfig", branch)
-        self.assertIn("start.ps1", branch)
+        loop = text[text.index("    while ($true) {"):text.index("    $nothing = ")]
+        self.assertIn("if ($check.Result -ne 'wrong address') { break }", loop)
+        self.assertIn("if ($HubUrl -or $tries -ge 5) {", loop)
+        self.assertIn("$url = Read-HubUrl $url", loop)
+
+    def test_done_only_when_it_runs(self):
+        text = read("install.ps1")
+        start = text.index("& (Join-Path $PSScriptRoot 'start.ps1')\n$started = $LASTEXITCODE -eq 0")
+        self.assertEqual(text.count("start.ps1')"), 1)
+        self.assertIn('if ($done) { Write-Host "`nDone." -ForegroundColor Green }', text[start:])
+        self.assertIn("if (-not $done) { exit 1 }", text[start:])
 
     def test_a_hub_on_this_pc_is_asked_after_it_starts(self):
         text = read("install.ps1")
@@ -198,6 +245,7 @@ class TokenCheckTest(unittest.TestCase):
         after = text.index("if ($checkAfterStart) {")
         self.assertLess(text.index("& (Join-Path $PSScriptRoot 'start.ps1')\n$started"), after)
         self.assertIn("Test-XrnToken $url $token $device", text[after:after + 400])
+        self.assertIn("Show-XrnToken $check.Result", text[after:after + 600])
 
     def test_status_shows_how_the_hub_last_answered_the_agent_itself(self):
         text = read("status.ps1")
@@ -207,8 +255,52 @@ class TokenCheckTest(unittest.TestCase):
 
     def test_status_checks_the_token_not_only_healthz(self):
         text = read("status.ps1")
-        self.assertIn("Test-XrnToken $hub (Read-XrnConfigValue 'token')", text)
+        self.assertIn("Test-XrnToken $hub $token", text)
+        self.assertIn("$token = Read-XrnConfigSecret 'token'", text)
         self.assertNotIn("/healthz", "".join(line for _, line in code_lines(os.path.join(WINDOWS, "status.ps1"))))
+
+
+class TokenAtRestTest(unittest.TestCase):
+    """The device token and the bridge secret are written sealed with DPAPI for the child's
+    Windows account, "dpapi:" and base64, so opening config.toml in Notepad shows neither. They
+    were plain text there. (A program run in that account can still unseal them.)"""
+
+    def function(self, name):
+        common = read("common.ps1")
+        body = common[common.index(f"function {name}"):]
+        return body[:body.index("\n}\n") + 3]
+
+    def test_common_seals_and_unseals_for_this_account_in_powershell_5_1(self):
+        for name, call in (("Protect-XrnText", "[Security.Cryptography.ProtectedData]::Protect("),
+                           ("Unprotect-XrnText", "[Security.Cryptography.ProtectedData]::Unprotect(")):
+            with self.subTest(name=name):
+                body = self.function(name)
+                # Windows PowerShell 5.1 has ProtectedData only once System.Security is loaded
+                self.assertLess(body.index("Add-Type -AssemblyName System.Security"), body.index(call))
+                self.assertIn("[Security.Cryptography.DataProtectionScope]::CurrentUser", body)
+                self.assertIn("'dpapi:'", body)
+        self.assertIn("StartsWith('dpapi:', [StringComparison]::Ordinal)", self.function("Unprotect-XrnText"))
+        self.assertIn("Unprotect-XrnText (Read-XrnConfigValue $Key)", self.function("Read-XrnConfigSecret"))
+
+    def test_the_agent_reads_the_same_prefix(self):
+        sys.path.insert(0, os.path.join(ROOT, "agent"))
+        import agent
+        self.assertEqual(agent.PROTECTED, "dpapi:")
+
+    def test_install_writes_both_sealed_and_reads_them_unsealed(self):
+        text = read("install.ps1")
+        self.assertIn("token = ConvertTo-TomlString (Protect-XrnText $token)", text)
+        self.assertIn("bridge_secret = ConvertTo-TomlString (Protect-XrnText $secret)", text)
+        self.assertIn("$token = Read-XrnConfigSecret 'token'", text)
+        self.assertIn("$secret = Read-XrnConfigSecret 'bridge_secret'", text)
+        # the secret to paste into the extension is the plain one, not what the file holds
+        self.assertIn("as the Secret:  $secret", text)
+
+    def test_no_script_reads_them_as_plain_values(self):
+        for path in scripts("*.ps1"):
+            text = "".join(line for _, line in code_lines(path))
+            with self.subTest(script=os.path.basename(path)):
+                self.assertNotRegex(text, r"Read-XrnConfigValue\s+'(token|bridge_secret)'")
 
 
 class BrowserBridgeTest(unittest.TestCase):
@@ -218,7 +310,7 @@ class BrowserBridgeTest(unittest.TestCase):
     def test_installer_writes_a_secret_and_the_origins(self):
         text = read("install.ps1")
         self.assertIn("if (-not $secret) { $secret = New-XrnSecret }", text)
-        self.assertIn("bridge_secret = ConvertTo-TomlString $secret", text)
+        self.assertIn("bridge_secret = ConvertTo-TomlString (Protect-XrnText $secret)", text)
         self.assertIn("bridge_origins = '[' +", text)
         self.assertIn("[string[]]$BridgeOrigin", text)
 
@@ -372,9 +464,38 @@ class ExeTest(unittest.TestCase):
         # private-windows.ps1 lives in windows/admin/, so the package a parent copies to the child's
         # PC must include it; the top-level file copy above would miss the subfolder.
         self.assertTrue(os.path.isfile(os.path.join(WINDOWS, "admin", "private-windows.ps1")))
+        self.assertTrue(os.path.isfile(os.path.join(WINDOWS, "admin", "private-windows.bat")))
         text = read("build-exe.ps1")
         self.assertRegex(text, r"Join-Path \$PSScriptRoot 'admin'")
         self.assertRegex(text, r"Copy-Item -Recurse \$admin")
+
+    def test_the_private_windows_step_raises_itself_and_is_installed(self):
+        # The step needs an administrator, and the guide said to open PowerShell with Run as
+        # administrator and type a path into the package: on the child's PC, where the parent
+        # isn't signed in, and after the package folder was gone, nobody could find it.
+        path = os.path.join(WINDOWS, "admin", "private-windows.bat")
+        with open(path, "rb") as f:
+            raw = f.read()
+        raw.decode("ascii")
+        bat = raw.decode("ascii")
+        lines = [line for _, line in code_lines(path)]
+        self.assertEqual(lines[0].strip(), "@echo off")
+        self.assertIn('set "XRN_PS1=%~dp0private-windows.ps1"', bat)      # its own folder
+        self.assertIn('set "XRN_ARGS=%*"', bat)                           # -Undo, -Status
+        elevate = next(line for line in lines if "-Verb RunAs" in line)
+        self.assertIn("Start-Process -FilePath powershell.exe -Verb RunAs -Wait", elevate)
+        self.assertIn("'-NoProfile -ExecutionPolicy Bypass -File ' + $q + $env:XRN_PS1 + $q", elevate)
+        self.assertIn("catch {", elevate)                                 # UAC said no
+        self.assertNotIn('\\"', elevate)   # no quotes inside cmd's quotes: [char]34 instead
+        self.assertEqual(elevate.count('"'), 2)
+        self.assertIn('powershell -NoProfile -ExecutionPolicy Bypass -File "%XRN_PS1%" -Status', bat)
+        self.assertEqual(lines[-1].strip(), "pause")
+        self.assertNotRegex(bat, r"(?im)^\s*(goto|:\w)")   # LF line endings: no labels to miss
+        ps1 = read(os.path.join("admin", "private-windows.ps1"))
+        self.assertIn("private-windows.bat", ps1)
+        text = read("install.ps1")
+        self.assertIn("$adminSrc = Join-Path $src 'windows\\admin'", text)
+        self.assertIn("Copy-Item -Recurse -Path $adminSrc -Destination (Join-Path $XrnApp 'windows\\admin')", text)
 
     def test_installer_can_use_the_exe_instead_of_python(self):
         text = read("install.ps1")
