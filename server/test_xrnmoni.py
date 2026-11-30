@@ -206,17 +206,17 @@ class IngestTest(HubTest):
 
     def test_a_status_is_never_dated_ahead_of_the_hub(self):
         now = time.time()
+        extension = lambda store: {st["part"]: st for st in store.statuses("laptop")}["extension"]  # noqa: E731
         self.post([ev("status", now + 300, app="extension", title="ok")])  # a clock 5 minutes fast
-        kept = self.app.store.statuses("laptop")
-        self.assertLessEqual(kept[0]["ts"], time.time())
+        self.assertLessEqual(extension(self.app.store)["ts"], time.time())
         self.post([ev("status", time.time(), app="extension", title="no posts")])
-        self.assertEqual("no posts", self.app.store.statuses("laptop")[0]["state"])
+        self.assertEqual("no posts", extension(self.app.store)["state"])
         # One kept from before the hub refused such times is brought back to now when it starts.
         self.app.store.db.execute("UPDATE statuses SET ts = ?", (now + 86400,))
         self.app.store.db.commit()
         again = srv.App(self.data, self.users)
         self.addCleanup(again.close)
-        self.assertLessEqual(again.store.statuses("laptop")[0]["ts"], time.time())
+        self.assertLessEqual(extension(again.store)["ts"], time.time())
 
     def test_a_malformed_batch_is_refused_whole(self):
         for body in ([1, 2], {"device": "laptop"}, {"device": "laptop", "events": {"a": 1}},
@@ -1676,6 +1676,10 @@ class GapTest(HubTest):
         # A stretch longer than an hour is refused for its time too (a clock moved mid-stretch).
         self.post([ev("app", now - 7200, now, app="game.exe")], token=self.pc_token)
         self.assertEqual("ahead", clock("pc"))
+        # A clock 5 minutes fast: what it sends is taken, but drawn only up to 3 minutes past when
+        # it came, so the day showed nothing at all, and nothing said why.
+        self.post([ev("app", now + 240, now + 300, app="game.exe")], token=self.app.tokens.add("fast"))
+        self.assertEqual("ahead", clock("fast"))
         # Anything else wrong with an event isn't the clock.
         self.post([ev("app", "soon")], token=self.app.tokens.add("tablet"))
         self.assertIsNone(clock("tablet"))
