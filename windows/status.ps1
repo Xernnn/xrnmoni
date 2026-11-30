@@ -30,20 +30,26 @@ foreach ($p in $procs) { Show "pid $($p.ProcessId)" ('{0} (since {1})' -f $p.Exe
 
 Write-Host 'Settings'
 $hub = Read-XrnConfigValue 'server_url'
-Show 'config' $XrnConfig
-Show 'hub' $hub
-Show 'device' (Read-XrnConfigValue 'device')
 $token = Read-XrnConfigSecret 'token'
-if ($hub -and -not $token) {
-    Show 'token' 'missing, or sealed for another Windows account: run install.bat -Reconfigure' 'Red'
-} elseif ($hub) {
+$check = $null
+if ($hub -and $token) {
     # Not just /healthz, which answers anyone: the token itself, as the agent posts with it.
     $check = Test-XrnToken $hub $token (Read-XrnConfigValue 'device')
-    switch ($check) {
-        'accepted'   { Show 'token' 'token accepted' 'Green' }
-        'refused'    { Show 'token' 'token refused: make a new one on the dashboard (Devices)' 'Red' }
-        'locked out' { Show 'token' 'refused for 15 minutes after too many wrong tokens' 'Red' }
-        default      { Show 'token' 'hub not reachable' 'Yellow' }
+}
+Show 'config' $XrnConfig
+Show 'hub' $hub
+# The name the hub gives this PC's posts (its token's), when it says; else the config's.
+if ($check -and $check.Device) { Show 'device' $check.Device }
+else { Show 'device' (Read-XrnConfigValue 'device') }
+if ($hub -and -not $token) {
+    Show 'token' 'missing, or sealed for another Windows account: run install.bat -Reconfigure' 'Red'
+} elseif ($check) {
+    switch ($check.Result) {
+        'accepted'      { Show 'token' 'token accepted' 'Green' }
+        'refused'       { Show 'token' 'token refused: make a new one on the dashboard (Devices)' 'Red' }
+        'locked out'    { Show 'token' 'refused for 15 minutes after too many wrong tokens' 'Red' }
+        'wrong address' { Show 'token' 'not checked: the hub address answers, but not as an xrnmoni hub' 'Red' }
+        default         { Show 'token' 'hub not reachable' 'Yellow' }
     }
 }
 

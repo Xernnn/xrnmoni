@@ -148,11 +148,22 @@ class PerUserInstallTest(unittest.TestCase):
         self.assertIn("Programs\\Python", text)
         self.assertNotRegex(text, r"(?m)^\s*&\s*py\s")   # never run a bare `py` and hope
 
-    def test_asks_for_hub_token_and_name(self):
+    def test_asks_for_the_address_then_the_token_and_names_the_pc_as_the_hub_does(self):
+        # The README's order (the Get page shows the address, then the token), the token shown
+        # as it is pasted on this same PC, and no name to type: the hub's answer to the token
+        # check names the device (a token posts under its own device's name whatever is typed).
         text = read("install.ps1")
         for param in ("[string]$HubUrl", "[string]$DeviceToken", "[string]$DeviceName"):
             self.assertIn(param, text)
-        self.assertIn("-AsSecureString", text)   # the token isn't echoed while typed
+        self.assertNotIn("-AsSecureString", text)
+        self.assertLess(text.index("{ $url = Read-HubUrl $url }"), text.index("$typed = Read-Host $prompt"))
+        name = text.index("Read-Plain 'Name for this PC on the dashboard'")
+        self.assertEqual(text.count("Name for this PC on the dashboard"), 1)
+        self.assertIn("elseif ($makeToken -and ($ask -or -not $device)) {", text[name - 200:name])
+        self.assertIn("if ($check.Device) { $device = $check.Device }", text)
+        self.assertIn('Write-Host "  Device:  $device"', text)
+        self.assertIn("$name = $d", read("common.ps1"))   # Test-XrnToken: the reply's "device"
+
 
 
 class TokenCheckTest(unittest.TestCase):
@@ -171,26 +182,47 @@ class TokenCheckTest(unittest.TestCase):
             self.assertIn(code, body)
         self.assertIn("$reply.ok -eq $true", body)   # the hub's own answer, not a portal's 200
 
-    def test_install_stops_on_a_refused_token_after_writing_the_config(self):
+    def test_the_token_is_checked_before_anything_is_changed(self):
+        # The config was written, Python installed, the tasks turned off, the running agent
+        # stopped and the program replaced before the check: a refused token on a first
+        # install left a config behind, so the next double-click didn't ask again, and on an
+        # update the old settings came back over a program already replaced.
         text = read("install.ps1")
         check = text.index("$check = Test-XrnToken $url $token $device")
-        self.assertLess(text.index("Write-XrnConfig $values"), check)
-        self.assertLess(check, text.index("Register-XrnTask $XrnAgentTask"))
-        self.assertIn("Fail 'Not starting with a token the hub refuses.'", text[check:check + 900])
+        for later in ("$python = Find-Python", "winget.exe", "Disable-ScheduledTask", "Stop-XrnProcesses",
+                      "Remove-Item -Recurse -Force $XrnApp", "Copy-Item", "-m venv", "Write-XrnConfig $values",
+                      "Register-XrnTask $XrnAgentTask"):
+            with self.subTest(later=later):
+                self.assertLess(check, text.index(later))
+        branch = text[check:text.index("# --- 1. Python")]
+        self.assertIn("if ($check.Result -eq 'refused') {", branch)
+        self.assertIn("if ($check.Result -eq 'locked out') { Fail", branch)
+        self.assertIn("$nothing = 'Nothing was installed'", branch)
+        self.assertIn("$nothing = 'Nothing was changed: xrnmoni goes on as before'", branch)
+        self.assertNotIn("previousConfig", text)
+        self.assertNotIn("start.ps1') | Out-Null", text)
 
-    def test_a_refused_token_on_an_update_puts_the_previous_settings_back_and_starts(self):
-        # the update stopped the agent and turned its tasks off before the check: failing then
-        # left nothing recording, not even into the spool
+    def test_an_address_that_isnt_the_hub_is_asked_again_not_installed(self):
+        # A 404 or a page that isn't the hub's answer was "hub not reachable", and the install
+        # ended in "Done." with a config pointing nowhere.
+        common = read("common.ps1")
+        body = common[common.index("function Test-XrnToken"):]
+        body = body[:body.index("\n}\n") + 3]
+        self.assertIn("} else {\n            $result = 'wrong address'", body)   # a 2xx not from the hub
+        self.assertIn("elseif ($code -ge 300 -and $code -lt 500) { $result = 'wrong address' }", body)
+        self.assertIn("'wrong address' {", common[common.index("function Show-XrnToken"):])
         text = read("install.ps1")
-        self.assertLess(text.index("$hadTasks = @(Get-XrnTasks).Count -gt 0"),
-                        text.index("Disable-ScheduledTask"))
-        self.assertLess(text.index("$previousConfig = [IO.File]::ReadAllText($XrnConfig)"),
-                        text.index("Write-XrnConfig $values"))
-        check = text.index("if ($check -eq 'refused') {")
-        branch = text[check:check + 600]
-        self.assertIn("if ($hadTasks -and $null -ne $previousConfig)", branch)
-        self.assertIn("[IO.File]::WriteAllText($XrnConfig, $previousConfig", branch)
-        self.assertIn("start.ps1", branch)
+        loop = text[text.index("    while ($true) {"):text.index("    $nothing = ")]
+        self.assertIn("if ($check.Result -ne 'wrong address') { break }", loop)
+        self.assertIn("if ($HubUrl -or $tries -ge 5) {", loop)
+        self.assertIn("$url = Read-HubUrl $url", loop)
+
+    def test_done_only_when_it_runs(self):
+        text = read("install.ps1")
+        start = text.index("& (Join-Path $PSScriptRoot 'start.ps1')\n$started = $LASTEXITCODE -eq 0")
+        self.assertEqual(text.count("start.ps1')"), 1)
+        self.assertIn('if ($done) { Write-Host "`nDone." -ForegroundColor Green }', text[start:])
+        self.assertIn("if (-not $done) { exit 1 }", text[start:])
 
     def test_a_hub_on_this_pc_is_asked_after_it_starts(self):
         text = read("install.ps1")
@@ -198,6 +230,7 @@ class TokenCheckTest(unittest.TestCase):
         after = text.index("if ($checkAfterStart) {")
         self.assertLess(text.index("& (Join-Path $PSScriptRoot 'start.ps1')\n$started"), after)
         self.assertIn("Test-XrnToken $url $token $device", text[after:after + 400])
+        self.assertIn("Show-XrnToken $check.Result", text[after:after + 600])
 
     def test_status_shows_how_the_hub_last_answered_the_agent_itself(self):
         text = read("status.ps1")

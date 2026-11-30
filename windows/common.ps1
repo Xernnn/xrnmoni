@@ -210,34 +210,45 @@ function Get-XrnExtensionId([string]$Folder) {
 
 function Test-XrnToken([string]$Hub, [string]$Token, [string]$Device) {
     # Ask the hub whether it takes this device token: an empty batch posted with it, as the
-    # agent posts. 'accepted' (200 and the hub's own answer), 'refused' (401 or 403: a wrong
-    # or revoked token), 'locked out' (429: too many wrong tries from this address) or
-    # 'unreachable' (no answer, or one that isn't the hub's: a wrong address, a proxy).
+    # agent posts. .Result is 'accepted' (200 and the hub's own answer), 'refused' (401 or
+    # 403: a wrong or revoked token), 'locked out' (429: too many wrong tries from this
+    # address), 'wrong address' (an answer that isn't the hub's: a 404, a web page) or
+    # 'unreachable' (no answer, or a 5xx: the hub, or the front before it, is down).
+    # .Device is the name the hub files this token's posts under, when it says (1.2.2 on).
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     $json = ConvertTo-Json -Compress @{ device = $Device; os = 'windows'; events = @() }
     $bytes = [Text.Encoding]::UTF8.GetBytes($json)
+    $result = 'unreachable'
+    $name = $null
     try {
         $r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 15 -Method Post -Uri "$($Hub.TrimEnd('/'))/api/events" `
             -Headers @{ Authorization = "Bearer $Token" } -ContentType 'application/json; charset=utf-8' -Body $bytes
         $reply = $null
         try { $reply = $r.Content | ConvertFrom-Json } catch {}
-        if ($reply -and $reply.ok -eq $true) { return 'accepted' }
-        return 'unreachable'
+        if ($reply -and $reply.ok -eq $true) {
+            $result = 'accepted'
+            $d = $reply.device
+            if ($d -is [string] -and $d.Trim() -and $d.Length -le 64 -and $d -notmatch '[\x00-\x1f\x7f]') { $name = $d }
+        } else {
+            $result = 'wrong address'
+        }
     } catch {
         $code = 0
         if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode }
-        if ($code -eq 401 -or $code -eq 403) { return 'refused' }
-        if ($code -eq 429) { return 'locked out' }
-        return 'unreachable'
+        if ($code -eq 401 -or $code -eq 403) { $result = 'refused' }
+        elseif ($code -eq 429) { $result = 'locked out' }
+        elseif ($code -ge 300 -and $code -lt 500) { $result = 'wrong address' }
     }
+    [pscustomobject]@{ Result = $result; Device = $name }
 }
 
 function Show-XrnToken([string]$Result) {
-    # The one line that says how Test-XrnToken went.
+    # The one line that says how Test-XrnToken went (its .Result).
     switch ($Result) {
-        'accepted'   { Write-Host '  token accepted by the hub' -ForegroundColor Green }
-        'refused'    { Write-Host '  token refused by the hub: make a new one on the dashboard (Devices) and run install.ps1 -Reconfigure' -ForegroundColor Red }
-        'locked out' { Write-Host '  the hub refuses this address for 15 minutes after too many wrong tokens: wait, then check again' -ForegroundColor Red }
-        default      { Write-Host '  hub not reachable: check the address and this PC''s internet; the agent keeps what it records until it is' -ForegroundColor Yellow }
+        'accepted'      { Write-Host '  token accepted by the hub' -ForegroundColor Green }
+        'refused'       { Write-Host '  token refused by the hub' -ForegroundColor Red }
+        'locked out'    { Write-Host '  the hub refuses this address for 15 minutes after too many wrong tokens' -ForegroundColor Red }
+        'wrong address' { Write-Host '  that address answers, but not as an xrnmoni hub: the Get page on the hub shows its address' -ForegroundColor Red }
+        default         { Write-Host '  hub not reachable: check the address and this PC''s internet; the agent keeps what it records until it is' -ForegroundColor Yellow }
     }
 }

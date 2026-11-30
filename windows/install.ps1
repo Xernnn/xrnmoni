@@ -3,7 +3,9 @@
 #
 #   powershell -ExecutionPolicy Bypass -File install.ps1
 #
-# It asks for the hub's address, this PC's device token and its name, then:
+# It asks for the hub's address and this PC's device token, in that order (the Get page on the
+# hub shows both), and checks the token with the hub before changing anything: the hub's answer
+# also names the PC. Then:
 #   1. finds Python 3.10+ (or installs it for this user with winget),
 #   2. copies the agent to %LOCALAPPDATA%\xrnmoni\app and makes a venv beside it,
 #   3. writes %APPDATA%\xrnmoni\config.toml (the token and the extension's secret sealed with
@@ -14,7 +16,9 @@
 # (-Reconfigure; -BridgeOrigin <origin> adds a browser's extension). Every question can be
 # answered on the command line instead:
 #
-#   install.ps1 -HubUrl https://hub.example.net/xrnmoni -DeviceToken xrnmoni_... -DeviceName den-pc
+#   install.ps1 -HubUrl https://hub.example.net/xrnmoni -DeviceToken xrnmoni_...
+#
+# -DeviceName names the PC where the hub doesn't (a hub older than 1.2.2, or -WithHub).
 #
 # -UseExe installs xrnmoni-agent.exe (windows\build-exe.ps1, or CI's build) instead of Python
 # and a venv: the PC then needs no Python. It looks for xrnmoni-agent\xrnmoni-agent.exe beside
@@ -47,6 +51,108 @@ $src = Split-Path $PSScriptRoot -Parent      # the xrnmoni folder this script ca
 
 function Step([string]$Text) { Write-Host "`n== $Text" -ForegroundColor Cyan }
 function Fail([string]$Text) { Write-Host $Text -ForegroundColor Red; exit 1 }
+
+# --- 0. Settings -----------------------------------------------------------------------------
+# The hub's address, then the token, as the Get page gives them, and the token checked with
+# the hub before anything is changed: a token the hub refuses, or an address that isn't the
+# hub, ends the install with this PC as it was. On an update the running copy goes on with its
+# settings; on a first install nothing is written, so the next double-click asks again.
+# Ask only for what isn't known yet, or for everything with -Reconfigure; what the command
+# line gives wins. Settings added to config.toml by hand are kept.
+Step 'Settings'
+function Read-Plain([string]$Prompt, [string]$Default) {
+    $shown = $Prompt
+    if ($Default) { $shown = "$Prompt [$Default]" }
+    $v = Read-Host $shown
+    if ([string]::IsNullOrWhiteSpace($v)) { return $Default }
+    $v.Trim()
+}
+
+function ConvertTo-HubUri([string]$Url) {
+    # The address as a [Uri], or $null when it isn't an http:// or https:// one.
+    $u = $null
+    if ($Url -and [Uri]::TryCreate($Url.Trim(), [UriKind]::Absolute, [ref]$u) -and
+        ($u.Scheme -eq 'https' -or $u.Scheme -eq 'http')) { return $u }
+    return $null
+}
+
+function Read-HubUrl([string]$Default) {
+    for ($i = 0; $i -lt 5; $i++) {
+        $v = Read-Plain 'Hub address (the Get page shows it, e.g. https://hub.example.net/xrnmoni)' $Default
+        if (ConvertTo-HubUri $v) { return $v.Trim().TrimEnd('/') }
+        Write-Host "'$v' is not an http:// or https:// address." -ForegroundColor Red
+    }
+    Fail 'No hub address given: the Get page on the hub shows it.'
+}
+
+$hadTasks = @(Get-XrnTasks).Count -gt 0
+$ask = $Reconfigure -or -not (Test-Path -LiteralPath $XrnConfig)
+$url = Read-XrnConfigValue 'server_url'
+$device = Read-XrnConfigValue 'device'
+$token = Read-XrnConfigSecret 'token'
+if ($HubUrl) { $url = $HubUrl.Trim() }
+elseif ($WithHub -and ($ask -or -not $url)) { $url = "http://127.0.0.1:${HubPort}" }
+elseif ($ask -or -not $url) { $url = Read-HubUrl $url }
+$uri = ConvertTo-HubUri $url
+if (-not $uri) { Fail "'$url' is not an http:// or https:// address." }
+$url = $url.TrimEnd('/')
+
+# The token is pasted from the Get page on this same PC, so it is shown as it is typed.
+$makeToken = $false
+if ($DeviceToken) { $token = $DeviceToken.Trim() }
+elseif ($WithHub -and ($ask -or -not $token)) { $makeToken = $true }   # by this PC's hub, below
+elseif ($ask -or -not $token) {
+    $prompt = 'Device token (paste it from the Get page)'
+    if ($token) { $prompt += ' [Enter keeps the current one]' }
+    $typed = Read-Host $prompt
+    if ($typed -and $typed.Trim()) { $token = $typed.Trim() }
+}
+if (-not $token -and -not $makeToken) {
+    Fail 'A device token is needed: Devices on the dashboard makes one, and the Get page shows it.'
+}
+
+# The hub names the PC after its token (its answer below says so); a name is asked for only
+# when this PC's own hub makes the token.
+if ($DeviceName) { $device = $DeviceName.Trim() }
+elseif ($makeToken -and ($ask -or -not $device)) {
+    if (-not $device) { $device = $env:COMPUTERNAME }
+    $device = Read-Plain 'Name for this PC on the dashboard' $device
+}
+if (-not $device) { $device = $env:COMPUTERNAME }
+
+# Does the hub take this token? A typo used to install "fine" and record into a spool the hub
+# refused for ever, which only agent.log showed. A hub on this PC isn't running yet: it is
+# asked once it has started, below.
+$checkAfterStart = $WithHub -and $uri.IsLoopback
+if (-not $checkAfterStart) {
+    $tries = 0
+    while ($true) {
+        $tries++
+        $check = Test-XrnToken $url $token $device
+        Show-XrnToken $check.Result
+        if ($check.Result -ne 'wrong address') { break }
+        if ($HubUrl -or $tries -ge 5) {
+            Fail "Nothing was changed: $url answers, but not as an xrnmoni hub. The Get page on the hub shows its address."
+        }
+        $url = Read-HubUrl $url
+        $uri = ConvertTo-HubUri $url
+    }
+    $nothing = 'Nothing was installed'
+    $again = 'double-click install.bat again'
+    if ($hadTasks) {
+        $nothing = 'Nothing was changed: xrnmoni goes on as before'
+        $again = 'run install.bat -Reconfigure'
+    }
+    if ($check.Result -eq 'refused') {
+        Fail "$nothing. Copy the token again from the Get page (Devices on the dashboard makes a new one), then $again."
+    }
+    if ($check.Result -eq 'locked out') { Fail "$nothing. Wait 15 minutes, then $again." }
+    if ($check.Device) { $device = $check.Device }   # the name the hub files its posts under
+}
+if ($uri.Scheme -eq 'http' -and -not $uri.IsLoopback) {
+    Write-Host ('That address is plain HTTP, so the device token crosses the network unencrypted. ' +
+                "Use the hub's https:// address if it has one (Tailscale encrypts on its own).") -ForegroundColor Yellow
+}
 
 # --- 1. Python -------------------------------------------------------------------------------
 function Test-PythonExe([string]$Path) {
@@ -120,7 +226,6 @@ if ($UseExe) {
 Step 'Program'
 # An update: turn the tasks off (registering them again below turns them on), or their
 # 5-minute repetition could start the agent again while its files are being replaced.
-$hadTasks = @(Get-XrnTasks).Count -gt 0
 foreach ($t in @(Get-XrnTasks)) { Disable-ScheduledTask -TaskName $t.TaskName | Out-Null }
 if (@(Get-XrnProcesses).Count -gt 0) {
     Write-Host 'Stopping the running copy first...'
@@ -198,55 +303,13 @@ if ($WithHub) {
 }
 
 # --- 4. Config -------------------------------------------------------------------------------
-Step 'Settings'
-function Read-Plain([string]$Prompt, [string]$Default) {
-    $shown = $Prompt
-    if ($Default) { $shown = "$Prompt [$Default]" }
-    $v = Read-Host $shown
-    if ([string]::IsNullOrWhiteSpace($v)) { return $Default }
-    $v.Trim()
-}
-
-# Ask only for what isn't known yet, or for everything with -Reconfigure; what the command
-# line gives wins. Settings added to the file by hand are kept.
-$ask = $Reconfigure -or -not (Test-Path -LiteralPath $XrnConfig)
-$url = Read-XrnConfigValue 'server_url'
-$device = Read-XrnConfigValue 'device'
-$token = Read-XrnConfigSecret 'token'
-if ($HubUrl) { $url = $HubUrl }
-elseif ($WithHub -and ($ask -or -not $url)) { $url = "http://127.0.0.1:${HubPort}" }
-elseif ($ask -or -not $url) { $url = Read-Plain 'Hub address (e.g. https://hub.example.net/xrnmoni)' $url }
-$uri = $null
-if (-not $url -or -not [Uri]::TryCreate($url, [UriKind]::Absolute, [ref]$uri) -or
-    ($uri.Scheme -ne 'https' -and $uri.Scheme -ne 'http')) {
-    Fail "'$url' is not an http:// or https:// address."
-}
-$url = $url.TrimEnd('/')
-if ($uri.Scheme -eq 'http' -and -not $uri.IsLoopback) {
-    Write-Host ('That address is plain HTTP, so the device token crosses the network unencrypted. ' +
-                "Use the hub's https:// address if it has one (Tailscale encrypts on its own).") -ForegroundColor Yellow
-}
-if ($DeviceName) { $device = $DeviceName }
-elseif ($ask -or -not $device) {
-    if (-not $device) { $device = $env:COMPUTERNAME }
-    $device = Read-Plain 'Name for this PC on the dashboard' $device
-}
-if ($DeviceToken) { $token = $DeviceToken }
-elseif ($WithHub -and ($ask -or -not $token)) {
+Step 'Config'
+if ($makeToken) {
     $r = Invoke-Native $XrnVenvPy @($XrnHubScript, 'token', 'add', $device, '--data', $XrnHubData)
     if ($r.Code -ne 0) { Fail "Could not make a device token: $($r.Output)" }
     $token = (($r.Output -split "`n") | Where-Object { $_ -match '^xrnmoni_' } | Select-Object -First 1)
     Write-Host "Made a device token for '$device' on this PC's hub."
-} elseif ($ask -or -not $token) {
-    $prompt = "Device token for '$device' (on the hub: xrnmoni.py token add $device)"
-    if ($token) { $prompt += ' [Enter keeps the current one]' }
-    $secure = Read-Host $prompt -AsSecureString
-    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
-    try { $typed = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr).Trim() }
-    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
-    if ($typed) { $token = $typed }
 }
-if (-not $token) { Fail 'A device token is needed: make one on the hub with  xrnmoni.py token add <name>.' }
 
 # The browser extension posts to the agent on 127.0.0.1 with this secret, and only from the
 # origins listed. Chrome, Edge and Brave name it after the public key in its manifest, so its
@@ -269,29 +332,8 @@ $values = [ordered]@{
     bridge_secret = ConvertTo-TomlString (Protect-XrnText $secret)
     bridge_origins = '[' + (($origins | ForEach-Object { ConvertTo-TomlString $_ }) -join ', ') + ']'
 }
-$previousConfig = $null
-if (Test-Path -LiteralPath $XrnConfig) { $previousConfig = [IO.File]::ReadAllText($XrnConfig) }
 Write-XrnConfig $values
 Write-Host "Wrote $XrnConfig"
-
-# Does the hub take this token? A typo here used to install "fine" and record into a spool the
-# hub refused for ever, which only agent.log showed. A hub on this PC isn't running yet: its
-# check comes after it starts, below. On an update, a refused token puts the previous settings
-# back and starts xrnmoni with them again (it was stopped above), rather than leaving nothing
-# recording at all.
-$checkAfterStart = $WithHub -and $uri.IsLoopback
-if (-not $checkAfterStart) {
-    $check = Test-XrnToken $url $token $device
-    Show-XrnToken $check
-    if ($check -eq 'refused') {
-        if ($hadTasks -and $null -ne $previousConfig) {
-            [IO.File]::WriteAllText($XrnConfig, $previousConfig, (New-Object System.Text.UTF8Encoding($false)))
-            & (Join-Path $PSScriptRoot 'start.ps1') | Out-Null
-            Fail 'Not using a token the hub refuses: the previous settings are back, and xrnmoni runs with them.'
-        }
-        Fail 'Not starting with a token the hub refuses.'
-    }
-}
 
 # --- 5. Start at logon -----------------------------------------------------------------------
 Step 'Start at logon'
@@ -365,19 +407,24 @@ if ($NoStart) {
 Step 'Starting'
 & (Join-Path $PSScriptRoot 'start.ps1')
 $started = $LASTEXITCODE -eq 0
+$done = $started
 if ($checkAfterStart) {
     # the hub on this PC takes a moment to start listening
-    $check = 'unreachable'
-    for ($i = 0; $i -lt 10 -and $check -eq 'unreachable'; $i++) {
+    $check = Test-XrnToken $url $token $device
+    for ($i = 0; $i -lt 10 -and $check.Result -eq 'unreachable'; $i++) {
         Start-Sleep -Seconds 2
         $check = Test-XrnToken $url $token $device
     }
-    Show-XrnToken $check
+    Show-XrnToken $check.Result
+    if ($check.Device) { $device = $check.Device }
+    if (@('refused', 'locked out', 'wrong address') -contains $check.Result) { $done = $false }
 }
 
-Write-Host "`nDone." -ForegroundColor Green
-Write-Host "  Hub:     $(Read-XrnConfigValue 'server_url')"
-Write-Host "  Device:  $(Read-XrnConfigValue 'device')"
+if ($done) { Write-Host "`nDone." -ForegroundColor Green }
+elseif ($started) { Write-Host "`nInstalled, but the hub on this PC refuses its token: see the line above." -ForegroundColor Red }
+else { Write-Host "`nInstalled, but xrnmoni did not start: see the lines above, and the log below." -ForegroundColor Red }
+Write-Host "  Hub:     $url"
+Write-Host "  Device:  $device"
 Write-Host "  Config:  $XrnConfig"
 Write-Host "  Log:     $(Join-Path $XrnLogs 'agent.log')"
 Write-Host ''
@@ -388,5 +435,5 @@ if ($WithHub) {
     Write-Host "  Sign-in for the dashboard (once):  & `"$XrnVenvPy`" `"$XrnHubScript`" user add <name> --data `"$XrnHubData`""
 }
 Write-Host '  Check on it any time with windows\status.bat.'
-if (-not $started) { exit 1 }
+if (-not $done) { exit 1 }
 exit 0
