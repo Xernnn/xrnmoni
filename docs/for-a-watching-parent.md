@@ -36,7 +36,8 @@ Next time, just tap that button and sign in.
 - **Week** — the same, for the whole week.
 - A green dot means a device is being used right now.
 - Watching videos and playing games count as screen time, even when nobody touches the
-  keyboard (up to two hours at a stretch, so a video left playing overnight doesn't count).
+  keyboard, for up to two hours at a stretch: a video left playing all night counts for its
+  first two hours, then stops.
 - Anything in **amber** means the tally may be missing something, so mention it to the parent
   who set this up:
   - **Not recording** or **No data** (a striped stretch): the device was on, but nothing was
@@ -45,7 +46,10 @@ Next time, just tap that button and sign in.
     down.
   - A label such as **Extension · no posts** or **Usage access · off**: something on that
     device was turned off.
-  - **Clock**: the device's clock was changed.
+  - **Clock**: the device's clock was changed. **Clock · ahead**: its clock is so far ahead
+    that what it sends can't be shown.
+  - **Not recording · signed out**: the child signed out of their account while the laptop
+    stayed on.
 - Time in a **private** or **incognito** window shows only as "Private" — you see that it
   happened and for how long, never which pages.
 
