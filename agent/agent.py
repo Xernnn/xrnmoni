@@ -849,7 +849,7 @@ def _gap(start, end, why, limit, awake_for=None, slept=None):
     return stopped_events(start, min(end, start + ENDED_UNKNOWN_S), why)
 
 
-def recover(saved, now, boot_id, boot_at, limit, awake=None, sleeps=None):
+def recover(saved, now, boot_id, boot_at, limit, awake=None, sleeps=None, shutdowns=None):
     """What to send at start for the time since the last run, from its saved last tick:
 
     - the open interval's unsent part, up to that tick, when it didn't stop cleanly (a crash
@@ -863,7 +863,12 @@ def recover(saved, now, boot_id, boot_at, limit, awake=None, sleeps=None):
       `sleeps(start, end)` (Windows' log of its sleeps) says when it slept, where that clock
       can't be trusted (Modern Standby). Windows' Fast Startup keeps the boot across a
       "shutdown", so this is how a night after an End task isn't all "ended";
-    - in another boot, nothing more: the machine went off, and its boot says when it came back.
+    - in another boot, the time from that tick to the shutdown that ended its boot, where
+      `shutdowns(start, end)` (Windows' System log) says when that was: `stopped` for the part
+      it was awake (`sleeps` says when it slept; the awake clock is the old boot's), titled as
+      above. The hub takes a boot inside a gap as the device off up to it, so after End task,
+      hours of use and a shutdown, those hours showed nothing. With no shutdown in the log (the
+      power was lost) or no log, nothing: its boot says when it came back.
     """
     if not isinstance(saved, dict) or not _number(saved.get("wall")) or saved["wall"] > now:
         return []
@@ -886,9 +891,28 @@ def recover(saved, now, boot_id, boot_at, limit, awake=None, sleeps=None):
                 slept = sleeps(wall, now)
             except Exception as e:
                 log(f"[agent] the system's sleep log is unreadable: {e!r}")
-        why = {None: "ended", "logoff": "signed out"}.get(clean, "stopped")
-        out += _gap(wall, now, why, limit, awake_for, slept)
+        out += _gap(wall, now, _gap_title(clean), limit, awake_for, slept)
+    elif shutdowns and clean != "system" and not same_boot(saved, boot_id, boot_at) \
+            and min(boot_at, now) - wall > limit:
+        try:
+            ended = shutdowns(wall, min(boot_at, now))
+        except Exception as e:
+            ended = None
+            log(f"[agent] the system's shutdown log is unreadable: {e!r}")
+        if _number(ended) and ended - wall > limit:
+            slept = None
+            if sleeps:
+                try:
+                    slept = sleeps(wall, ended)
+                except Exception as e:
+                    log(f"[agent] the system's sleep log is unreadable: {e!r}")
+            out += _gap(wall, ended, _gap_title(clean), limit, None, slept)
     return out
+
+
+def _gap_title(clean):
+    """A gap's `stopped` title from how the run before it stopped."""
+    return {None: "ended", "logoff": "signed out"}.get(clean, "stopped")
 
 
 class Tracker:
@@ -1267,7 +1291,8 @@ def main():
 
     try:
         missed = recover(state.saved(), start, boot_id, state.boot_at, cfg.poll_interval + 10,
-                         awake=awake_now(), sleeps=getattr(backend, "sleep_periods", None))
+                         awake=awake_now(), sleeps=getattr(backend, "sleep_periods", None),
+                         shutdowns=getattr(backend, "shutdown_time", None))
     except Exception as e:
         missed = []
         log(f"[agent] last run's state unreadable: {e!r}")

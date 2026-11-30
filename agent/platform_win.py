@@ -363,6 +363,39 @@ def _iso(ts):
     return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(ts))
 
 
+def _events(xml_text):
+    """(time, provider, event id) of each Event in wevtutil's /f:xml output (Event elements one
+    after another), earliest first; ones without a time or an id are left out."""
+    import xml.etree.ElementTree as ET
+    root = ET.fromstring("<Events>" + (xml_text or "") + "</Events>")
+    out = []
+    for ev in root:
+        ident = ev.find("./{*}System/{*}EventID")
+        when = ev.find("./{*}System/{*}TimeCreated")
+        provider = ev.find("./{*}System/{*}Provider")
+        if ident is None or when is None:
+            continue
+        try:
+            out.append((_utc(when.get("SystemTime")), provider.get("Name") if provider is not None else None,
+                        int(ident.text)))
+        except (TypeError, ValueError):
+            continue
+    return sorted(out, key=lambda m: (m[0], m[2]))
+
+
+def _system_log(query, run=None):
+    """wevtutil's XML for the System log events `query` selects (an XPath filter). A standard
+    user may read the System log. Raises when wevtutil fails or takes too long."""
+    import subprocess
+    run = run or subprocess.run
+    done = run(["wevtutil", "qe", "System", f"/q:{query}", "/f:xml", "/c:2000"],
+               capture_output=True, text=True, errors="replace", timeout=WEVTUTIL_TIMEOUT_S,
+               creationflags=CREATE_NO_WINDOW)
+    if done.returncode != 0:
+        raise OSError(f"wevtutil said {done.returncode}: {(done.stderr or '').strip()[:200]}")
+    return done.stdout
+
+
 def parse_sleep_events(xml_text, start, end):
     """(from, to) sleeps within [start, end], earliest first and none overlapping, from
     wevtutil's /f:xml output (Event elements one after another). Each begin is closed only by
@@ -370,19 +403,7 @@ def parse_sleep_events(xml_text, start, end):
     before the window, from `start`; any other end with no begin of its kind before it says
     nothing (when the standby a 507 ends began isn't in the log, after a sleep and a wake, it
     was not the whole time since `start`). A sleep never seen to end ends at `end`."""
-    import xml.etree.ElementTree as ET
-    root = ET.fromstring("<Events>" + (xml_text or "") + "</Events>")
-    marks = []
-    for ev in root:
-        ident = ev.find("./{*}System/{*}EventID")
-        when = ev.find("./{*}System/{*}TimeCreated")
-        if ident is None or when is None:
-            continue
-        try:
-            marks.append((_utc(when.get("SystemTime")), int(ident.text)))
-        except (TypeError, ValueError):
-            continue
-    marks.sort()
+    marks = [(t, ident) for t, _, ident in _events(xml_text)]
     ends = {e: b for b, e in SLEEP_PAIRS.items() if e is not None}
     out, began = [], {}     # began: begin id -> when the sleep of that kind began
     for n, (t, ident) in enumerate(marks):
@@ -410,21 +431,56 @@ def sleep_periods(start, end, run=None):
     [(from, to), ...], or None when the log can't be read. The agent uses it where the awake
     clock can't be trusted (Modern Standby), to tell a night asleep from a night the agent
     wasn't running."""
-    import subprocess
     ids = " or ".join(f"EventID={i}" for i in sorted(SLEEP_BEGINS | SLEEP_ENDS))
     query = ("*[System[Provider[@Name='Microsoft-Windows-Kernel-Power'] and (" + ids + ")"
              f" and TimeCreated[@SystemTime>='{_iso(start - 600)}']"
              f" and TimeCreated[@SystemTime<='{_iso(end + 60)}']]]")
-    run = run or subprocess.run
     try:
-        done = run(["wevtutil", "qe", "System", f"/q:{query}", "/f:xml", "/c:2000"],
-                   capture_output=True, text=True, errors="replace", timeout=WEVTUTIL_TIMEOUT_S,
-                   creationflags=CREATE_NO_WINDOW)
-        if done.returncode != 0:
-            raise OSError(f"wevtutil said {done.returncode}: {(done.stderr or '').strip()[:200]}")
-        return parse_sleep_events(done.stdout, start, end)
+        return parse_sleep_events(_system_log(query, run), start, end)
     except Exception as e:
         _warn_once("system sleep log", e)
+        return None
+
+
+# When a boot shut down, from the same System log: User32's 1074 when a program or the user asked
+# for it, then Kernel-Power's 109 as the kernel begins it, EventLog's 6006 as the event log stops
+# and Kernel-General's 13 at the very end. A 1074 alone is a shutdown called off (or the power gone
+# before Windows went down). A power cut writes none of them, only Kernel-Power's 41 at the boot
+# after it.
+SHUTDOWN_ASKED = ("User32", 1074)
+SHUTDOWN_DONE = {("Microsoft-Windows-Kernel-Power", 109), ("EventLog", 6006),
+                 ("Microsoft-Windows-Kernel-General", 13)}
+SHUTDOWN_STEPS_S = 600   # from a shutdown asked for to its last step, at most
+
+
+def parse_shutdown(xml_text, start, end):
+    """When the first shutdown within [start, end] began, from wevtutil's /f:xml output: the
+    earliest of its marks (the 1074 that asked for it, when there is one) within
+    SHUTDOWN_STEPS_S before the first mark only a shutdown that happened writes. None when there
+    is no such mark."""
+    marks = [(t, (p, i)) for t, p, i in _events(xml_text)
+             if start <= t <= end and ((p, i) in SHUTDOWN_DONE or (p, i) == SHUTDOWN_ASKED)]
+    done = [t for t, key in marks if key in SHUTDOWN_DONE]
+    if not done:
+        return None
+    return min(t for t, _ in marks if done[0] - SHUTDOWN_STEPS_S <= t <= done[0])
+
+
+def shutdown_time(start, end, run=None):
+    """When the boot that was running at `start` shut down, before `end` (the start of this
+    one), from the System log: epoch seconds, or None when the log has no shutdown there (the
+    power was lost) or can't be read. The agent sends the awake time from its last tick in
+    that boot to this as not recording, when it wasn't stopped by the shutdown itself."""
+    kinds = SHUTDOWN_DONE | {SHUTDOWN_ASKED}
+    names = " or ".join(f"@Name='{p}'" for p in sorted({p for p, _ in kinds}))
+    ids = " or ".join(f"EventID={i}" for i in sorted({i for _, i in kinds}))
+    query = (f"*[System[Provider[{names}] and ({ids})"
+             f" and TimeCreated[@SystemTime>='{_iso(start)}']"
+             f" and TimeCreated[@SystemTime<='{_iso(end + 60)}']]]")
+    try:
+        return parse_shutdown(_system_log(query, run), start, end)
+    except Exception as e:
+        _warn_once("system shutdown log", e)
         return None
 
 
