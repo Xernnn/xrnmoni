@@ -80,8 +80,8 @@ const live = await import(pathToFileURL(path.join(here, "web", "live.js")).href)
 
 test("only the parts whose newest status isn't ok are shown, by their own names", () => {
   const info = { statuses: [{ part: "extension", state: "no posts" }, { part: "usage access", state: "ok" },
-    { part: "battery", state: "restricted" }, { part: "something new", state: "off" }] };
-  assert.deepEqual(live.problems(info), ["Extension · no posts", "Battery · restricted", "something new · off"]);
+    { part: "battery", state: "restricted" }, { part: "something new", state: "off" }, { part: "clock", state: "ahead" }] };
+  assert.deepEqual(live.problems(info), ["Extension · no posts", "Battery · restricted", "something new · off", "Clock · ahead"]);
   assert.deepEqual(live.problems({}), []);
   assert.deepEqual(live.problems(undefined), []);
 });

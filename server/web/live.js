@@ -11,6 +11,7 @@ const PARTS = {
   notifications: "Notifications",
   battery: "Battery",
   autostart: "Autostart",
+  clock: "Clock",
 };
 
 // Heard from within the last two minutes.
