@@ -1449,6 +1449,55 @@ class GapTest(HubTest):
                      *(ev("locked", night + i * 60, night + (i + 1) * 60) for i in range(10))], night + 600, device="quiet")
         self.assertEqual([[night + 600, T0 + 86400]], self.day(device="quiet")["gaps"])
 
+    def test_a_wake_takes_back_the_word_it_was_going_to_sleep(self):
+        # The display goes off (the agent's sleep point), the child moves the mouse (the display
+        # comes on: a wake point) and ends the agent in Task Manager. The sleep point was the newest
+        # word, so the laptop looked asleep: no "Not heard from", no No data.
+        now = time.time()
+        self.stored([ev("app", now - 4000, now - 3700, app="code"), ev("sleep", now - 3700, now - 3700),
+                     ev("idle", now - 3700, now - 3640), ev("wake", now - 3640), ev("idle", now - 3640, now - 3600)], now - 3600)
+        self.assertIsNotNone(self.device()["silent"])
+        night = T0 + 22 * 3600
+        self.stored([ev("app", night - 600, night - 60, app="game.exe"), ev("sleep", night - 60, night - 60),
+                     ev("wake", night - 20), ev("app", night - 20, night, app="Taskmgr.exe")], night + 5)
+        day = self.day()
+        self.assertEqual([[night, T0 + 86400]], day["gaps"])
+        self.assertEqual([], [m for m in day["marks"] if m[1] == "wake"])  # never drawn
+        self.assertNotIn("wake", day["totals"])
+        # Asleep, then woken with nothing more: asleep up to the wake, No data after it.
+        self.stored([ev("app", night - 600, night, app="game.exe"), ev("sleep", night, night), ev("wake", night + 3600)],
+                    night + 3600, device="pc")
+        self.assertEqual([[night + 3600, T0 + 86400]], self.day(device="pc")["gaps"])
+        # A wake with a length is still a point: it counts no time.
+        self.post([ev("wake", T0, T0 + 600)])
+        self.assertNotIn("wake", self.day()["totals"])
+
+    def test_a_sign_out_explains_no_quiet_but_a_boot_after_it_does(self):
+        # The child disables the agent's logon task, signs out and back in: the agent's last word
+        # is a shutdown titled "logoff", and it doesn't start again. That quiet isn't expected.
+        now = time.time()
+        self.stored([ev("app", now - 4000, now - 3700, app="code"), ev("shutdown", now - 3700, title="logoff")], now - 3700)
+        self.assertIsNotNone(self.device()["silent"])
+        self.stored([ev("app", T0, T0 + 600, app="code"), ev("shutdown", T0 + 600, title="logoff"),
+                     ev("app", T0 + 7200, T0 + 7800, app="code"), ev("shutdown", T0 + 7800)], T0 + 7800)
+        self.assertEqual([[T0 + 600, T0 + 7200]], self.day()["gaps"])
+        # Signed out, then the machine was shut down from the sign-in screen and started again:
+        # off up to the boot, as after any gap with a boot in it.
+        self.stored([ev("app", T0, T0 + 600, app="code"), ev("shutdown", T0 + 600, title="logoff"), ev("boot", T0 + 7000),
+                     ev("app", T0 + 7200, T0 + 7800, app="code"), ev("shutdown", T0 + 7800)], T0 + 7800, device="pc")
+        self.assertEqual([], self.day(device="pc")["gaps"])
+        # A shutdown said "system" or, by an older agent, nothing, still explains the quiet; any
+        # other reason doesn't.
+        for title, silent in (("system", False), (None, False), ("logoff", True), ("something new", True)):
+            name = f"t-{title}"
+            self.stored([ev("app", now - 4000, now - 3700, app="code"),
+                         ev("shutdown", now - 3700, **({"title": title} if title else {}))], now - 3700, device=name)
+            self.assertEqual(silent, self.device(name)["silent"] is not None, title)
+        # The machine started again after a shutdown, and its agent said nothing more: it is on.
+        self.stored([ev("app", now - 9000, now - 8700, app="code"), ev("shutdown", now - 8700, title="system"),
+                     ev("boot", now - 4000)], now - 3900, device="booted")
+        self.assertIsNotNone(self.device("booted")["silent"])
+
     def test_a_day_ending_after_the_word_it_went_to_sleep_has_no_no_data(self):
         # The laptop says it is going to sleep at 22:00 and posts the sleep itself only when it
         # wakes. Each morning, before it woke, the evening before showed "No data 2h".
