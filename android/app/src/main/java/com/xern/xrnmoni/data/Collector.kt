@@ -16,6 +16,18 @@ interface CollectMemo {
     fun noteRead(at: Long)
 }
 
+/** What asking the hub for its clock got ([Round.ask]). */
+sealed interface HubAnswer {
+    /** No answer: no network, the hub down or busy, or the phone backing off. */
+    data object None : HubAnswer
+
+    /** The token was refused: as with no token, nothing is read that could land in the wrong time. */
+    data object Refused : HubAnswer
+
+    /** The hub answered: the phone's clock is [skewMs] ahead of the hub's, null where it sent no Date. */
+    data class Clock(val skewMs: Long?) : HubAnswer
+}
+
 /** What the phone is like this round, read by the [Recorder] (none of it reachable off a phone). */
 class Round(
     /** The clock (System.currentTimeMillis). */
@@ -30,16 +42,19 @@ class Round(
     val health: () -> Map<String, String>,
     /** The usage history from begin to end (ms). */
     val read: (Long, Long) -> List<Usage>,
-    /** How far the phone's clock is ahead of the hub's (ms), asked of the hub; null when it didn't answer. */
-    val skew: () -> Long?,
+    /** Asks the hub how far the phone's clock is ahead of its own ([HubAnswer]). */
+    val ask: () -> HubAnswer,
     /** Whether the hub can be asked at all (a hub and a token it hasn't refused). */
     val canAsk: Boolean,
+    /** Whether this is the round of the screen coming on or the phone unlocked: a `wake` point goes first. */
+    val wake: Boolean = false,
 )
 
 /**
- * The reading half of a round: the clock check, the hub's clock in a new boot, the parts' statuses,
- * the boot, and the usage history since the last round, into the outbox. Every time it queues is the
- * time as it happened (the offset taken off), and so is the time it queues them at.
+ * The reading half of a round: the clock check, the hub's clock in a new boot, the screen coming on
+ * or the phone unlocked, the parts' statuses, the boot, and the usage history since the last round,
+ * into the outbox. Every time it queues is the time as it happened (the offset taken off), and so
+ * is the time it queues them at.
  */
 class Collector(
     private val memo: CollectMemo,
@@ -64,11 +79,29 @@ class Collector(
             // A new boot, or the first run: the clock may have been set where no run saw it, and the
             // history moved with it. The hub's clock says by how much; until it answers, the history
             // waits (the phone keeps a week of it), except where the hub can't answer for a long while.
-            val skew = if (r.canAsk) r.skew() else null
-            if (skew == null && (!r.canAsk || r.elapsed < WAIT_MS)) return
+            // An answer without a Date is the hub there with its clock unknown: no use waiting for
+            // one, so it is read at once, as after the long wait. Without a token, or with one the hub
+            // refused, nothing is read.
+            if (!r.canAsk) return
+            val skew = when (val answer = r.ask()) {
+                is HubAnswer.Clock -> answer.skewMs
+                HubAnswer.Refused -> return
+                HubAnswer.None -> if (r.elapsed < WAIT_MS) return else null
+            }
             val step = tracker.rebase(state, skew, now, r.boot)
             state = step.state
             outbox.add(step.events, now - state.offset)
+            track.write(state)
+        }
+        val woke = state.wokeAt
+        if (r.wake && (woke == null || now > woke)) {
+            // The screen came on, or the phone was unlocked. The history of it is read a round or
+            // two later, and what it opens goes only once a whole minute of it is over: until then
+            // the hub's newest word would be the sleep, or the lock screen's stretch, both of which
+            // excuse a phone's quiet, and recording stopped right after the phone is unlocked would
+            // pass for the phone still put down. This point says at once that it isn't.
+            outbox.add(listOf(tracker.wakeEvent(now, "${r.boot} ${r.elapsed}", state.offset)), now - state.offset)
+            state = state.copy(wokeAt = now)
             track.write(state)
         }
         // What the phone allows goes to the parents even when it allows nothing to be recorded.
@@ -97,6 +130,9 @@ class Collector(
     }
 
     companion object {
+        /** The broadcasts whose round is a [Round.wake]: the screen coming on, and the phone unlocked. */
+        val WAKE_ACTIONS = setOf("android.intent.action.SCREEN_ON", "android.intent.action.USER_PRESENT")
+
         const val FIRST_MS = 3_600_000L // the first round reads the last hour
         const val KEPT_MS = 7 * 86_400_000L // never further back than the phone keeps
         const val LAG_MS = 2_000L // events that land a moment late are still read

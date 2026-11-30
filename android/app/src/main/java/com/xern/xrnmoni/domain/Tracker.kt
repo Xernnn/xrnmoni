@@ -39,7 +39,8 @@ data class Open(val type: String, val pkg: String? = null, val label: String? = 
  * boot (SystemClock.elapsedRealtime) at the last run, for [Tracker.clock]. [offset]: how far the
  * phone's clock is ahead of the time (ms), from the changes seen; every time sent has it taken off.
  * [anchored]: the boot in which this state was last checked against the hub's clock
- * ([Tracker.rebase]); the history is read only in that boot.
+ * ([Tracker.rebase]); the history is read only in that boot. [wokeAt]: the last `wake` point's
+ * time, in the phone's clock.
  */
 @Serializable
 data class TrackState(
@@ -55,6 +56,7 @@ data class TrackState(
     val elapsed: Long? = null,
     val offset: Long = 0,
     val anchored: String? = null,
+    val wokeAt: Long? = null,
 )
 
 /** A run's outcome: the state for the next run and the events to send. */
@@ -173,6 +175,7 @@ class Tracker(
         cursor = s.cursor + by,
         alive = s.alive + by,
         open = s.open?.let { it.copy(start = it.start + by, sent = it.sent + by) },
+        wokeAt = s.wokeAt?.plus(by),
     )
 
     private fun clockPoint(jump: Long, at: Long, boot: String, key: Any) = Event(
@@ -187,11 +190,18 @@ class Tracker(
     /** The boot this phone runs in, once per boot: its id comes from the boot count. */
     fun bootEvent(bootMs: Long, bootKey: Any, offset: Long = 0): Event = point("boot", bootMs, bootKey, offset)
 
+    /**
+     * The screen coming on or the phone unlocked, as a point at [ms]: the hub takes it as the
+     * phone's newest word, so a sleep or a lock screen sent before it no longer explains a silence
+     * after it. [key] tells one from the next (the boot and the time since boot).
+     */
+    fun wakeEvent(ms: Long, key: Any, offset: Long = 0): Event = point("wake", ms, key, offset)
+
     private fun apply(s: TrackState, u: Usage, out: MutableList<Event>): TrackState = when (u.type) {
         UsageType.SCREEN_INTERACTIVE -> s.copy(screenOn = true)
         UsageType.SCREEN_NON_INTERACTIVE -> s.copy(screenOn = false)
         UsageType.KEYGUARD_SHOWN -> s.copy(locked = true)
-        UsageType.KEYGUARD_HIDDEN -> s.copy(locked = false)
+        UsageType.KEYGUARD_HIDDEN -> unlock(s, u.time, out)
         UsageType.ACTIVITY_RESUMED -> s.copy(front = u.pkg, frontClass = u.cls)
         // Android 10 and later stop the activity after the next one resumes, so this ends only an
         // app that nothing has replaced (back to a screen with no activity). A pause alone doesn't:
@@ -214,6 +224,23 @@ class Tracker(
             off.copy(screenOn = true, locked = true, front = null, frontClass = null)
         }
         else -> s
+    }
+
+    /**
+     * The lock screen gone at [t]. The unlock's round sent a `wake` at once, but its broadcast can
+     * come before the history has the lock screen gone: the locked stretch then ends after that
+     * wake, and a locked phone's quiet is excused. Where a wake went during the stretch and before
+     * its end, the stretch ends here and a wake at the same moment follows it, which the hub takes
+     * as the later word. A stretch no wake went in (history read late) gets none.
+     */
+    private fun unlock(s: TrackState, t: Long, out: MutableList<Event>): TrackState {
+        val unlocked = s.copy(locked = false)
+        val open = s.open
+        val woke = s.wokeAt
+        if (open?.type != "locked" || woke == null || woke < open.start || woke >= t) return unlocked
+        val ended = settle(unlocked, t, out)
+        out += point("wake", t, "unlock $t", s.offset)
+        return ended.copy(wokeAt = t)
     }
 
     private fun want(s: TrackState): Pair<String, String?>? = when {

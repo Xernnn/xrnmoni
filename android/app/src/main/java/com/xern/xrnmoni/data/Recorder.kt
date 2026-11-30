@@ -31,12 +31,16 @@ class Recorder(
     @Volatile var needsNetwork = false
         private set
 
-    /** Reads and sends; [force] sends even while backing off (the network just came back, Send). */
-    suspend fun tick(force: Boolean = false) = mutex.withLock {
+    /**
+     * Reads and sends; [force] sends even while backing off (the network just came back, Send).
+     * [wake]: the screen just came on or the phone was unlocked; a `wake` point is queued and sent at
+     * once, backing off or not.
+     */
+    suspend fun tick(force: Boolean = false, wake: Boolean = false) = mutex.withLock {
         withContext(Dispatchers.IO) {
             val now = System.currentTimeMillis()
-            runCatching { collect(now, force) }
-            runCatching { send(now, force) }
+            runCatching { collect(now, force || wake, wake) }
+            runCatching { send(now, force || wake) }
             prefs.publish()
         }
     }
@@ -55,7 +59,7 @@ class Recorder(
         }
     }
 
-    private fun collect(now: Long, force: Boolean) {
+    private fun collect(now: Long, force: Boolean, wake: Boolean = false) {
         val elapsed = SystemClock.elapsedRealtime()
         val count = Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1)
         // Without a boot count, the boot time to the nearest 10 s stands for the boot, as on the desktop.
@@ -71,36 +75,44 @@ class Recorder(
                 allowed = allowed,
                 health = { health(allowed) },
                 read = usage::read,
-                skew = { probe(now, force) },
+                ask = { probe(now, force) },
                 canAsk = canAsk,
+                wake = wake,
             ),
         )
     }
 
     /**
      * Asks the hub for its clock with an empty batch (the token check the hub answers 200 or 401):
-     * how far the phone's clock is ahead of it, or null when it didn't answer. It backs off as [send]
-     * does, so a phone with no network doesn't ask every minute.
+     * how far the phone's clock is ahead of it (unknown where the answer had no Date), or that it
+     * didn't answer or refused the token. It backs off as [send] does, so a phone with no network
+     * doesn't ask every minute.
      */
-    private fun probe(now: Long, force: Boolean): Long? {
+    private fun probe(now: Long, force: Boolean): HubAnswer {
         val gen = prefs.tokenGen
-        val token = prefs.token ?: return null
-        val hub = hubAddress(prefs.hub, local = com.xern.xrnmoni.BuildConfig.DEBUG) ?: return null
-        if (prefs.tokenRefused || (!force && now < nextTry)) return null
+        val token = prefs.token ?: return HubAnswer.None
+        val hub = hubAddress(prefs.hub, local = com.xern.xrnmoni.BuildConfig.DEBUG) ?: return HubAnswer.None
+        if (prefs.tokenRefused) return HubAnswer.Refused
+        if (!force && now < nextTry) return HubAnswer.None
         val sender = sender(hub, token)
         val post = sender.post(emptyList())
         prefs.posted(System.currentTimeMillis(), post.status)
-        when (post) {
+        return when (post) {
             is Post.Ok -> {
                 failures = 0
                 needsNetwork = false
-                return sender.skewMs
+                HubAnswer.Clock(sender.skewMs)
             }
-            Post.Unauthorized -> prefs.refuse(gen)
-            is Post.Keep -> backOff(post, now)
-            is Post.Refused -> {}
+            Post.Unauthorized -> {
+                prefs.refuse(gen)
+                HubAnswer.Refused
+            }
+            is Post.Keep -> {
+                backOff(post, now)
+                HubAnswer.None
+            }
+            is Post.Refused -> HubAnswer.None
         }
-        return null
     }
 
     private fun sender(hub: String, token: String) = Sender(

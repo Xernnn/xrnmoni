@@ -335,10 +335,16 @@ def awake_seconds():
 
 
 # Windows' own record of its sleeps (Microsoft-Windows-Kernel-Power in the System log, which a
-# standard user may read): when each began and ended. 42 / 107 sleep and resume, 506 / 507
-# Modern Standby entered and left, 109 / 27 a shutdown and the boot after it (Fast Startup
-# keeps the boot, so the agent finds itself in the same one).
-SLEEP_BEGINS, SLEEP_ENDS = {42, 506, 109}, {107, 507, 27}
+# standard user may read): when each began and ended, each kind with its own end. 42 / 107 a
+# sleep or hibernation and the resume from it, 506 / 507 Modern Standby entered and left (a
+# standby that hibernates logs 42 inside it, then 107 and 507 on the wake), 109 a shutdown.
+# The end of a shutdown is the boot after it, which is Kernel-Boot's event 27, not
+# Kernel-Power's, so the query never returns it: a shutdown lasts to the end of the window,
+# the agent's start at the sign-in after that boot. (Fast Startup keeps the boot across a
+# shutdown, so the agent finds itself in the same one.)
+SLEEP_PAIRS = {42: 107, 506: 507, 109: None}
+SLEEP_BEGINS = set(SLEEP_PAIRS)
+SLEEP_ENDS = {e for e in SLEEP_PAIRS.values() if e is not None}
 WEVTUTIL_TIMEOUT_S = 10
 CREATE_NO_WINDOW = 0x08000000   # wevtutil is a console program: no window flashing up
 
@@ -357,34 +363,67 @@ def _iso(ts):
     return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(ts))
 
 
-def parse_sleep_events(xml_text, start, end):
-    """(from, to) sleeps within [start, end] from wevtutil's /f:xml output (Event elements
-    one after another). A sleep that was going on at `start` begins there; one never seen to
-    end ends at `end`."""
+def _events(xml_text):
+    """(time, provider, event id) of each Event in wevtutil's /f:xml output (Event elements one
+    after another), earliest first; ones without a time or an id are left out."""
     import xml.etree.ElementTree as ET
     root = ET.fromstring("<Events>" + (xml_text or "") + "</Events>")
-    marks = []
+    out = []
     for ev in root:
         ident = ev.find("./{*}System/{*}EventID")
         when = ev.find("./{*}System/{*}TimeCreated")
+        provider = ev.find("./{*}System/{*}Provider")
         if ident is None or when is None:
             continue
         try:
-            marks.append((_utc(when.get("SystemTime")), int(ident.text)))
+            out.append((_utc(when.get("SystemTime")), provider.get("Name") if provider is not None else None,
+                        int(ident.text)))
         except (TypeError, ValueError):
             continue
-    marks.sort()
-    out, began = [], None
-    for t, ident in marks:
-        if ident in SLEEP_BEGINS:
-            if began is None:
-                began = t
-        elif ident in SLEEP_ENDS:
-            out.append((start if began is None else began, t))
-            began = None
-    if began is not None:
-        out.append((began, end))
-    return [(max(a, start), min(b, end)) for a, b in out if min(b, end) > max(a, start)]
+    return sorted(out, key=lambda m: (m[0], m[2]))
+
+
+def _system_log(query, run=None):
+    """wevtutil's XML for the System log events `query` selects (an XPath filter). A standard
+    user may read the System log. Raises when wevtutil fails or takes too long."""
+    import subprocess
+    run = run or subprocess.run
+    done = run(["wevtutil", "qe", "System", f"/q:{query}", "/f:xml", "/c:2000"],
+               capture_output=True, text=True, errors="replace", timeout=WEVTUTIL_TIMEOUT_S,
+               creationflags=CREATE_NO_WINDOW)
+    if done.returncode != 0:
+        raise OSError(f"wevtutil said {done.returncode}: {(done.stderr or '').strip()[:200]}")
+    return done.stdout
+
+
+def parse_sleep_events(xml_text, start, end):
+    """(from, to) sleeps within [start, end], earliest first and none overlapping, from
+    wevtutil's /f:xml output (Event elements one after another). Each begin is closed only by
+    its own kind's end (SLEEP_PAIRS). An end seen first of all closes a sleep that was going on
+    before the window, from `start`; any other end with no begin of its kind before it says
+    nothing (when the standby a 507 ends began isn't in the log, after a sleep and a wake, it
+    was not the whole time since `start`). A sleep never seen to end ends at `end`."""
+    marks = [(t, ident) for t, _, ident in _events(xml_text)]
+    ends = {e: b for b, e in SLEEP_PAIRS.items() if e is not None}
+    out, began = [], {}     # began: begin id -> when the sleep of that kind began
+    for n, (t, ident) in enumerate(marks):
+        if ident in SLEEP_PAIRS:
+            began.setdefault(ident, t)
+        elif ident in ends:
+            if ends[ident] in began:
+                out.append((began.pop(ends[ident]), t))
+            elif n == 0:
+                out.append((start, t))
+    out += [(t, end) for t in began.values()]
+    merged = []
+    for a, b in sorted((max(a, start), min(b, end)) for a, b in out):
+        if b <= a:
+            continue
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    return merged
 
 
 def sleep_periods(start, end, run=None):
@@ -392,21 +431,56 @@ def sleep_periods(start, end, run=None):
     [(from, to), ...], or None when the log can't be read. The agent uses it where the awake
     clock can't be trusted (Modern Standby), to tell a night asleep from a night the agent
     wasn't running."""
-    import subprocess
     ids = " or ".join(f"EventID={i}" for i in sorted(SLEEP_BEGINS | SLEEP_ENDS))
     query = ("*[System[Provider[@Name='Microsoft-Windows-Kernel-Power'] and (" + ids + ")"
              f" and TimeCreated[@SystemTime>='{_iso(start - 600)}']"
              f" and TimeCreated[@SystemTime<='{_iso(end + 60)}']]]")
-    run = run or subprocess.run
     try:
-        done = run(["wevtutil", "qe", "System", f"/q:{query}", "/f:xml", "/c:2000"],
-                   capture_output=True, text=True, errors="replace", timeout=WEVTUTIL_TIMEOUT_S,
-                   creationflags=CREATE_NO_WINDOW)
-        if done.returncode != 0:
-            raise OSError(f"wevtutil said {done.returncode}: {(done.stderr or '').strip()[:200]}")
-        return parse_sleep_events(done.stdout, start, end)
+        return parse_sleep_events(_system_log(query, run), start, end)
     except Exception as e:
         _warn_once("system sleep log", e)
+        return None
+
+
+# When a boot shut down, from the same System log: User32's 1074 when a program or the user asked
+# for it, then Kernel-Power's 109 as the kernel begins it, EventLog's 6006 as the event log stops
+# and Kernel-General's 13 at the very end. A 1074 alone is a shutdown called off (or the power gone
+# before Windows went down). A power cut writes none of them, only Kernel-Power's 41 at the boot
+# after it.
+SHUTDOWN_ASKED = ("User32", 1074)
+SHUTDOWN_DONE = {("Microsoft-Windows-Kernel-Power", 109), ("EventLog", 6006),
+                 ("Microsoft-Windows-Kernel-General", 13)}
+SHUTDOWN_STEPS_S = 600   # from a shutdown asked for to its last step, at most
+
+
+def parse_shutdown(xml_text, start, end):
+    """When the first shutdown within [start, end] began, from wevtutil's /f:xml output: the
+    earliest of its marks (the 1074 that asked for it, when there is one) within
+    SHUTDOWN_STEPS_S before the first mark only a shutdown that happened writes. None when there
+    is no such mark."""
+    marks = [(t, (p, i)) for t, p, i in _events(xml_text)
+             if start <= t <= end and ((p, i) in SHUTDOWN_DONE or (p, i) == SHUTDOWN_ASKED)]
+    done = [t for t, key in marks if key in SHUTDOWN_DONE]
+    if not done:
+        return None
+    return min(t for t, _ in marks if done[0] - SHUTDOWN_STEPS_S <= t <= done[0])
+
+
+def shutdown_time(start, end, run=None):
+    """When the boot that was running at `start` shut down, before `end` (the start of this
+    one), from the System log: epoch seconds, or None when the log has no shutdown there (the
+    power was lost) or can't be read. The agent sends the awake time from its last tick in
+    that boot to this as not recording, when it wasn't stopped by the shutdown itself."""
+    kinds = SHUTDOWN_DONE | {SHUTDOWN_ASKED}
+    names = " or ".join(f"@Name='{p}'" for p in sorted({p for p, _ in kinds}))
+    ids = " or ".join(f"EventID={i}" for i in sorted({i for _, i in kinds}))
+    query = (f"*[System[Provider[{names}] and ({ids})"
+             f" and TimeCreated[@SystemTime>='{_iso(start)}']"
+             f" and TimeCreated[@SystemTime<='{_iso(end + 60)}']]]")
+    try:
+        return parse_shutdown(_system_log(query, run), start, end)
+    except Exception as e:
+        _warn_once("system shutdown log", e)
         return None
 
 
@@ -414,8 +488,9 @@ _stop_reason = None
 
 
 def stop_reason(signum=None):
-    """Why the agent was asked to stop: "system" when Windows ends the session (logoff,
-    shutdown), "stopped" for anything else (windows\\stop.ps1, taskkill, a closed console)."""
+    """Why the agent was asked to stop: "system" when Windows shuts down or restarts,
+    "logoff" when the user signs out, "stopped" for anything else (windows\\stop.ps1,
+    taskkill, a closed console, Restart Manager)."""
     return _stop_reason or "stopped"
 
 
@@ -449,7 +524,7 @@ def _interrupt_main(reason):
     Windows sends no signals to a windowed process, so this is the only way to reach it."""
     global _stop_reason
     log.info("stopping: %s", reason)
-    _stop_reason = "system" if reason == "session end" else "stopped"
+    _stop_reason = {"session end": "system", "logoff": "logoff"}.get(reason, "stopped")
     sig = signal.SIGTERM if callable(signal.getsignal(signal.SIGTERM)) else signal.SIGINT
     try:
         _thread.interrupt_main(sig)
@@ -457,8 +532,10 @@ def _interrupt_main(reason):
         _thread.interrupt_main()
 
 
-ENDSESSION_CLOSEAPP = 0x00000001
-_power = {"suspend": None, "resume": None, "display_off": None, "display_on": None}
+# WM_ENDSESSION's lParam (WinUser.h): no flag is the system shutting down or restarting.
+ENDSESSION_CLOSEAPP = 0x00000001   # Restart Manager closing this program
+ENDSESSION_LOGOFF = 0x80000000     # the user signing out
+_power ={"suspend": None, "resume": None, "display_off": None, "display_on": None}
 
 
 def watch_power(on_suspend=None, on_resume=None, on_display_off=None, on_display_on=None):
@@ -529,8 +606,14 @@ class _SessionEnd:
         if msg == WM_ENDSESSION:
             if wparam:    # it is ending: once we return, Windows may end the process
                 # ENDSESSION_CLOSEAPP: not the session, Restart Manager closing this program
-                # (an installer replacing files it holds); it is a stop, and a gap follows
-                self._stop("close app" if lparam & ENDSESSION_CLOSEAPP else "session end")
+                # (an installer replacing files it holds); it is a stop, and a gap follows.
+                # ENDSESSION_LOGOFF: the user signing out, while the machine stays on.
+                if lparam & ENDSESSION_CLOSEAPP:
+                    self._stop("close app")
+                elif lparam & ENDSESSION_LOGOFF:
+                    self._stop("logoff")
+                else:
+                    self._stop("session end")
                 self.exited.wait(self.wait)
             return 0
         if msg == WM_CLOSE:   # taskkill /pid (without /f), windows/stop.ps1
@@ -543,7 +626,8 @@ class _SessionEnd:
         Python's own; closing the console, logoff and shutdown end the process as soon as
         this returns, so stop the agent and wait for it first."""
         if event in (CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT):
-            self._stop("console closed" if event == CTRL_CLOSE_EVENT else "session end")
+            self._stop({CTRL_CLOSE_EVENT: "console closed",
+                        CTRL_LOGOFF_EVENT: "logoff"}.get(event, "session end"))
             self.exited.wait(self.wait)
             return True
         return False
@@ -569,6 +653,12 @@ def start_session_watch(on_end=_interrupt_main, wait=5.0):
     except Exception as e:
         _warn_once("session watch", e)
     return _watching
+
+
+def unprotect(blob):
+    """The bytes DPAPI sealed for this Windows account (windows\\install.ps1 seals the device
+    token and the bridge secret so). Raises OSError when this account can't unseal them."""
+    return _get_api().unprotect(blob)
 
 
 def claim_single_instance(name):
@@ -847,6 +937,35 @@ class _Win32:
         if not self.powrprof.GetPwrCapabilities(buf):
             raise self._error()
         return bool(buf[20])
+
+    def unprotect(self, blob):
+        """CryptUnprotectData (crypt32) on what [Security.Cryptography.ProtectedData]::Protect
+        sealed with CurrentUser scope and no entropy. .NET passes that as an empty DATA_BLOB,
+        so the same goes here. The result is LocalAlloc'd: LocalFree after copying it."""
+        w = self.w
+
+        class DATA_BLOB(ctypes.Structure):   # CRYPT_INTEGER_BLOB: DWORD cbData; BYTE *pbData
+            _fields_ = [("cbData", w.DWORD), ("pbData", ctypes.POINTER(ctypes.c_ubyte))]
+
+        crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+        fn = crypt32.CryptUnprotectData
+        fn.restype = w.BOOL
+        fn.argtypes = [ctypes.POINTER(DATA_BLOB), ctypes.POINTER(w.LPWSTR), ctypes.POINTER(DATA_BLOB),
+                       w.LPVOID, w.LPVOID, w.DWORD, ctypes.POINTER(DATA_BLOB)]
+        self.kernel32.LocalFree.restype = w.HLOCAL
+        self.kernel32.LocalFree.argtypes = [w.HLOCAL]
+        CRYPTPROTECT_UI_FORBIDDEN = 0x1
+        blob = bytes(blob)
+        buf = (ctypes.c_ubyte * max(len(blob), 1)).from_buffer_copy(blob.ljust(1, b"\0"))
+        sealed = DATA_BLOB(len(blob), ctypes.cast(buf, ctypes.POINTER(ctypes.c_ubyte)))
+        entropy, out = DATA_BLOB(0, None), DATA_BLOB()
+        if not fn(ctypes.byref(sealed), None, ctypes.byref(entropy), None, None,
+                  CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(out)):
+            raise self._error()
+        try:
+            return ctypes.string_at(out.pbData, out.cbData)
+        finally:
+            self.kernel32.LocalFree(ctypes.cast(out.pbData, w.HLOCAL))
 
     def session_locked(self):
         buf, size = ctypes.c_void_p(), self.w.DWORD()
