@@ -16,6 +16,18 @@ interface CollectMemo {
     fun noteRead(at: Long)
 }
 
+/** What asking the hub for its clock got ([Round.ask]). */
+sealed interface HubAnswer {
+    /** No answer: no network, the hub down or busy, or the phone backing off. */
+    data object None : HubAnswer
+
+    /** The token was refused: as with no token, nothing is read that could land in the wrong time. */
+    data object Refused : HubAnswer
+
+    /** The hub answered: the phone's clock is [skewMs] ahead of the hub's, null where it sent no Date. */
+    data class Clock(val skewMs: Long?) : HubAnswer
+}
+
 /** What the phone is like this round, read by the [Recorder] (none of it reachable off a phone). */
 class Round(
     /** The clock (System.currentTimeMillis). */
@@ -30,8 +42,8 @@ class Round(
     val health: () -> Map<String, String>,
     /** The usage history from begin to end (ms). */
     val read: (Long, Long) -> List<Usage>,
-    /** How far the phone's clock is ahead of the hub's (ms), asked of the hub; null when it didn't answer. */
-    val skew: () -> Long?,
+    /** Asks the hub how far the phone's clock is ahead of its own ([HubAnswer]). */
+    val ask: () -> HubAnswer,
     /** Whether the hub can be asked at all (a hub and a token it hasn't refused). */
     val canAsk: Boolean,
     /** Whether this is the round of the screen coming on: a `wake` point goes first. */
@@ -67,8 +79,15 @@ class Collector(
             // A new boot, or the first run: the clock may have been set where no run saw it, and the
             // history moved with it. The hub's clock says by how much; until it answers, the history
             // waits (the phone keeps a week of it), except where the hub can't answer for a long while.
-            val skew = if (r.canAsk) r.skew() else null
-            if (skew == null && (!r.canAsk || r.elapsed < WAIT_MS)) return
+            // An answer without a Date is the hub there with its clock unknown: no use waiting for
+            // one, so it is read at once, as after the long wait. Without a token, or with one the hub
+            // refused, nothing is read.
+            if (!r.canAsk) return
+            val skew = when (val answer = r.ask()) {
+                is HubAnswer.Clock -> answer.skewMs
+                HubAnswer.Refused -> return
+                HubAnswer.None -> if (r.elapsed < WAIT_MS) return else null
+            }
             val step = tracker.rebase(state, skew, now, r.boot)
             state = step.state
             outbox.add(step.events, now - state.offset)

@@ -2,6 +2,7 @@ package com.xern.xrnmoni
 
 import com.xern.xrnmoni.data.CollectMemo
 import com.xern.xrnmoni.data.Collector
+import com.xern.xrnmoni.data.HubAnswer
 import com.xern.xrnmoni.data.Outbox
 import com.xern.xrnmoni.data.Round
 import com.xern.xrnmoni.data.TrackFile
@@ -60,6 +61,8 @@ class CollectorTest {
         var bootAt = at(8, 0)
         var asked = 0
         var allowed = true
+        var dated = true // the hub's answers carry a Date
+        var refused = false // the hub refuses the token
 
         fun round(now: Long, wake: Boolean = false) = collector.collect(
             Round(
@@ -69,7 +72,14 @@ class CollectorTest {
                 allowed = allowed,
                 health = { mapOf("usage access" to if (allowed) "ok" else "off") },
                 read = { b, e -> history.map { it.copy(time = it.time + shift) }.filter { it.time >= b && it.time < e } },
-                skew = { asked++; if (online) shift else null },
+                ask = {
+                    asked++
+                    when {
+                        refused -> HubAnswer.Refused.also { canAsk = false } // as Prefs.refuse
+                        !online -> HubAnswer.None
+                        else -> HubAnswer.Clock(if (dated) shift else null)
+                    }
+                },
                 canAsk = canAsk,
                 wake = wake,
             ),
@@ -198,6 +208,25 @@ class CollectorTest {
         phone.online = false
         phone.rounds(at(10, 1), at(10, 25))
         assertEquals(secs(at(10, 24) - at(10, 0)), intervals(queued()).filter { it.type == "app" }.sumOf { it.duration }, 1e-6)
+    }
+
+    @Test fun aHubThatAnswersWithoutADateLetsTheHistoryBeReadAtOnce() {
+        // The hub is there, its clock unknown: waiting half a day for a Date that never comes
+        // would only hold the history back, as on the long wait without the hub.
+        val phone = Phone(day.take(3))
+        phone.dated = false
+        phone.rounds(at(10, 1), at(10, 25))
+        assertEquals(secs(at(10, 24) - at(10, 0)), intervals(queued()).filter { it.type == "app" }.sumOf { it.duration }, 1e-6)
+        assertEquals(1, phone.asked)
+    }
+
+    @Test fun aRefusedTokenReadsNothingEvenAfterHalfADayWithoutTheHub() {
+        val phone = Phone(day.take(3))
+        phone.bootAt = at(10, 0) - 13 * 3_600_000L
+        phone.refused = true
+        phone.rounds(at(10, 1), at(10, 25))
+        assertTrue(queued().isEmpty())
+        assertEquals(1, phone.asked)
     }
 
     @Test fun withNoTokenNothingIsReadThatCouldBeInTheWrongTime() {
