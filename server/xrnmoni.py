@@ -110,7 +110,10 @@ SILENT_PHONE_S = 2700  # a phone posts at least every 15 minutes, and later when
 PRIVATE = "Private"  # what agents send for a private window's title and a private tab's page
 DEVICE_NAME = re.compile(r"[^\x00-\x1f\x7f]{1,64}")
 MERGE_GAP_S = 5  # pieces of the same thing this close are one stretch on the timeline
-LATE_AWAY_S = 600  # an away stretch received this much later than app time over it doesn't erase it
+# Nothing is drawn or counted further than this past when it reached the hub: an agent posts what
+# has happened, and the hub takes events dated up to AHEAD_S ahead only so a clock a little fast
+# isn't refused. A made-up "sleep" over the next nine minutes shows only as those minutes come.
+ARRIVED_S = 180
 PIECE_S = 60.0  # unerased() looks at active time in pieces no longer than this
 TOP = 50
 RETAIN_DAYS = 400
@@ -472,10 +475,10 @@ class Store:
                    LIMIT 1""", (device, after, at)).fetchone() is not None
 
     def latest(self, device):
-        """The device's newest events, newest first."""
+        """The device's newest events, newest first, with when each reached the hub."""
         with self.lock:
             return self.db.execute(
-                """SELECT type, app, title, url, domain, ts_start, ts_end FROM events
+                """SELECT type, app, title, url, domain, ts_start, ts_end, created_at FROM events
                    WHERE device=? ORDER BY ts_start DESC LIMIT 50""", (device,)).fetchall()
 
     def rows(self, device, since, until):
@@ -536,16 +539,42 @@ class Store:
 # ---- what a day adds up to ----------------------------------------------------------------------
 
 def one_layer(pieces):
-    """[pieces] (start, end, what), earliest first, made not to overlap: where two do, the one that
-    began first keeps the time. The same interval sent twice by an agent too old to give ids is
-    counted once that way."""
-    out, edge = [], -math.inf
-    for start, end, what in pieces:
-        start = max(start, edge)
-        if end > start:
-            out.append((start, end, what))
-            edge = end
+    """[pieces] (start, end, what, received) made not to overlap, earliest first: where two do, the
+    one that reached the hub first keeps the time, and of two that came together (or with no time
+    received) the one that began first. An agent's own pieces never overlap, so a stretch made up
+    with the device's token over time already shown gets only what nothing else had; and the same
+    interval sent twice by an agent too old to give ids is counted once."""
+    pieces = sorted((p for p in pieces if p[1] > p[0]), key=lambda p: p[0])
+    out, i = [], 0
+    while i < len(pieces):
+        # The pieces that overlap one another, directly or through others: nearly always one.
+        j, edge = i + 1, pieces[i][1]
+        while j < len(pieces) and pieces[j][0] < edge:
+            edge = max(edge, pieces[j][1])
+            j += 1
+        out.extend([pieces[i][:3]] if j == i + 1 else first_come(pieces[i:j]))
+        i = j
     return out
+
+
+def first_come(pieces):
+    """[pieces] (start, end, what, received), each taking in the order it reached the hub what those
+    before it left; earliest first. The time taken is kept merged, so each piece looks only at what
+    it overlaps."""
+    starts, ends, out = [], [], []
+    for s, e, what, _ in sorted(pieces, key=lambda p: -math.inf if p[3] is None else p[3]):
+        lo, hi = bisect.bisect_right(ends, s), bisect.bisect_left(starts, e)
+        at = s
+        for a, b in zip(starts[lo:hi], ends[lo:hi]):
+            if a > at:
+                out.append((at, a, what))
+            at = max(at, b)
+        if at < e:
+            out.append((at, e, what))
+        if lo < hi:
+            s, e = min(s, starts[lo]), max(e, ends[hi - 1])
+        starts[lo:hi], ends[lo:hi] = [s], [e]
+    return sorted(out, key=lambda p: p[0])
 
 
 def away_layer(pieces):
@@ -611,10 +640,11 @@ def after_word(android):
 
 def unerased(aways, active):
     """[aways] (start, end, kind, received) less the app and page time in [active] (start, end,
-    received) that reached the hub more than LATE_AWAY_S before them. An agent dates idle back to the
-    last input, over time it sent a minute before, and one back from days offline sends its app and
-    sleep time together, so an away stretch normally wins. But the device's token sits in a file the
-    child can read, and one made-up "sleep" posted hours later wiped hours already shown."""
+    received) that reached the hub before them. One back from days offline sends its app and sleep
+    time together, and there the away stretch wins. But the device's token sits in a file the child
+    can read: one made-up "sleep" posted hours later wiped hours already shown, and one posted every
+    five minutes over the last nine wiped an evening's game. An agent also dates idle back to the
+    last input, over app time it sent a minute before; that minute now stays active."""
     # Each away stretch looks back as far as the longest active one: a long stored row (from an old
     # agent, or made up before the hub refused those) made every lookup scan the whole range, and a
     # week's view took minutes on the server phone. Looked at in pieces of a minute, it can't.
@@ -634,7 +664,7 @@ def unerased(aways, active):
             i = bisect.bisect_left(starts, start - longest)
             while i < len(active) and active[i][0] < end:
                 a, b, got = active[i]
-                if b > start and got is not None and got < received - LATE_AWAY_S:
+                if b > start and got is not None and got < received:
                     cuts.append((a, b))
                 i += 1
         out.extend((x, y, kind) for x, y in (without(start, end, cuts) if cuts else [(start, end)]))
@@ -654,7 +684,9 @@ class Day:
 
     Time counts as active when an app or a page was in front and the device wasn't idle, locked or
     asleep: a page left open while nobody was there, or an app the agent saw in front of the lock
-    screen, isn't time spent. An event reaching past either end counts only for its part inside."""
+    screen, isn't time spent. An event reaching past either end counts only for its part inside,
+    and none counts further than ARRIVED_S past when it reached the hub. What reached the hub first
+    keeps its time (one_layer, unerased)."""
 
     def __init__(self, rows, since, until, category, want=None):
         self.category = category
@@ -671,6 +703,11 @@ class Day:
         apps, webs, aways, stops, received = [], [], [], [], []
         for kind, app, title, url, domain, start, end, *got in rows:
             got = got[0] if got else None
+            if got is not None and end > got + ARRIVED_S:
+                if start < end and start >= got + ARRIVED_S:
+                    continue  # all of it ahead of when it came
+                end = got + ARRIVED_S
+                start = min(start, end)
             if end <= start:
                 if kind not in QUIET_POINTS:
                     self.after.append((start, kind, title, True))
@@ -687,22 +724,19 @@ class Day:
                 continue
             self.covered.append((s, e))
             if kind == STOPPED:
-                stops.append((s, e, title or ""))
+                stops.append((s, e, title or "", None))
             elif kind == "app":
-                apps.append((s, e, (app or "?", title or "")))
+                apps.append((s, e, (app or "?", title or ""), got))
                 received.append((s, e, got))
             elif kind == "web":
                 # A private tab comes with no address: its time is the site "Private".
                 site = domain or (PRIVATE if title == PRIVATE and not url else "?")
-                webs.append((s, e, (site, title or "", url or "")))
+                webs.append((s, e, (site, title or "", url or ""), got))
                 received.append((s, e, got))
             elif kind in AWAY:
                 aways.append((s, e, kind, got))
             else:
                 add(self.totals, kind, e - s)
-        apps.sort(key=lambda p: p[0])
-        webs.sort(key=lambda p: p[0])
-        stops.sort(key=lambda p: p[0])
         self.sweep(one_layer(apps), one_layer(webs), away_layer(unerased(aways, received)), one_layer(stops),
                    category, want)
 
@@ -1727,8 +1761,8 @@ class App:
 
     def now_doing(self, device):
         """What [device] last said it was doing: its event that reached furthest, and the page that
-        was in front during it."""
-        latest = self.store.latest(device)
+        was in front during it. None reaches further than ARRIVED_S past when it came."""
+        latest = [(*r[:6], min(r[6], r[7] + ARRIVED_S)) for r in self.store.latest(device)]
         spans = [r for r in latest if r[6] > r[5]]
         if not spans:
             return None
