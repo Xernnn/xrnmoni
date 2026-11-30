@@ -424,8 +424,8 @@ class Store:
         """Stores [rows] (from clean_event) for [device]; one already here by its id is left out.
         Each part's newest `status` is kept apart too, so the devices list needn't search the events
         for it, and [clock], what the hub found of the device's clock in this post: "ahead" (events
-        refused for their time), "ok" (events taken, none refused so) or None. Returns how many were
-        new."""
+        refused for their time, or dated past ARRIVED_S after they came), "ok" (events taken, none
+        of them so) or None. Returns how many were new."""
         span = max((r[7] - r[6] for r in rows), default=0.0)
         # Dated no later than now, so a status from a clock running ahead can't outrank the next one.
         statuses = [(device, r[2], r[3], min(r[6], now)) for r in rows if r[1] == "status" and r[2]]
@@ -472,9 +472,10 @@ class Store:
             return [dict(zip(("part", "state", "ts"), r)) for r in cur]
 
     def before(self, device, at, skip=()):
-        """(type, title, end, start, received) of [device]'s event that ended last at or before [at], leaving
-        out the points that say nothing about what came after them and the types in [skip]; None if
-        there is none. A point ending with a stretch counts as after it: it is the word said then."""
+        """(type, title, end, start, received) of [device]'s event that ended last at or before
+        [at], leaving out the points that say nothing about what came after them and the types in
+        [skip]; None if there is none. A point ending with a stretch counts as after it: it is the
+        word said then."""
         left_out = tuple(QUIET_POINTS) + tuple(skip)
         with self.lock:
             rows = self.db.execute(
@@ -794,7 +795,7 @@ class Day:
         first_in.reverse()
         for n, (s, e, _) in enumerate(covered + [(until, until, None)]):
             if s - at >= NO_DATA_S and at < until:
-                gaps.append((at, min(s, until), first_in[n] if s < until else first_in[-1]))
+                gaps.append((at, min(s, until), first_in[n]))
             at = max(at, e)
         marks = sorted(self.after, key=lambda m: (m[0], m[3]))
         times = [m[0] for m in marks]
@@ -2118,8 +2119,11 @@ class Handler(BaseHTTPRequestHandler):
                 uid = e.get("id") if isinstance(e, dict) and isinstance(e.get("id"), str) else None
                 rejected.append({"index": i, "id": uid[:64] if uid else None, "error": str(err)})
         # The agent drops what is refused, so a clock set ahead left the device heard from and its
-        # day empty, with nothing amber: the card says "Clock · ahead" until its events are taken.
-        clock = "ahead" if untimely else "ok" if any(r[1] not in QUIET_POINTS for r in rows) else None
+        # day empty, with nothing amber; and of one a few minutes ahead, what is taken is drawn only
+        # up to ARRIVED_S past when it came, which is nothing. The card says "Clock · ahead" until
+        # its events fit.
+        ahead = untimely or any(r[7] > now + ARRIVED_S for r in rows)
+        clock = "ahead" if ahead else "ok" if any(r[1] not in QUIET_POINTS for r in rows) else None
         try:
             inserted = self.app.store.insert(device, os_name, rows, now, version, clock)
         except sqlite3.Error as e:
