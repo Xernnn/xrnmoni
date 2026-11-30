@@ -187,6 +187,13 @@ class Tracker(
     /** The boot this phone runs in, once per boot: its id comes from the boot count. */
     fun bootEvent(bootMs: Long, bootKey: Any, offset: Long = 0): Event = point("boot", bootMs, bootKey, offset)
 
+    /**
+     * The screen coming on, as a point at [ms]: the hub takes it as the phone's newest word, so a
+     * sleep sent before it no longer explains a silence after it. [key] tells one from the next
+     * (the boot and the time since boot).
+     */
+    fun wakeEvent(ms: Long, key: Any, offset: Long = 0): Event = point("wake", ms, key, offset)
+
     private fun apply(s: TrackState, u: Usage, out: MutableList<Event>): TrackState = when (u.type) {
         UsageType.SCREEN_INTERACTIVE -> s.copy(screenOn = true)
         UsageType.SCREEN_NON_INTERACTIVE -> s.copy(screenOn = false)

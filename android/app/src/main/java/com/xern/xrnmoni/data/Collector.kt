@@ -34,12 +34,15 @@ class Round(
     val skew: () -> Long?,
     /** Whether the hub can be asked at all (a hub and a token it hasn't refused). */
     val canAsk: Boolean,
+    /** Whether this is the round of the screen coming on: a `wake` point goes first. */
+    val wake: Boolean = false,
 )
 
 /**
- * The reading half of a round: the clock check, the hub's clock in a new boot, the parts' statuses,
- * the boot, and the usage history since the last round, into the outbox. Every time it queues is the
- * time as it happened (the offset taken off), and so is the time it queues them at.
+ * The reading half of a round: the clock check, the hub's clock in a new boot, the screen coming on,
+ * the parts' statuses, the boot, and the usage history since the last round, into the outbox. Every
+ * time it queues is the time as it happened (the offset taken off), and so is the time it queues
+ * them at.
  */
 class Collector(
     private val memo: CollectMemo,
@@ -70,6 +73,13 @@ class Collector(
             state = step.state
             outbox.add(step.events, now - state.offset)
             track.write(state)
+        }
+        if (r.wake) {
+            // The screen came on. The history of it is read a round or two later, and what it opens
+            // goes only once a whole minute of it is over: until then the hub's newest word would
+            // be the sleep, and recording stopped right after the phone is unlocked would pass for
+            // the phone still asleep. This point says at once that it isn't.
+            outbox.add(listOf(tracker.wakeEvent(now, "${r.boot} ${r.elapsed}", state.offset)), now - state.offset)
         }
         // What the phone allows goes to the parents even when it allows nothing to be recorded.
         val parts = r.health()

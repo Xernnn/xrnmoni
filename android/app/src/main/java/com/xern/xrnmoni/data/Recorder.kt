@@ -31,12 +31,15 @@ class Recorder(
     @Volatile var needsNetwork = false
         private set
 
-    /** Reads and sends; [force] sends even while backing off (the network just came back, Send). */
-    suspend fun tick(force: Boolean = false) = mutex.withLock {
+    /**
+     * Reads and sends; [force] sends even while backing off (the network just came back, Send).
+     * [wake]: the screen just came on; a `wake` point is queued and sent at once, backing off or not.
+     */
+    suspend fun tick(force: Boolean = false, wake: Boolean = false) = mutex.withLock {
         withContext(Dispatchers.IO) {
             val now = System.currentTimeMillis()
-            runCatching { collect(now, force) }
-            runCatching { send(now, force) }
+            runCatching { collect(now, force || wake, wake) }
+            runCatching { send(now, force || wake) }
             prefs.publish()
         }
     }
@@ -55,7 +58,7 @@ class Recorder(
         }
     }
 
-    private fun collect(now: Long, force: Boolean) {
+    private fun collect(now: Long, force: Boolean, wake: Boolean = false) {
         val elapsed = SystemClock.elapsedRealtime()
         val count = Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1)
         // Without a boot count, the boot time to the nearest 10 s stands for the boot, as on the desktop.
@@ -73,6 +76,7 @@ class Recorder(
                 read = usage::read,
                 skew = { probe(now, force) },
                 canAsk = canAsk,
+                wake = wake,
             ),
         )
     }
