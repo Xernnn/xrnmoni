@@ -1135,7 +1135,13 @@ class PowerNotices:
     One `sleep` point per suspend: Windows may say the display went off and then that it
     suspends, and each used to post a point. The display going off also ends watching (the
     tracker is idle, or locked, until it is on again), and posts its point without holding
-    up the window's thread: a suspend notice that follows must answer within about 2 s."""
+    up the window's thread: a suspend notice that follows must answer within about 2 s.
+
+    One `wake` point after each sleep point, the moment the machine resumes or the display
+    comes on (whichever Windows says first; logind's PrepareForSleep(false) on Linux), posted
+    at once: the hub excuses a desktop's quiet while its newest word is a sleep point, and
+    before this that stayed the newest word until the next minute's post, so an agent ended
+    just after the wake looked asleep all night."""
 
     def __init__(self, sender, tracker, now=time.time):
         self.sender, self.tracker, self.now = sender, tracker, now
@@ -1152,6 +1158,11 @@ class PowerNotices:
         self.tracker.wake.set()
         return first
 
+    def _flush_soon(self, name):
+        """Post what waits on a thread of its own: the window's thread must not wait on it."""
+        threading.Thread(target=self.sender.flush, args=(SUSPEND_FLUSH_S,), daemon=True,
+                         name=name).start()
+
     def suspend(self):
         self._point()
         return self.sender.flush(SUSPEND_FLUSH_S)
@@ -1159,13 +1170,17 @@ class PowerNotices:
     def display_off(self):
         self.tracker.display_off(self.now())
         if self._point():
-            threading.Thread(target=self.sender.flush, args=(SUSPEND_FLUSH_S,), daemon=True,
-                             name="display-off-flush").start()
+            self._flush_soon("display-off-flush")
 
     def resume(self):
         with self._lock:
-            self._said = False
+            said, self._said = self._said, False
+        if said:
+            at = self.now()
+            self.sender.put({"type": "wake", "ts_start": at, "ts_end": at, "duration": 0.0})
         on_resume(self.sender, self.tracker)
+        if said:
+            self._flush_soon("wake-flush")
 
     def display_on(self):
         self.tracker.display_on()
