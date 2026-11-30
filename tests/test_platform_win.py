@@ -698,6 +698,18 @@ class RealWin32Test(unittest.TestCase):
         slept = platform_win.sleep_periods(time.time() - 7 * 86400, time.time())
         self.assertIsInstance(slept, list)
         self.assertTrue(all(a < b for a, b in slept))
+        # and its shutdowns: wevtutil takes the query (a refusal would read as "power lost")
+        import subprocess
+        answers = []
+
+        def run(*a, **kw):
+            done = subprocess.run(*a, **kw)
+            answers.append((done.returncode, (done.stderr or "")[:200]))
+            return done
+
+        ended = platform_win.shutdown_time(time.time() - 30 * 86400, platform_win.boot_time(), run=run)
+        self.assertEqual(answers[0][0], 0, answers)
+        self.assertTrue(ended is None or ended < platform_win.boot_time())
         print(f"\n[real win32] app={app!r} title={title!r} idle={idle} locked={platform_win.is_locked()}"
               f" slept={len(slept)}")
 
