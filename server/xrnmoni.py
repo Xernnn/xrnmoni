@@ -472,17 +472,25 @@ class Store:
             return [dict(zip(("part", "state", "ts"), r)) for r in cur]
 
     def before(self, device, at, skip=()):
-        """(type, title, end, start) of [device]'s event that ended last at or before [at], leaving
+        """(type, title, end, start, received) of [device]'s event that ended last at or before [at], leaving
         out the points that say nothing about what came after them and the types in [skip]; None if
         there is none. A point ending with a stretch counts as after it: it is the word said then."""
         left_out = tuple(QUIET_POINTS) + tuple(skip)
         with self.lock:
             rows = self.db.execute(
-                f"""SELECT type, title, ts_end, ts_start FROM events WHERE device=? AND ts_start <= ?
+                f"""SELECT type, title, ts_end, ts_start, created_at FROM events WHERE device=? AND ts_start <= ?
                    AND type NOT IN ({",".join("?" * len(left_out))})
                    ORDER BY ts_start DESC LIMIT 50""", (device, at, *left_out)).fetchall()
         rows = [r for r in rows if r[2] <= at + 1]
         return max(rows, key=lambda r: (r[2], r[2] <= r[3]), default=None)
+
+    def arrived_after(self, device, at):
+        """When the first of [device]'s events from [at] on reached the hub, the earliest of the
+        first few by time; None if there are none."""
+        with self.lock:
+            return self.db.execute(
+                """SELECT MIN(created_at) FROM (SELECT created_at FROM events WHERE device=? AND ts_start >= ?
+                   ORDER BY ts_start LIMIT 50)""", (device, at)).fetchone()[0]
 
     def booted(self, device, after, at):
         """Whether [device] said it started after [after], up to [at]."""
@@ -720,9 +728,10 @@ class Day:
         self.segments, self.web, self.marks = [], [], []
         self.first = self.last = None
         self.since, self.until = since, until
-        self.covered = []  # (start, end) of every interval, whatever its kind: the device was there
-        self.after = []  # (moment, kind, title, point) of each interval's end and each point, for what a gap follows
-        self.boots = []  # when the device started: a gap with one in it was the device off up to there
+        self.covered = []  # (start, end, received) of every interval, whatever its kind: the device was there
+        # (moment, kind, title, point, received) of each interval's end and each point, for what a gap follows
+        self.after = []
+        self.boots = []  # (when, received) the device started: a gap with one in it was the device off up to there
         apps, webs, aways, stops, received = [], [], [], [], []
         for kind, app, title, url, domain, start, end, *got in rows:
             got = got[0] if got else None
@@ -733,19 +742,19 @@ class Day:
                 start = min(start, end)
             if end <= start:
                 if kind not in QUIET_POINTS:
-                    self.after.append((start, kind, title, True))
+                    self.after.append((start, kind, title, True, got))
                 elif kind == "boot":
-                    self.boots.append(start)
+                    self.boots.append((start, got))
                 if since <= start < until and kind not in ("status", WAKE):
                     # A status is on the device's card, not a mark: one comes every few hours. A
                     # wake comes each time the display comes on, and says only that it did.
                     self.marks.append([round(start, 1), kind, title] if title else [round(start, 1), kind])
                 continue
-            self.after.append((end, kind, title, False))
+            self.after.append((end, kind, title, False, got))
             s, e = max(start, since), min(end, until)
             if e <= s:
                 continue
-            self.covered.append((s, e))
+            self.covered.append((s, e, got))
             if kind == STOPPED:
                 stops.append((s, e, title or "", None))
             elif kind == "app":
@@ -763,33 +772,44 @@ class Day:
         self.sweep(one_layer(apps), one_layer(webs), away_layer(unerased(aways, received)), one_layer(stops),
                    category, want)
 
-    def no_data(self, until, before, android=False, blind=None):
+    def no_data(self, until, before, android=False, blind=None, later=None):
         """The stretches of at least NO_DATA_S in [since, until) that no event covers, and that
         nothing explains (excuses): the device was on, as far as anyone knows, and said nothing.
         Idle and a desktop's locked stretches after the word that it was going to sleep don't undo
         that word (after_word), a word said during the gap holds from then on (a wake takes back
         the word that it was going to sleep), and a gap with a boot in it was the device off up to
-        that boot (power lost, or signed out and shut down from the sign-in screen). [before] is
-        (type, title, end, start) of the device's last event before [since], after_word's left out,
-        None if it has none: the time before its first event ever isn't missing. [android]: a
-        phone's device; [blind]: when its usage access went off, if it is still off (blind_since)."""
+        that boot (power lost, or signed out and shut down from the sign-in screen). A word or a
+        boot counts only if it reached the hub no later than what the device sent after the gap:
+        an agent's spool sends the oldest first, so one that came after is made up with its token.
+        [before] is (type, title, end, start, received) of the device's last event before [since],
+        after_word's left out, None if it has none: the time before its first event ever isn't
+        missing. [android]: a phone's device; [blind]: when its usage access went off, if it is still
+        off (blind_since); [later]: when the device's first events after [until] reached the hub."""
         gaps, at = [], self.since
-        for s, e in sorted(self.covered) + [(until, until)]:
+        covered = sorted(self.covered, key=lambda c: (c[0], c[1]))
+        # By each covered stretch, the earliest that it or any after it reached the hub.
+        first_in = [math.inf if later is None else later]
+        for c in reversed(covered):
+            first_in.append(first_in[-1] if c[2] is None else min(first_in[-1], c[2]))
+        first_in.reverse()
+        for n, (s, e, _) in enumerate(covered + [(until, until, None)]):
             if s - at >= NO_DATA_S and at < until:
-                gaps.append((at, min(s, until)))
+                gaps.append((at, min(s, until), first_in[n] if s < until else first_in[-1]))
             at = max(at, e)
         marks = sorted(self.after, key=lambda m: (m[0], m[3]))
         times = [m[0] for m in marks]
-        boots = sorted(self.boots)
-        earlier = (before[2], before[0], before[1], before[2] <= before[3]) if before else None
+        boots = sorted(self.boots, key=lambda bt: bt[0])
+        earlier = (before[2], before[0], before[1], before[2] <= before[3], before[4]) if before else None
         skip = after_word(android)
         out = []
-        for a, b in gaps:
-            k = bisect.bisect_left(boots, b)
-            if k and boots[k - 1] > a:
+        for a, b, due in gaps:
+            def in_time(got):
+                return got is None or got <= due
+            booted = [t for t, got in boots if a < t < b and in_time(got)]
+            if booted:
                 # Off up to the boot; what comes after it is the device on, saying nothing yet.
-                if b - boots[k - 1] >= NO_DATA_S:
-                    out.append([round(boots[k - 1], 1), round(b, 1)])
+                if b - booted[-1] >= NO_DATA_S:
+                    out.append([round(booted[-1], 1), round(b, 1)])
                 continue
             i = bisect.bisect_right(times, a + 1)
             while i and marks[i - 1][1] in skip:
@@ -799,7 +819,7 @@ class Day:
                 continue
 
             def holds(m, t):
-                return excuses(*m[1:], android and (blind is None or t < blind))
+                return excuses(*m[1:4], android and (blind is None or t < blind)) and in_time(m[4])
             # An agent closes its stretch and says it stops or sleeps at about the same moment, so
             # that point may come just before the stretch's end; a wake after it takes it back.
             said = None
@@ -814,7 +834,7 @@ class Day:
             # locked holds only until its usage access went off.
             turns = [m for m in marks[i:bisect.bisect_left(times, b)] if m[3] and m[1] in WORDS]
             if blind is not None and a < blind < b:
-                turns = sorted(turns + [(blind, None, None, None)], key=lambda m: m[0])
+                turns = sorted(turns + [(blind, None, None, None, None)], key=lambda m: m[0])
             excused, start, missing = holds(word, a), a, []
             for m in turns:
                 word = m if m[1] is not None else word
@@ -2274,13 +2294,13 @@ class Handler(BaseHTTPRequestHandler):
             if until > now:
                 # Today: the time since its last event is missing only once the device has gone
                 # silent; till then its next post is on its way.
-                end = now if self.app.silence(d, now) else max((e for _, e in day.covered), default=since)
+                end = now if self.app.silence(d, now) else max((c[1] for c in day.covered), default=since)
             else:
                 end = until
             android = (d.get("os") or "").lower() == "android"
             blind = blind_since(self.app.store.statuses(d["device"])) if android else None
             gaps = day.no_data(end, self.app.store.before(d["device"], since, skip=after_word(android)),
-                               android=android, blind=blind)
+                               android=android, blind=blind, later=self.app.store.arrived_after(d["device"], until))
             doc["nodata"] = round(sum(b - a for a, b in gaps), 1)
             if timeline:
                 doc["gaps"] = gaps

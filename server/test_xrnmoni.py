@@ -1561,6 +1561,33 @@ class GapTest(HubTest):
         self.stored([ev("app", night - 600, night, app="game.exe")], night + 5, device="pc")
         self.assertEqual([[night, T0 + 86400]], self.day(device="pc")["gaps"])
 
+    def test_a_word_that_came_after_what_followed_it_doesnt_explain_the_gap(self):
+        # The agent was ended at 1 h and started again at 2 h, and the hour between showed No data.
+        # Days later a script with the device's token posted a sleep point, or a boot, at its start:
+        # the hour was then asleep, or off. An agent's own word reaches the hub no later than what
+        # it sent after it (its spool sends the oldest first), so a word that came later is made up.
+        later = T0 + 3 * 86400
+        for name, word in (("laptop", ev("sleep", T0 + 3630, T0 + 3630)), ("pc", ev("boot", T0 + 7100)),
+                           ("tablet", ev("shutdown", T0 + 3630, title="system"))):
+            self.stored([ev("app", T0 + 3000, T0 + 3600, app="game.exe")], T0 + 3600, device=name)
+            self.stored([ev("app", T0 + 7200, T0 + 7800, app="game.exe"), ev("shutdown", T0 + 7800)], T0 + 7800, device=name)
+            self.stored([word], later, device=name)
+            self.assertEqual([[T0 + 3600, T0 + 7200]], self.day(device=name)["gaps"], name)
+        # Nor after midnight, from the word the day before.
+        night = T0 + 86400 - 600
+        self.stored([ev("app", night - 600, night, app="game.exe")], night, device="old")
+        self.stored([ev("app", T0 + 86400 + 3600, T0 + 86400 + 4200, app="game.exe"), ev("shutdown", T0 + 86400 + 4200)],
+                    T0 + 86400 + 4200, device="old")
+        self.stored([ev("sleep", night + 30, night + 30)], later, device="old")
+        self.assertEqual([[night, T0 + 86400]], self.day(device="old")["gaps"])
+        self.assertEqual([[T0 + 86400, T0 + 86400 + 3600]], self.day(T0 + 86400, T0 + 2 * 86400, device="old")["gaps"])
+        # A word kept in the spool while the hub was out of reach comes with what follows it, or
+        # before: it still counts.
+        self.stored([ev("app", T0 + 3000, T0 + 3600, app="game.exe")], T0 + 3600, device="away")
+        self.stored([ev("sleep", T0 + 3630, T0 + 3630), ev("boot", T0 + 7100), ev("app", T0 + 7200, T0 + 7800, app="game.exe"),
+                     ev("shutdown", T0 + 7800)], T0 + 7800, device="away")
+        self.assertEqual([], self.day(device="away")["gaps"])
+
     def test_a_gap_with_a_boot_in_it_was_the_device_off_up_to_the_boot(self):
         # The battery ran out at T0 + 600 with no shutdown said; the machine started again at 2 h.
         self.stored([ev("app", T0, T0 + 600, app="code"), ev("boot", T0 + 7200),
