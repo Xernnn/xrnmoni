@@ -6,7 +6,8 @@
 # It asks for the hub's address, this PC's device token and its name, then:
 #   1. finds Python 3.10+ (or installs it for this user with winget),
 #   2. copies the agent to %LOCALAPPDATA%\xrnmoni\app and makes a venv beside it,
-#   3. writes %APPDATA%\xrnmoni\config.toml,
+#   3. writes %APPDATA%\xrnmoni\config.toml (the token and the extension's secret sealed with
+#      DPAPI for this account, so Notepad shows neither),
 #   4. registers the task "xrnmoni agent", which starts it at every logon with no window,
 #   5. starts it now.
 # Run it again to update (from a newer copy of the folder) or to change the settings
@@ -211,7 +212,7 @@ function Read-Plain([string]$Prompt, [string]$Default) {
 $ask = $Reconfigure -or -not (Test-Path -LiteralPath $XrnConfig)
 $url = Read-XrnConfigValue 'server_url'
 $device = Read-XrnConfigValue 'device'
-$token = Read-XrnConfigValue 'token'
+$token = Read-XrnConfigSecret 'token'
 if ($HubUrl) { $url = $HubUrl }
 elseif ($WithHub -and ($ask -or -not $url)) { $url = "http://127.0.0.1:${HubPort}" }
 elseif ($ask -or -not $url) { $url = Read-Plain 'Hub address (e.g. https://hub.example.net/xrnmoni)' $url }
@@ -251,7 +252,7 @@ if (-not $token) { Fail 'A device token is needed: make one on the hub with  xrn
 # origins listed. Chrome, Edge and Brave name it after the public key in its manifest, so its
 # origin is known; Firefox's is random per profile and is added with -BridgeOrigin (the
 # extension's options page shows it).
-$secret = Read-XrnConfigValue 'bridge_secret'
+$secret = Read-XrnConfigSecret 'bridge_secret'
 if (-not $secret) { $secret = New-XrnSecret }
 $origins = New-Object System.Collections.Generic.List[string]
 foreach ($o in @(Read-XrnConfigArray 'bridge_origins') + @($BridgeOrigin)) {
@@ -263,9 +264,9 @@ if (Test-Path -LiteralPath (Join-Path $XrnExtension 'manifest.json')) {
 }
 $values = [ordered]@{
     server_url = ConvertTo-TomlString $url
-    token = ConvertTo-TomlString $token
+    token = ConvertTo-TomlString (Protect-XrnText $token)
     device = ConvertTo-TomlString $device
-    bridge_secret = ConvertTo-TomlString $secret
+    bridge_secret = ConvertTo-TomlString (Protect-XrnText $secret)
     bridge_origins = '[' + (($origins | ForEach-Object { ConvertTo-TomlString $_ }) -join ', ') + ']'
 }
 $previousConfig = $null
@@ -381,7 +382,7 @@ Write-Host "  Config:  $XrnConfig"
 Write-Host "  Log:     $(Join-Path $XrnLogs 'agent.log')"
 Write-Host ''
 Write-Host "  Browser extension: load $XrnExtension unpacked (windows\README-WINDOWS.md says how)," -ForegroundColor Cyan
-Write-Host "  then paste this into its options page as the Secret:  $(Read-XrnConfigValue 'bridge_secret')" -ForegroundColor Cyan
+Write-Host "  then paste this into its options page as the Secret:  $secret" -ForegroundColor Cyan
 if ($WithHub) {
     Write-Host "  Hub log: $(Join-Path $XrnHubData 'xrnmoni.log')"
     Write-Host "  Sign-in for the dashboard (once):  & `"$XrnVenvPy`" `"$XrnHubScript`" user add <name> --data `"$XrnHubData`""

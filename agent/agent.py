@@ -17,6 +17,7 @@ Usage:
     python agent.py --config config.toml
 """
 import argparse
+import base64
 import datetime
 import hashlib
 import hmac
@@ -118,12 +119,33 @@ def default_spool_path(platform=sys.platform, env=os.environ, home=os.path.expan
     return os.path.join(base, "xrnmoni", "spool.sqlite")
 
 
+PROTECTED = "dpapi:"
+
+
+def reveal(value, name, platform=None):
+    """A secret from the config as it is written: plain, or PROTECTED and base64, which
+    windows\\install.ps1 writes for the device token and the bridge secret: sealed with DPAPI
+    for this Windows account, so opening the file in Notepad shows neither. (Any program run
+    in that account can unseal them, as the agent does.)"""
+    if not isinstance(value, str) or not value.startswith(PROTECTED):
+        return value
+    unprotect = getattr(platform or backend, "unprotect", None)
+    if unprotect is None:
+        raise SystemExit(f"xrnmoni: {name} in the config is sealed for a Windows account; "
+                         "write it in plain text on this machine")
+    try:
+        return unprotect(base64.b64decode(value[len(PROTECTED):], validate=True)).decode("utf-8")
+    except Exception as e:
+        raise SystemExit(f"xrnmoni: {name} in the config can't be unsealed by this Windows account "
+                         f"({e}); run windows\\install.bat -Reconfigure") from None
+
+
 class Config:
     def __init__(self, path):
         with open(path, "rb") as f:
             c = tomllib.load(f)
         self.server_url = c["server_url"].rstrip("/")
-        self.token = c["token"]
+        self.token = reveal(c["token"], "token")
         self.device = c.get("device") or socket.gethostname()
         if not DEVICE_NAME.fullmatch(self.device):
             # the server refuses the whole batch for such a name; retried one event at a
@@ -138,7 +160,7 @@ class Config:
         self.spool_max_days = float(c.get("spool_max_days", 30))
         self.spool_max_rows = int(c.get("spool_max_rows", 200000))
         self.bridge_origins = [str(o) for o in c.get("bridge_origins", [])]
-        self.bridge_secret = str(c.get("bridge_secret", ""))
+        self.bridge_secret = reveal(str(c.get("bridge_secret", "")), "bridge_secret")
         self.keep_url_query = bool(c.get("keep_url_query", False))
 
 

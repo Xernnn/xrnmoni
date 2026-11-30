@@ -581,6 +581,12 @@ def start_session_watch(on_end=_interrupt_main, wait=5.0):
     return _watching
 
 
+def unprotect(blob):
+    """The bytes DPAPI sealed for this Windows account (windows\\install.ps1 seals the device
+    token and the bridge secret so). Raises OSError when this account can't unseal them."""
+    return _get_api().unprotect(blob)
+
+
 def claim_single_instance(name):
     """True if no other process in this logon session holds `name`; keeps holding it."""
     try:
@@ -857,6 +863,35 @@ class _Win32:
         if not self.powrprof.GetPwrCapabilities(buf):
             raise self._error()
         return bool(buf[20])
+
+    def unprotect(self, blob):
+        """CryptUnprotectData (crypt32) on what [Security.Cryptography.ProtectedData]::Protect
+        sealed with CurrentUser scope and no entropy. .NET passes that as an empty DATA_BLOB,
+        so the same goes here. The result is LocalAlloc'd: LocalFree after copying it."""
+        w = self.w
+
+        class DATA_BLOB(ctypes.Structure):   # CRYPT_INTEGER_BLOB: DWORD cbData; BYTE *pbData
+            _fields_ = [("cbData", w.DWORD), ("pbData", ctypes.POINTER(ctypes.c_ubyte))]
+
+        crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+        fn = crypt32.CryptUnprotectData
+        fn.restype = w.BOOL
+        fn.argtypes = [ctypes.POINTER(DATA_BLOB), ctypes.POINTER(w.LPWSTR), ctypes.POINTER(DATA_BLOB),
+                       w.LPVOID, w.LPVOID, w.DWORD, ctypes.POINTER(DATA_BLOB)]
+        self.kernel32.LocalFree.restype = w.HLOCAL
+        self.kernel32.LocalFree.argtypes = [w.HLOCAL]
+        CRYPTPROTECT_UI_FORBIDDEN = 0x1
+        blob = bytes(blob)
+        buf = (ctypes.c_ubyte * max(len(blob), 1)).from_buffer_copy(blob.ljust(1, b"\0"))
+        sealed = DATA_BLOB(len(blob), ctypes.cast(buf, ctypes.POINTER(ctypes.c_ubyte)))
+        entropy, out = DATA_BLOB(0, None), DATA_BLOB()
+        if not fn(ctypes.byref(sealed), None, ctypes.byref(entropy), None, None,
+                  CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(out)):
+            raise self._error()
+        try:
+            return ctypes.string_at(out.pbData, out.cbData)
+        finally:
+            self.kernel32.LocalFree(ctypes.cast(out.pbData, w.HLOCAL))
 
     def session_locked(self):
         buf, size = ctypes.c_void_p(), self.w.DWORD()

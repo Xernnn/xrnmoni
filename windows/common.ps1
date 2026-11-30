@@ -125,6 +125,35 @@ function Read-XrnConfigValue([string]$Key) {
     $null
 }
 
+function Protect-XrnText([string]$Text) {
+    # The device token and the bridge secret are written sealed with DPAPI for this Windows
+    # account, 'dpapi:' and base64, so opening config.toml in Notepad shows neither. Any
+    # program run in this account can still unseal them, as the agent does (agent.py, reveal).
+    Add-Type -AssemblyName System.Security
+    $sealed = [Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes($Text), $null,
+        [Security.Cryptography.DataProtectionScope]::CurrentUser)
+    'dpapi:' + [Convert]::ToBase64String($sealed)
+}
+
+function Unprotect-XrnText([string]$Text) {
+    # What Protect-XrnText sealed, in plain text; plain text (an older config, or one written
+    # by hand) as it is; $null when this account can't unseal it.
+    if (-not $Text -or -not $Text.StartsWith('dpapi:', [StringComparison]::Ordinal)) { return $Text }
+    Add-Type -AssemblyName System.Security
+    try {
+        $plain = [Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String($Text.Substring(6)), $null,
+            [Security.Cryptography.DataProtectionScope]::CurrentUser)
+        return [Text.Encoding]::UTF8.GetString($plain)
+    } catch {
+        return $null
+    }
+}
+
+function Read-XrnConfigSecret([string]$Key) {
+    # A sealed setting (token, bridge_secret), unsealed: $null if missing or unreadable here.
+    Unprotect-XrnText (Read-XrnConfigValue $Key)
+}
+
 function Read-XrnConfigArray([string]$Key) {
     # The strings in `key = [...]`, on one line or several; commented-out entries don't count.
     if (-not (Test-Path -LiteralPath $XrnConfig)) { return @() }
