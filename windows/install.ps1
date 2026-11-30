@@ -250,6 +250,12 @@ if (-not $fromInstalled) {
             Where-Object { $_.Name -ne 'config.toml' -and $_.Name -ne 'token.txt' } |
             Copy-Item -Destination (Join-Path $XrnApp $d)
     }
+    # The administrator's steps (private-windows.bat and .ps1) go along, so they are on this PC
+    # later too, whatever became of the folder this was installed from.
+    $adminSrc = Join-Path $src 'windows\admin'
+    if (Test-Path -LiteralPath $adminSrc) {
+        Copy-Item -Recurse -Path $adminSrc -Destination (Join-Path $XrnApp 'windows\admin')
+    }
     if ($WithHub -and (Test-Path (Join-Path $src 'server'))) {
         Copy-Item -Recurse -Path (Join-Path $src 'server') -Destination (Join-Path $XrnApp 'server')
         Get-ChildItem -LiteralPath (Join-Path $XrnApp 'server') -Recurse -Force -Directory -Filter '__pycache__' |
@@ -438,6 +444,10 @@ Write-Host "  then paste this into its options page as the Secret:  $secret" -Fo
 if ($WithHub) {
     Write-Host "  Hub log: $(Join-Path $XrnHubData 'xrnmoni.log')"
     Write-Host "  Sign-in for the dashboard (once):  & `"$XrnVenvPy`" `"$XrnHubScript`" user add <name> --data `"$XrnHubData`""
+}
+$privateBat = Join-Path $XrnApp 'windows\admin\private-windows.bat'
+if (Test-Path -LiteralPath $privateBat) {
+    Write-Host "  To close private windows (it asks for an administrator's password): $privateBat"
 }
 Write-Host '  Check on it any time with windows\status.bat.'
 if (-not $done) { exit 1 }
