@@ -829,9 +829,10 @@ def _systemctl(*args):
 
 
 def stop_reason(signum=None, systemctl=_systemctl):
-    """Why a SIGTERM came: "system" while the machine shuts down or the graphical session
-    ends (the unit is PartOf graphical-session.target), else "stopped" (systemctl --user
-    stop, kill). Ctrl-C and a closed terminal are "stopped"."""
+    """Why a SIGTERM came: "system" while the machine shuts down or restarts, "logoff" while
+    the graphical session ends with the machine staying up (the unit is PartOf
+    graphical-session.target: the user signed out, or the compositor quit), else "stopped"
+    (systemctl --user stop, kill). Ctrl-C and a closed terminal are "stopped"."""
     import signal as _signal
     if signum != _signal.SIGTERM:
         return "stopped"
@@ -839,7 +840,7 @@ def stop_reason(signum=None, systemctl=_systemctl):
         return "system"
     session = systemctl("--user", "is-active", "graphical-session.target")
     if session is not None and session != "active":
-        return "system"
+        return "logoff"
     return "stopped"
 
 
