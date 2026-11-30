@@ -1238,6 +1238,22 @@ class DayTest(HubTest):
         self.assertEqual([["Minecraft.exe", 2400, None]], laptop["apps"])
         self.assertEqual(240, laptop["totals"]["sleep"])  # only before the game, where nothing else was
 
+    def test_a_sleep_dated_ahead_cant_erase_what_is_sent_after_it(self):
+        # A script posting every three minutes a "sleep" over the next three: each reached the hub
+        # before the game's minutes it lay over, so it kept their time, and the evening's game
+        # showed as asleep however the hub ordered what it had already shown.
+        evening = T0 + 10 * 3600
+        for i in range(30):
+            at = evening + (i + 1) * 60
+            if i % 3 == 0:
+                self.stored([ev("sleep", at - 60, at + 540)], at - 60)
+            self.stored([ev("app", at - 60, at, app="Minecraft.exe")], at)
+        self.stored([ev("sleep", evening + 1800, evening + 2400)], evening + 1800)
+        laptop = self.day()["laptop"]
+        self.assertEqual(1800, laptop["active"])
+        self.assertEqual([["Minecraft.exe", 1800, None]], laptop["apps"])
+        self.assertEqual(180, laptop["totals"]["sleep"])  # the last one's 3 minutes, where nothing else came
+
     def test_an_away_stretch_that_comes_with_the_app_time_still_wins(self):
         # One back from days offline sends its app and sleep time together. An agent also dates
         # idle back to the last input, over app time it posted a minute before: that time stays
