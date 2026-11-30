@@ -1426,6 +1426,29 @@ class GapTest(HubTest):
                     now - 3640, device="quiet")
         self.assertIsNotNone(self.device("quiet")["silent"])
 
+    def test_locked_minutes_after_the_word_it_was_going_to_sleep_are_not_silence(self):
+        # Win+L, the display times out a minute later (the agent's sleep point), locked minutes
+        # follow, then the laptop suspends with no second point. A Modern Standby laptop locks when
+        # its screen goes off and posts locked minutes until Windows pauses its agent. Both showed
+        # "Not heard from" and No data all night.
+        now = time.time()
+        lock = now - 4000
+        locked = [ev("locked", lock + i * 60, lock + (i + 1) * 60) for i in range(10)]
+        self.stored([ev("app", lock - 300, lock, app="code"), *locked, ev("sleep", lock + 60, lock + 60)], lock + 600)
+        self.assertIsNone(self.device()["silent"])
+        night = T0 + 22 * 3600
+        self.stored([ev("app", night - 600, night, app="game.exe"), ev("sleep", night + 60, night + 60),
+                     *(ev("locked", night + i * 60, night + (i + 1) * 60) for i in range(10))], night + 600)
+        self.assertEqual([], self.day()["gaps"])
+        self.assertEqual([], self.day(T0 + 86400, T0 + 2 * 86400)["gaps"])
+        # Without that word, locked minutes then silence are still silence.
+        self.stored([ev("app", lock - 300, lock, app="code"), *(ev("locked", e["ts_start"], e["ts_end"]) for e in locked)],
+                    lock + 600, device="quiet")
+        self.assertIsNotNone(self.device("quiet")["silent"])
+        self.stored([ev("app", night - 600, night, app="game.exe"),
+                     *(ev("locked", night + i * 60, night + (i + 1) * 60) for i in range(10))], night + 600, device="quiet")
+        self.assertEqual([[night + 600, T0 + 86400]], self.day(device="quiet")["gaps"])
+
     def test_a_day_ending_after_the_word_it_went_to_sleep_has_no_no_data(self):
         # The laptop says it is going to sleep at 22:00 and posts the sleep itself only when it
         # wakes. Each morning, before it woke, the evening before showed "No data 2h".
