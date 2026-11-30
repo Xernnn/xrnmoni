@@ -148,6 +148,28 @@ jobs:
           New-Item -ItemType Directory -Force -Path (Split-Path $XrnConfig -Parent) | Out-Null
           [IO.File]::WriteAllText($XrnConfig, "afk_threshold = 315360000.0`r`n", (New-Object System.Text.UTF8Encoding($false)))
 
+      - name: install.ps1 with a refused token, or an address that isn't the hub, changes nothing and doesn't say Done
+        shell: powershell
+        run: |
+          . .\windows\common.ps1
+          $before = [IO.File]::ReadAllText($XrnConfig)
+          $fail = @()
+          $runs = @(@{ Url = $env:HUB; Token = 'xrnmoni_' + ('x' * 43); Says = 'Nothing was installed. Copy the token again' },
+                    @{ Url = 'http://127.0.0.1:5241/not-the-hub'; Token = $env:XRN_TOKEN; Says = 'answers, but not as an xrnmoni hub' })
+          foreach ($run in $runs) {
+            $out = & .\windows\install.ps1 -HubUrl $run.Url -DeviceToken $run.Token *>&1 | Out-String
+            $code = $LASTEXITCODE
+            Write-Host $out
+            if ($code -ne 1) { $fail += "exit $code for $($run.Url)" }
+            if ($out.IndexOf($run.Says) -lt 0) { $fail += "no '$($run.Says)'" }
+            if ($out -match 'Done\.') { $fail += 'it said Done' }
+          }
+          if ([IO.File]::ReadAllText($XrnConfig) -ne $before) { $fail += 'config.toml changed' }
+          if (@(Get-XrnTasks).Count) { $fail += 'a task was registered' }
+          if (Test-Path $XrnApp) { $fail += "$XrnApp was made" }
+          if ($fail.Count) { Write-Host "::error::$($fail -join '; ')"; exit 1 }
+          exit 0
+
       - name: install.ps1 - Python found by full path, venv, config, logon task, started
         shell: powershell
         run: >
