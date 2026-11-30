@@ -1,5 +1,6 @@
-# xrnmoni installer for Windows 10 and 11: run it as the person whose activity is recorded,
-# in a normal (not administrator) PowerShell. It needs no administrator rights.
+# xrnmoni installer for Windows 10 and 11: double-click install.bat in the account whose
+# activity is recorded (the child's), not with Run as administrator. It needs no administrator
+# rights, and refuses to run raised: then it would be set up for the administrator instead.
 #
 #   powershell -ExecutionPolicy Bypass -File install.ps1
 #
@@ -51,6 +52,10 @@ $src = Split-Path $PSScriptRoot -Parent      # the xrnmoni folder this script ca
 
 function Step([string]$Text) { Write-Host "`n== $Text" -ForegroundColor Cyan }
 function Fail([string]$Text) { Write-Host $Text -ForegroundColor Red; exit 1 }
+
+# "Run as administrator" in the child's standard account runs this as the administrator who
+# typed the password: everything would go to that account, and the child's would record nothing.
+if (Test-XrnElevated) { Fail "Double-click install.bat in the child's account; don't use Run as administrator." }
 
 # --- 0. Settings -----------------------------------------------------------------------------
 # The hub's address, then the token, as the Get page gives them, and the token checked with

@@ -148,6 +148,8 @@ jobs:
           New-Item -ItemType Directory -Force -Path (Split-Path $XrnConfig -Parent) | Out-Null
           [IO.File]::WriteAllText($XrnConfig, "afk_threshold = 315360000.0`r`n", (New-Object System.Text.UTF8Encoding($false)))
 
+      # The runner's account has no split token (elevated by default), which install.ps1 must
+      # not take for "Run as administrator"; that would end every run here with its refusal.
       - name: install.ps1 with a refused token, or an address that isn't the hub, changes nothing and doesn't say Done
         shell: powershell
         run: |
@@ -162,7 +164,7 @@ jobs:
             Write-Host $out
             if ($code -ne 1) { $fail += "exit $code for $($run.Url)" }
             if ($out.IndexOf($run.Says) -lt 0) { $fail += "no '$($run.Says)'" }
-            if ($out -match 'Done\.') { $fail += 'it said Done' }
+            if ($out -match 'Done\.|Run as administrator') { $fail += "it said Done, or refused the runner as elevated" }
           }
           if ([IO.File]::ReadAllText($XrnConfig) -ne $before) { $fail += 'config.toml changed' }
           if (@(Get-XrnTasks).Count) { $fail += 'a task was registered' }
