@@ -414,8 +414,9 @@ _stop_reason = None
 
 
 def stop_reason(signum=None):
-    """Why the agent was asked to stop: "system" when Windows ends the session (logoff,
-    shutdown), "stopped" for anything else (windows\\stop.ps1, taskkill, a closed console)."""
+    """Why the agent was asked to stop: "system" when Windows shuts down or restarts,
+    "logoff" when the user signs out, "stopped" for anything else (windows\\stop.ps1,
+    taskkill, a closed console, Restart Manager)."""
     return _stop_reason or "stopped"
 
 
@@ -449,7 +450,7 @@ def _interrupt_main(reason):
     Windows sends no signals to a windowed process, so this is the only way to reach it."""
     global _stop_reason
     log.info("stopping: %s", reason)
-    _stop_reason = "system" if reason == "session end" else "stopped"
+    _stop_reason = {"session end": "system", "logoff": "logoff"}.get(reason, "stopped")
     sig = signal.SIGTERM if callable(signal.getsignal(signal.SIGTERM)) else signal.SIGINT
     try:
         _thread.interrupt_main(sig)
@@ -457,8 +458,10 @@ def _interrupt_main(reason):
         _thread.interrupt_main()
 
 
-ENDSESSION_CLOSEAPP = 0x00000001
-_power = {"suspend": None, "resume": None, "display_off": None, "display_on": None}
+# WM_ENDSESSION's lParam (WinUser.h): no flag is the system shutting down or restarting.
+ENDSESSION_CLOSEAPP = 0x00000001   # Restart Manager closing this program
+ENDSESSION_LOGOFF = 0x80000000     # the user signing out
+_power ={"suspend": None, "resume": None, "display_off": None, "display_on": None}
 
 
 def watch_power(on_suspend=None, on_resume=None, on_display_off=None, on_display_on=None):
@@ -529,8 +532,14 @@ class _SessionEnd:
         if msg == WM_ENDSESSION:
             if wparam:    # it is ending: once we return, Windows may end the process
                 # ENDSESSION_CLOSEAPP: not the session, Restart Manager closing this program
-                # (an installer replacing files it holds); it is a stop, and a gap follows
-                self._stop("close app" if lparam & ENDSESSION_CLOSEAPP else "session end")
+                # (an installer replacing files it holds); it is a stop, and a gap follows.
+                # ENDSESSION_LOGOFF: the user signing out, while the machine stays on.
+                if lparam & ENDSESSION_CLOSEAPP:
+                    self._stop("close app")
+                elif lparam & ENDSESSION_LOGOFF:
+                    self._stop("logoff")
+                else:
+                    self._stop("session end")
                 self.exited.wait(self.wait)
             return 0
         if msg == WM_CLOSE:   # taskkill /pid (without /f), windows/stop.ps1
@@ -543,7 +552,8 @@ class _SessionEnd:
         Python's own; closing the console, logoff and shutdown end the process as soon as
         this returns, so stop the agent and wait for it first."""
         if event in (CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT):
-            self._stop("console closed" if event == CTRL_CLOSE_EVENT else "session end")
+            self._stop({CTRL_CLOSE_EVENT: "console closed",
+                        CTRL_LOGOFF_EVENT: "logoff"}.get(event, "session end"))
             self.exited.wait(self.wait)
             return True
         return False

@@ -102,8 +102,23 @@ class RecoverTest(unittest.TestCase):
         self.assertEqual({g[3] for g in got}, {"stopped"})
         self.assertEqual((got[0][1], got[-1][2]), (0, 300))
 
-    def test_a_logoff_is_no_gap(self):
+    def test_a_shutdown_is_no_gap(self):
         self.assertEqual(self.got(self.saved(clean="system", open=None)), [])
+
+    def test_a_sign_out_and_back_in_in_the_same_boot_is_signed_out(self):
+        # A logoff left no gap at all, like a shutdown, so a child could disable the logon
+        # task, sign out and back in, and the time until the agent ran again showed nothing.
+        got = self.got(self.saved(clean="logoff", open=None))
+        self.assertEqual({g[0] for g in got}, {"stopped"})
+        self.assertEqual({g[3] for g in got}, {"signed out"})
+        self.assertEqual((got[0][1], got[-1][2]), (0, 300))
+        self.assertEqual(self.got(self.saved(clean="logoff", open=None), boot_id="another"), [])
+
+    def test_the_stop_reason_passes_a_logoff_on(self):
+        import types
+        for why in ("system", "logoff", "stopped"):
+            self.assertEqual(agent.stop_reason(types.SimpleNamespace(stop_reason=lambda s, w=why: w), 15), why)
+        self.assertEqual(agent.stop_reason(types.SimpleNamespace(stop_reason=lambda s: "odd"), 15), "stopped")
 
     def test_another_boot_is_no_gap_but_a_crash_still_gets_its_minute_back(self):
         self.assertEqual(self.got(self.saved(), boot_id="another-boot"),
@@ -155,9 +170,16 @@ class OvernightTest(RecoverTest):
         got = self.events(self.saved(clean="stopped", open=None, awake=5000.0), awake=5030.0)
         self.assertEqual(self.joined(self.spans(got, "stopped")), (0, 30))
         self.assertEqual(self.joined(self.spans(got, "sleep")), (30, self.NIGHT))
-        # a real logoff before it is still no gap at all
+        # a real shutdown before it is still no gap at all
         self.assertEqual(self.events(self.saved(clean="system", open=None, awake=5000.0),
                                      awake=5030.0), [])
+
+    def test_a_night_signed_out_is_signed_out_only_while_the_machine_was_awake(self):
+        # signed out at 21:00, the sign-in screen up 15 minutes before the machine slept
+        got = self.events(self.saved(clean="logoff", open=None, awake=5000.0), awake=5900.0)
+        self.assertEqual(self.joined(self.spans(got, "stopped")), (0, 900))
+        self.assertEqual({t for k, _, _, t in got if k == "stopped"}, {"signed out"})
+        self.assertEqual(self.joined(self.spans(got, "sleep")), (900, self.NIGHT))
 
     def test_awake_all_along_is_ended_all_along(self):
         got = self.events(self.saved(awake=5000.0), now=T0 + 3600, awake=5000.0 + 3600)
