@@ -86,9 +86,12 @@ test("only the parts whose newest status isn't ok are shown, by their own names"
   assert.deepEqual(live.problems(undefined), []);
 });
 
-test("the card names the day's last clock change", () => {
-  assert.equal(live.clockJump([[1, "boot"], [2, "clock", "+2d 3h"], [3, "clock", "-45m"]]), "-45m");
+test("the card names every clock change of the day, in order", () => {
+  // Only the last was shown: a clock put a day ahead and back again read as "-1d", a day back.
+  assert.equal(live.clockJump([[1, "boot"], [2, "clock", "+1d"], [3, "clock", "-1d"]]), "+1d, -1d");
+  assert.equal(live.clockJump([[2, "clock", "+2d 3h"], [3, "clock"], [4, "clock", "-45m"]]), "+2d 3h, -45m");
   assert.equal(live.clockJump([[1, "boot"]]), "");
+  assert.equal(live.clockJump(undefined), "");
 });
 
 test("now is shown only while the device's newest stretch reaches the last two minutes", () => {
