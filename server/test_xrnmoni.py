@@ -140,8 +140,8 @@ class IngestTest(HubTest):
         # Nothing told one post from another, so a batch the agent sent again (its answer lost on
         # the way back) was stored twice: 120 s for 60 s of work.
         batch = [ev("app", T0, T0 + 60, app="code", title="main.py"), ev("idle", T0 + 60, T0 + 90)]
-        self.assertEqual((200, {"ok": True, "inserted": 2, "duplicates": 0, "rejected": []}), self.post(batch))
-        self.assertEqual((200, {"ok": True, "inserted": 0, "duplicates": 2, "rejected": []}), self.post(batch))
+        self.assertEqual((200, {"ok": True, "inserted": 2, "duplicates": 0, "rejected": [], "device": "laptop"}), self.post(batch))
+        self.assertEqual((200, {"ok": True, "inserted": 0, "duplicates": 2, "rejected": [], "device": "laptop"}), self.post(batch))
         self.assertEqual(2, len(self.rows()))
         self.assertEqual(60, self.summary()["totals"]["app_seconds"])
 
@@ -326,8 +326,8 @@ class LegacyTokenTest(HubTest):
     legacy = "the-old-shared-token-123"
 
     def test_the_old_shared_token_still_posts_under_the_name_sent(self):
-        status, answer = self.post([ev("app", T0, T0 + 60, app="code")], token=self.legacy, device="kids-pc")
-        self.assertEqual((200, 1), (status, answer["inserted"]))
+        status, answer = self.post([ev("app", T0, T0 + 60, app="code")], token=self.legacy, device=" kids-pc ")
+        self.assertEqual((200, 1, "kids-pc"), (status, answer["inserted"], answer["device"]))
         self.assertEqual([("kids-pc",)], self.rows("SELECT device FROM events"))
         status, _ = self.post([ev("app", T0, T0 + 60)], token=self.legacy, device="")
         self.assertEqual(400, status)
@@ -1010,6 +1010,10 @@ class DeviceTokenTest(HubTest):
         self.assertEqual(200, status, doc)
         self.assertEqual((True, 0), (doc["ok"], doc["inserted"]))
         self.assertIn("laptop", [d["device"] for d in self.get("/api/devices")["devices"]])
+        # It names the device the token posts as, so an installer needn't ask for a name that
+        # could differ from the one on the dashboard.
+        self.assertEqual("laptop", doc["device"])
+        self.assertEqual("pc", self.post([ev("app", T0, T0 + 60)], token=self.pc_token, device="x")[1]["device"])
         self.assertEqual(401, self.post([], token="xrnmoni_00000000_" + "A" * 43)[0])
         self.app.tokens.revoke(self.pc_token[8:16])
         self.assertEqual(401, self.post([], token=self.pc_token)[0])

@@ -12,7 +12,7 @@ may not strip that prefix. Standard library only, plus `bcrypt` to read the user
                                       {"device", "os", "events": [{id, type, app, title, url,
                                       domain, ts_start, ts_end, duration}]}
                                       200 {"ok", "inserted", "duplicates",
-                                           "rejected": [{"index", "id", "error"}]}
+                                           "rejected": [{"index", "id", "error"}], "device"}
     POST   /api/session               with Basic auth and X-Xrn-Client: sets the sign-in cookie
     DELETE /api/session               signs this browser out, and ends its cookie for good
     GET    /api/devices               each device: when it was last heard from, what it's doing
@@ -2106,8 +2106,9 @@ class Handler(BaseHTTPRequestHandler):
             log(f"database: {e}")
             return self.send(503, "the database can't be written")
         self.app.changes.bump()
+        # The device it posted as: an installer checking a token shows the name the dashboard will.
         return self.send_json({"ok": True, "inserted": inserted, "duplicates": len(rows) - inserted,
-                               "rejected": rejected})
+                               "rejected": rejected, "device": device})
 
     def do_PUT(self):
         if self.route() != "/api/categories":
