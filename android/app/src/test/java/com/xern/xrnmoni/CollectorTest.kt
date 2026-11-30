@@ -59,17 +59,19 @@ class CollectorTest {
         var boot = "count 5"
         var bootAt = at(8, 0)
         var asked = 0
+        var allowed = true
 
-        fun round(now: Long) = collector.collect(
+        fun round(now: Long, wake: Boolean = false) = collector.collect(
             Round(
                 now = now + shift,
                 elapsed = now - bootAt,
                 boot = boot,
-                allowed = true,
-                health = { mapOf("usage access" to "ok") },
+                allowed = allowed,
+                health = { mapOf("usage access" to if (allowed) "ok" else "off") },
                 read = { b, e -> history.map { it.copy(time = it.time + shift) }.filter { it.time >= b && it.time < e } },
                 skew = { asked++; if (online) shift else null },
                 canAsk = canAsk,
+                wake = wake,
             ),
         )
 
@@ -205,5 +207,20 @@ class CollectorTest {
         phone.rounds(at(10, 1), at(10, 25))
         assertTrue(queued().isEmpty())
         assertEquals(0, phone.asked)
+    }
+
+    @Test fun theScreenOnRoundSendsAWakeAtTheTimeAsItIs() {
+        val phone = Phone(day.take(3))
+        phone.rounds(at(10, 1), at(10, 5))
+        phone.shift = 2 * 3_600_000L // set within the boot: the offset takes it off
+        phone.rounds(at(10, 6), at(10, 9))
+        phone.round(at(10, 9, 30), wake = true)
+        phone.allowed = false // nothing is read, but the screen coming on still goes
+        phone.round(at(10, 12, 15), wake = true)
+        phone.round(at(10, 13))
+        val wakes = queued().filter { it.type == "wake" }
+        assertEquals(listOf(secs(at(10, 9, 30)), secs(at(10, 12, 15))), wakes.map { it.start })
+        assertTrue(wakes.all { it.end == it.start && it.duration == 0.0 && it.app == null })
+        assertEquals(2, wakes.map { it.id }.toSet().size)
     }
 }
