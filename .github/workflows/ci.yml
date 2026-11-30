@@ -67,12 +67,13 @@ jobs:
         shell: powershell
         run: |
           $bad = 0
-          $files = @(Get-ChildItem windows\*.ps1)
+          $files = @(Get-ChildItem windows\*.ps1, windows\admin\*.ps1)
           foreach ($f in $files) {
             $errors = $null
             [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$errors)
+            $name = $f.FullName.Substring($PWD.Path.Length + 1).Replace('\', '/')
             foreach ($e in $errors) {
-              Write-Host "::error file=windows/$($f.Name),line=$($e.Extent.StartLineNumber)::$($e.Message)"
+              Write-Host "::error file=$name,line=$($e.Extent.StartLineNumber)::$($e.Message)"
               $bad++
             }
           }
@@ -210,6 +211,9 @@ jobs:
       - name: The token and the extension's secret are sealed with DPAPI in config.toml, and the agent's code unseals them
         run: python windows\ci\check.py sealed "$env:APPDATA\xrnmoni\config.toml" --token-env XRN_TOKEN
 
+      - name: The private-windows step is installed with the program, its self-elevating .bat beside the script
+        run: python windows\ci\check.py files "$env:LOCALAPPDATA\xrnmoni\app\windows\admin" private-windows.bat private-windows.ps1
+
       - name: The agent's events reach the hub through the /xrnmoni prefix, and the browser bridge feeds it
         run: |
           python windows\ci\check.py events "$env:RUNNER_TEMP\hub-requests.jsonl" --device ci-pc --type boot --timeout 60
@@ -270,6 +274,8 @@ jobs:
         run: |
           .\windows\build-exe.ps1 -Python (Get-Command python).Source
           python windows\ci\check.py exe windows\dist\xrnmoni-agent\xrnmoni-agent.exe
+          if ($LASTEXITCODE) { exit 1 }
+          python windows\ci\check.py files windows\dist\xrnmoni-windows windows\install.bat windows\admin\private-windows.bat windows\admin\private-windows.ps1
 
       - name: install.ps1 -UseExe from the built package records with no Python, then uninstall -RemoveData
         shell: powershell
@@ -285,6 +291,8 @@ jobs:
           python windows\ci\check.py processes $procs[0].ProcessId
           if ($LASTEXITCODE) { exit 1 }
           python windows\ci\check.py sealed $XrnConfig --token-env XRN_TOKEN_EXE
+          if ($LASTEXITCODE) { exit 1 }
+          python windows\ci\check.py files (Join-Path $XrnApp 'windows\admin') private-windows.bat private-windows.ps1
           if ($LASTEXITCODE) { exit 1 }
           python windows\ci\check.py events "$env:RUNNER_TEMP\hub-requests.jsonl" --device ci-exe --type boot --timeout 60 --after $before
           if ($LASTEXITCODE) { exit 1 }

@@ -464,9 +464,38 @@ class ExeTest(unittest.TestCase):
         # private-windows.ps1 lives in windows/admin/, so the package a parent copies to the child's
         # PC must include it; the top-level file copy above would miss the subfolder.
         self.assertTrue(os.path.isfile(os.path.join(WINDOWS, "admin", "private-windows.ps1")))
+        self.assertTrue(os.path.isfile(os.path.join(WINDOWS, "admin", "private-windows.bat")))
         text = read("build-exe.ps1")
         self.assertRegex(text, r"Join-Path \$PSScriptRoot 'admin'")
         self.assertRegex(text, r"Copy-Item -Recurse \$admin")
+
+    def test_the_private_windows_step_raises_itself_and_is_installed(self):
+        # The step needs an administrator, and the guide said to open PowerShell with Run as
+        # administrator and type a path into the package: on the child's PC, where the parent
+        # isn't signed in, and after the package folder was gone, nobody could find it.
+        path = os.path.join(WINDOWS, "admin", "private-windows.bat")
+        with open(path, "rb") as f:
+            raw = f.read()
+        raw.decode("ascii")
+        bat = raw.decode("ascii")
+        lines = [line for _, line in code_lines(path)]
+        self.assertEqual(lines[0].strip(), "@echo off")
+        self.assertIn('set "XRN_PS1=%~dp0private-windows.ps1"', bat)      # its own folder
+        self.assertIn('set "XRN_ARGS=%*"', bat)                           # -Undo, -Status
+        elevate = next(line for line in lines if "-Verb RunAs" in line)
+        self.assertIn("Start-Process -FilePath powershell.exe -Verb RunAs -Wait", elevate)
+        self.assertIn("'-NoProfile -ExecutionPolicy Bypass -File ' + $q + $env:XRN_PS1 + $q", elevate)
+        self.assertIn("catch {", elevate)                                 # UAC said no
+        self.assertNotIn('\\"', elevate)   # no quotes inside cmd's quotes: [char]34 instead
+        self.assertEqual(elevate.count('"'), 2)
+        self.assertIn('powershell -NoProfile -ExecutionPolicy Bypass -File "%XRN_PS1%" -Status', bat)
+        self.assertEqual(lines[-1].strip(), "pause")
+        self.assertNotRegex(bat, r"(?im)^\s*(goto|:\w)")   # LF line endings: no labels to miss
+        ps1 = read(os.path.join("admin", "private-windows.ps1"))
+        self.assertIn("private-windows.bat", ps1)
+        text = read("install.ps1")
+        self.assertIn("$adminSrc = Join-Path $src 'windows\\admin'", text)
+        self.assertIn("Copy-Item -Recurse -Path $adminSrc -Destination (Join-Path $XrnApp 'windows\\admin')", text)
 
     def test_installer_can_use_the_exe_instead_of_python(self):
         text = read("install.ps1")
