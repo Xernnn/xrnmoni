@@ -17,6 +17,7 @@ Usage:
     python agent.py --config config.toml
 """
 import argparse
+import base64
 import datetime
 import hashlib
 import hmac
@@ -118,12 +119,33 @@ def default_spool_path(platform=sys.platform, env=os.environ, home=os.path.expan
     return os.path.join(base, "xrnmoni", "spool.sqlite")
 
 
+PROTECTED = "dpapi:"
+
+
+def reveal(value, name, platform=None):
+    """A secret from the config as it is written: plain, or PROTECTED and base64, which
+    windows\\install.ps1 writes for the device token and the bridge secret: sealed with DPAPI
+    for this Windows account, so opening the file in Notepad shows neither. (Any program run
+    in that account can unseal them, as the agent does.)"""
+    if not isinstance(value, str) or not value.startswith(PROTECTED):
+        return value
+    unprotect = getattr(platform or backend, "unprotect", None)
+    if unprotect is None:
+        raise SystemExit(f"xrnmoni: {name} in the config is sealed for a Windows account; "
+                         "write it in plain text on this machine")
+    try:
+        return unprotect(base64.b64decode(value[len(PROTECTED):], validate=True)).decode("utf-8")
+    except Exception as e:
+        raise SystemExit(f"xrnmoni: {name} in the config can't be unsealed by this Windows account "
+                         f"({e}); run windows\\install.bat -Reconfigure") from None
+
+
 class Config:
     def __init__(self, path):
         with open(path, "rb") as f:
             c = tomllib.load(f)
         self.server_url = c["server_url"].rstrip("/")
-        self.token = c["token"]
+        self.token = reveal(c["token"], "token")
         self.device = c.get("device") or socket.gethostname()
         if not DEVICE_NAME.fullmatch(self.device):
             # the server refuses the whole batch for such a name; retried one event at a
@@ -138,7 +160,7 @@ class Config:
         self.spool_max_days = float(c.get("spool_max_days", 30))
         self.spool_max_rows = int(c.get("spool_max_rows", 200000))
         self.bridge_origins = [str(o) for o in c.get("bridge_origins", [])]
-        self.bridge_secret = str(c.get("bridge_secret", ""))
+        self.bridge_secret = reveal(str(c.get("bridge_secret", "")), "bridge_secret")
         self.keep_url_query = bool(c.get("keep_url_query", False))
 
 
@@ -827,19 +849,26 @@ def _gap(start, end, why, limit, awake_for=None, slept=None):
     return stopped_events(start, min(end, start + ENDED_UNKNOWN_S), why)
 
 
-def recover(saved, now, boot_id, boot_at, limit, awake=None, sleeps=None):
+def recover(saved, now, boot_id, boot_at, limit, awake=None, sleeps=None, shutdowns=None):
     """What to send at start for the time since the last run, from its saved last tick:
 
     - the open interval's unsent part, up to that tick, when it didn't stop cleanly (a crash
       or End task lost it; it was what the machine was doing);
     - in the same boot, the time since that tick (_gap): `stopped` for the part the machine
-      was awake, "ended" when it didn't stop cleanly, "stopped" when it was stopped by hand
-      (a logoff or shutdown, "system", is no gap: nobody was there), and `sleep` for the part
-      it wasn't. The awake clock now (`awake`) against the saved one says how much was awake;
+      was awake, "ended" when it didn't stop cleanly, "stopped" when it was stopped by hand,
+      "signed out" after a logoff (the machine stayed on, maybe in another account, and the
+      agent ran again only at this sign-in), and `sleep` for the part it wasn't. A shutdown
+      or restart ("system") is no gap: the machine was off. The awake clock now (`awake`)
+      against the saved one says how much was awake;
       `sleeps(start, end)` (Windows' log of its sleeps) says when it slept, where that clock
       can't be trusted (Modern Standby). Windows' Fast Startup keeps the boot across a
       "shutdown", so this is how a night after an End task isn't all "ended";
-    - in another boot, nothing more: the machine went off, and its boot says when it came back.
+    - in another boot, the time from that tick to the shutdown that ended its boot, where
+      `shutdowns(start, end)` (Windows' System log) says when that was: `stopped` for the part
+      it was awake (`sleeps` says when it slept; the awake clock is the old boot's), titled as
+      above. The hub takes a boot inside a gap as the device off up to it, so after End task,
+      hours of use and a shutdown, those hours showed nothing. With no shutdown in the log (the
+      power was lost) or no log, nothing: its boot says when it came back.
     """
     if not isinstance(saved, dict) or not _number(saved.get("wall")) or saved["wall"] > now:
         return []
@@ -862,8 +891,28 @@ def recover(saved, now, boot_id, boot_at, limit, awake=None, sleeps=None):
                 slept = sleeps(wall, now)
             except Exception as e:
                 log(f"[agent] the system's sleep log is unreadable: {e!r}")
-        out += _gap(wall, now, "ended" if clean is None else "stopped", limit, awake_for, slept)
+        out += _gap(wall, now, _gap_title(clean), limit, awake_for, slept)
+    elif shutdowns and clean != "system" and not same_boot(saved, boot_id, boot_at) \
+            and min(boot_at, now) - wall > limit:
+        try:
+            ended = shutdowns(wall, min(boot_at, now))
+        except Exception as e:
+            ended = None
+            log(f"[agent] the system's shutdown log is unreadable: {e!r}")
+        if _number(ended) and ended - wall > limit:
+            slept = None
+            if sleeps:
+                try:
+                    slept = sleeps(wall, ended)
+                except Exception as e:
+                    log(f"[agent] the system's sleep log is unreadable: {e!r}")
+            out += _gap(wall, ended, _gap_title(clean), limit, None, slept)
     return out
+
+
+def _gap_title(clean):
+    """A gap's `stopped` title from how the run before it stopped."""
+    return {None: "ended", "logoff": "signed out"}.get(clean, "stopped")
 
 
 class Tracker:
@@ -1132,7 +1181,13 @@ class PowerNotices:
     One `sleep` point per suspend: Windows may say the display went off and then that it
     suspends, and each used to post a point. The display going off also ends watching (the
     tracker is idle, or locked, until it is on again), and posts its point without holding
-    up the window's thread: a suspend notice that follows must answer within about 2 s."""
+    up the window's thread: a suspend notice that follows must answer within about 2 s.
+
+    One `wake` point after each sleep point, the moment the machine resumes or the display
+    comes on (whichever Windows says first; logind's PrepareForSleep(false) on Linux), posted
+    at once: the hub excuses a desktop's quiet while its newest word is a sleep point, and
+    before this that stayed the newest word until the next minute's post, so an agent ended
+    just after the wake looked asleep all night."""
 
     def __init__(self, sender, tracker, now=time.time):
         self.sender, self.tracker, self.now = sender, tracker, now
@@ -1149,6 +1204,11 @@ class PowerNotices:
         self.tracker.wake.set()
         return first
 
+    def _flush_soon(self, name):
+        """Post what waits on a thread of its own: the window's thread must not wait on it."""
+        threading.Thread(target=self.sender.flush, args=(SUSPEND_FLUSH_S,), daemon=True,
+                         name=name).start()
+
     def suspend(self):
         self._point()
         return self.sender.flush(SUSPEND_FLUSH_S)
@@ -1156,13 +1216,17 @@ class PowerNotices:
     def display_off(self):
         self.tracker.display_off(self.now())
         if self._point():
-            threading.Thread(target=self.sender.flush, args=(SUSPEND_FLUSH_S,), daemon=True,
-                             name="display-off-flush").start()
+            self._flush_soon("display-off-flush")
 
     def resume(self):
         with self._lock:
-            self._said = False
+            said, self._said = self._said, False
+        if said:
+            at = self.now()
+            self.sender.put({"type": "wake", "ts_start": at, "ts_end": at, "duration": 0.0})
         on_resume(self.sender, self.tracker)
+        if said:
+            self._flush_soon("wake-flush")
 
     def display_on(self):
         self.tracker.display_on()
@@ -1171,14 +1235,15 @@ class PowerNotices:
 
 def stop_reason(platform, signum):
     """Why the agent is stopping, for its shutdown event and the next start: "system" when
-    the session or the machine is ending, else "stopped" (by hand: the stop script, a
-    service stop, Ctrl-C). The backend may know better (Windows' session-end message)."""
+    the machine is shutting down or restarting, "logoff" when the user signs out (the
+    machine stays on), else "stopped" (by hand: the stop script, a service stop, Ctrl-C).
+    The backend may know better (Windows' session-end message, systemd's state)."""
     fn = getattr(platform, "stop_reason", None)
     try:
         why = fn(signum) if fn else None
     except Exception:
         why = None
-    return why if why in ("system", "stopped") else "stopped"
+    return why if why in ("system", "logoff", "stopped") else "stopped"
 
 
 class TickState:
@@ -1226,7 +1291,8 @@ def main():
 
     try:
         missed = recover(state.saved(), start, boot_id, state.boot_at, cfg.poll_interval + 10,
-                         awake=awake_now(), sleeps=getattr(backend, "sleep_periods", None))
+                         awake=awake_now(), sleeps=getattr(backend, "sleep_periods", None),
+                         shutdowns=getattr(backend, "shutdown_time", None))
     except Exception as e:
         missed = []
         log(f"[agent] last run's state unreadable: {e!r}")

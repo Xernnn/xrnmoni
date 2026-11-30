@@ -125,6 +125,35 @@ function Read-XrnConfigValue([string]$Key) {
     $null
 }
 
+function Protect-XrnText([string]$Text) {
+    # The device token and the bridge secret are written sealed with DPAPI for this Windows
+    # account, 'dpapi:' and base64, so opening config.toml in Notepad shows neither. Any
+    # program run in this account can still unseal them, as the agent does (agent.py, reveal).
+    Add-Type -AssemblyName System.Security
+    $sealed = [Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes($Text), $null,
+        [Security.Cryptography.DataProtectionScope]::CurrentUser)
+    'dpapi:' + [Convert]::ToBase64String($sealed)
+}
+
+function Unprotect-XrnText([string]$Text) {
+    # What Protect-XrnText sealed, in plain text; plain text (an older config, or one written
+    # by hand) as it is; $null when this account can't unseal it.
+    if (-not $Text -or -not $Text.StartsWith('dpapi:', [StringComparison]::Ordinal)) { return $Text }
+    Add-Type -AssemblyName System.Security
+    try {
+        $plain = [Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String($Text.Substring(6)), $null,
+            [Security.Cryptography.DataProtectionScope]::CurrentUser)
+        return [Text.Encoding]::UTF8.GetString($plain)
+    } catch {
+        return $null
+    }
+}
+
+function Read-XrnConfigSecret([string]$Key) {
+    # A sealed setting (token, bridge_secret), unsealed: $null if missing or unreadable here.
+    Unprotect-XrnText (Read-XrnConfigValue $Key)
+}
+
 function Read-XrnConfigArray([string]$Key) {
     # The strings in `key = [...]`, on one line or several; commented-out entries don't count.
     if (-not (Test-Path -LiteralPath $XrnConfig)) { return @() }
@@ -181,34 +210,70 @@ function Get-XrnExtensionId([string]$Folder) {
 
 function Test-XrnToken([string]$Hub, [string]$Token, [string]$Device) {
     # Ask the hub whether it takes this device token: an empty batch posted with it, as the
-    # agent posts. 'accepted' (200 and the hub's own answer), 'refused' (401 or 403: a wrong
-    # or revoked token), 'locked out' (429: too many wrong tries from this address) or
-    # 'unreachable' (no answer, or one that isn't the hub's: a wrong address, a proxy).
+    # agent posts. .Result is 'accepted' (200 and the hub's own answer), 'refused' (401 or
+    # 403: a wrong or revoked token), 'locked out' (429: too many wrong tries from this
+    # address), 'wrong address' (an answer that isn't the hub's: a 404, a web page) or
+    # 'unreachable' (no answer, or a 5xx: the hub, or the front before it, is down).
+    # .Device is the name the hub files this token's posts under, when it says (1.2.2 on).
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     $json = ConvertTo-Json -Compress @{ device = $Device; os = 'windows'; events = @() }
     $bytes = [Text.Encoding]::UTF8.GetBytes($json)
+    $result = 'unreachable'
+    $name = $null
     try {
         $r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 15 -Method Post -Uri "$($Hub.TrimEnd('/'))/api/events" `
             -Headers @{ Authorization = "Bearer $Token" } -ContentType 'application/json; charset=utf-8' -Body $bytes
         $reply = $null
         try { $reply = $r.Content | ConvertFrom-Json } catch {}
-        if ($reply -and $reply.ok -eq $true) { return 'accepted' }
-        return 'unreachable'
+        if ($reply -and $reply.ok -eq $true) {
+            $result = 'accepted'
+            $d = $reply.device
+            if ($d -is [string] -and $d.Trim() -and $d.Length -le 64 -and $d -notmatch '[\x00-\x1f\x7f]') { $name = $d }
+        } else {
+            $result = 'wrong address'
+        }
     } catch {
         $code = 0
         if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode }
-        if ($code -eq 401 -or $code -eq 403) { return 'refused' }
-        if ($code -eq 429) { return 'locked out' }
-        return 'unreachable'
+        if ($code -eq 401 -or $code -eq 403) { $result = 'refused' }
+        elseif ($code -eq 429) { $result = 'locked out' }
+        elseif ($code -ge 300 -and $code -lt 500) { $result = 'wrong address' }
     }
+    [pscustomobject]@{ Result = $result; Device = $name }
 }
 
 function Show-XrnToken([string]$Result) {
-    # The one line that says how Test-XrnToken went.
+    # The one line that says how Test-XrnToken went (its .Result).
     switch ($Result) {
-        'accepted'   { Write-Host '  token accepted by the hub' -ForegroundColor Green }
-        'refused'    { Write-Host '  token refused by the hub: make a new one on the dashboard (Devices) and run install.ps1 -Reconfigure' -ForegroundColor Red }
-        'locked out' { Write-Host '  the hub refuses this address for 15 minutes after too many wrong tokens: wait, then check again' -ForegroundColor Red }
-        default      { Write-Host '  hub not reachable: check the address and this PC''s internet; the agent keeps what it records until it is' -ForegroundColor Yellow }
+        'accepted'      { Write-Host '  token accepted by the hub' -ForegroundColor Green }
+        'refused'       { Write-Host '  token refused by the hub' -ForegroundColor Red }
+        'locked out'    { Write-Host '  the hub refuses this address for 15 minutes after too many wrong tokens' -ForegroundColor Red }
+        'wrong address' { Write-Host '  that address answers, but not as an xrnmoni hub: the Get page on the hub shows its address' -ForegroundColor Red }
+        default         { Write-Host '  hub not reachable: check the address and this PC''s internet; the agent keeps what it records until it is' -ForegroundColor Yellow }
     }
+}
+
+function Test-XrnElevated {
+    # True when this process was raised with "Run as administrator": an elevated token split
+    # off a limited one (TokenElevationTypeFull). In a standard account that runs as the
+    # administrator who typed the password, so xrnmoni would be set up for the wrong person.
+    # An account with no limited token to give (UAC off) runs everything elevated: not that.
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { return $false }
+    try {
+        if (-not ('XrnMoni.TokenInfo' -as [type])) {
+            Add-Type -Namespace XrnMoni -Name TokenInfo -MemberDefinition @'
+[DllImport("advapi32.dll", SetLastError = true)]
+public static extern bool GetTokenInformation(IntPtr token, int infoClass, out int info, int length, out int returned);
+'@
+        }
+        $type = 0
+        $returned = 0
+        # TokenElevationType (18): 1 default (no split token), 2 full (raised), 3 limited
+        if ([XrnMoni.TokenInfo]::GetTokenInformation($identity.Token, 18, [ref]$type, 4, [ref]$returned)) {
+            return $type -eq 2
+        }
+    } catch {}
+    return $true
 }
