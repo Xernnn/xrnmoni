@@ -26,10 +26,10 @@ export function problems(info) {
     .map((s) => `${PARTS[s.part] || s.part} · ${s.state}`);
 }
 
-// The clock jump of the day's last `clock` mark, or "".
+// Every clock jump of the day, in order ("+1d, -1d"), or "". The last alone hid a clock set
+// ahead and back again.
 export function clockJump(marks) {
-  const jumps = (marks || []).filter((m) => m[1] === "clock" && m[2]);
-  return jumps.length ? jumps[jumps.length - 1][2] : "";
+  return (marks || []).filter((m) => m[1] === "clock" && m[2]).map((m) => m[2]).join(", ");
 }
 
 // What the device is doing now: its newest stretch, while it is heard from and that stretch reaches
