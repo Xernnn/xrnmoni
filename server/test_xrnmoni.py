@@ -1581,6 +1581,30 @@ class GapTest(HubTest):
                     device="tablet", os_name="android")
         self.assertIsNone(self.device("tablet")["silent"])
 
+    def test_a_phone_that_cant_read_its_history_isnt_excused_by_its_last_stretch(self):
+        # Usage access turned off: the phone reads nothing more of what it does, so it posts nothing
+        # more, and its last word was a stretch locked or asleep. 46 minutes on, the card showed no
+        # "Not heard from", and the timeline no No data.
+        now = time.time()
+        phone = {"device": "phone", "os_name": "android"}
+        self.stored([ev("app", now - 4000, now - 3700, app="com.example.game"), ev("locked", now - 3700, now - 3640),
+                     ev("status", now - 3640, app="usage access", title="off")], now - 3640, **phone)
+        self.assertIsNotNone(self.device("phone")["silent"])
+        gaps = self.day(now - 7200, now + 600, device="phone")["gaps"]
+        self.assertEqual(1, len(gaps))
+        self.assertAlmostEqual(now - 3640, gaps[0][0], delta=1)
+        # Before it went off, the same stretch still explained the night.
+        night = T0 + 22 * 3600
+        self.stored([ev("app", night - 600, night, app="com.example.game"), ev("sleep", night, night + 60)], night + 60, **phone)
+        self.assertEqual([], self.day(device="phone")["gaps"])
+        # Back on: the stretch asleep or locked explains the quiet again.
+        self.stored([ev("status", now - 3630, app="usage access", title="ok")], now - 3630, **phone)
+        self.assertIsNone(self.device("phone")["silent"])
+        # A wake from the phone (its screen came on) takes back its stretch asleep.
+        self.stored([ev("app", now - 4000, now - 3700, app="com.example.game"), ev("sleep", now - 3700, now - 3640),
+                     ev("wake", now - 3640)], now - 3640, device="tablet", os_name="android")
+        self.assertIsNotNone(self.device("tablet")["silent"])
+
     def test_a_phone_is_given_longer(self):
         now = time.time()
         self.stored([ev("app", now - 1500, now - 1200, app="com.example.game")], now - 1200, device="phone", os_name="android")

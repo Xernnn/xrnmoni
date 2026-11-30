@@ -629,6 +629,12 @@ def excuses(kind, title, point, android):
     return bool(android) and kind in ("sleep", "locked")
 
 
+def blind_since(statuses):
+    """When a phone's newest status says it can't read its usage history (usage access off), or None.
+    From then on it has nothing to post: its last stretch asleep or locked says nothing about after."""
+    return next((st["ts"] for st in statuses if st["part"] == "usage access" and st["state"] == "off"), None)
+
+
 def after_word(android):
     """The stretches looked back past for a device's word that it is going to sleep or off: a Modern
     Standby laptop says it sleeps when its screen goes off, then may post idle minutes, and locked
@@ -740,7 +746,7 @@ class Day:
         self.sweep(one_layer(apps), one_layer(webs), away_layer(unerased(aways, received)), one_layer(stops),
                    category, want)
 
-    def no_data(self, until, before, android=False):
+    def no_data(self, until, before, android=False, blind=None):
         """The stretches of at least NO_DATA_S in [since, until) that no event covers, and that
         nothing explains (excuses): the device was on, as far as anyone knows, and said nothing.
         Idle and a desktop's locked stretches after the word that it was going to sleep don't undo
@@ -749,7 +755,7 @@ class Day:
         that boot (power lost, or signed out and shut down from the sign-in screen). [before] is
         (type, title, end, start) of the device's last event before [since], after_word's left out,
         None if it has none: the time before its first event ever isn't missing. [android]: a
-        phone's device."""
+        phone's device; [blind]: when its usage access went off, if it is still off (blind_since)."""
         gaps, at = [], self.since
         for s, e in sorted(self.covered) + [(until, until)]:
             if s - at >= NO_DATA_S and at < until:
@@ -774,26 +780,32 @@ class Day:
             word = marks[i - 1] if i else earlier
             if word is None:
                 continue
+
+            def holds(m, t):
+                return excuses(*m[1:], android and (blind is None or t < blind))
             # An agent closes its stretch and says it stops or sleeps at about the same moment, so
             # that point may come just before the stretch's end; a wake after it takes it back.
             said = None
             for m in marks[bisect.bisect_left(times, a - 60):i]:
                 if m[1] == WAKE:
                     said = None
-                elif m[3] and excuses(*m[1:], android):
+                elif m[3] and holds(m, a):
                     said = m
-            if said and not excuses(*word[1:], android):
+            if said and not holds(word, a):
                 word = said
-            # The words said during the gap: each holds from then on.
-            excused, start, missing = excuses(*word[1:], android), a, []
-            for t, kind, title, point in marks[i:bisect.bisect_left(times, b)]:
-                if not point or kind not in WORDS:
-                    continue
-                now = excuses(kind, title, point, android)
+            # The words said during the gap each hold from then on, and a phone's stretch asleep or
+            # locked holds only until its usage access went off.
+            turns = [m for m in marks[i:bisect.bisect_left(times, b)] if m[3] and m[1] in WORDS]
+            if blind is not None and a < blind < b:
+                turns = sorted(turns + [(blind, None, None, None)], key=lambda m: m[0])
+            excused, start, missing = holds(word, a), a, []
+            for m in turns:
+                word = m if m[1] is not None else word
+                now = holds(word, m[0])
                 if excused and not now:
-                    start = t
+                    start = m[0]
                 elif now and not excused:
-                    missing.append((start, t))
+                    missing.append((start, m[0]))
                 excused = now
             if not excused:
                 missing.append((start, b))
@@ -1746,15 +1758,17 @@ class App:
         and its last word doesn't explain the quiet (excuses). A killed
         agent, a removed one, a revoked token and a phone whose usage access was turned off all
         look like this; a laptop with its lid shut doesn't, once its agent says so, even when idle
-        or locked minutes come after that. None otherwise."""
+        or locked minutes come after that, nor does a phone asleep until its usage access goes
+        off. None otherwise."""
         now = time.time() if now is None else now
         android = (d.get("os") or "").lower() == "android"
         limit = SILENT_PHONE_S if android else SILENT_S
         if d.get("last_seen") is None or now - d["last_seen"] <= limit:
             return None
         newest = self.store.before(d["device"], now + AHEAD_S, skip=after_word(android))
+        blind = android and blind_since(self.store.statuses(d["device"])) is not None
         # A boot after the word: the device is on again, and has said nothing since it started.
-        if newest and excuses(newest[0], newest[1], newest[2] <= newest[3], android) \
+        if newest and excuses(newest[0], newest[1], newest[2] <= newest[3], android and not blind) \
                 and not self.store.booted(d["device"], newest[2], now + AHEAD_S):
             return None
         return {"since": d["last_seen"]}
@@ -2242,8 +2256,9 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 end = until
             android = (d.get("os") or "").lower() == "android"
+            blind = blind_since(self.app.store.statuses(d["device"])) if android else None
             gaps = day.no_data(end, self.app.store.before(d["device"], since, skip=after_word(android)),
-                               android=android)
+                               android=android, blind=blind)
             doc["nodata"] = round(sum(b - a for a, b in gaps), 1)
             if timeline:
                 doc["gaps"] = gaps
