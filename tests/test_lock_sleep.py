@@ -184,7 +184,9 @@ class TrackerLockSleepTest(unittest.TestCase):
 
 
 class LinuxStopReasonTest(unittest.TestCase):
-    def test_sigterm_while_the_system_or_the_session_ends_is_system(self):
+    def test_sigterm_while_the_system_ends_is_system_and_while_the_session_ends_logoff(self):
+        # The session ending while the machine stays up is the user signing out: it was
+        # "system" too, and the hub excuses the quiet after that however long it lasts.
         import signal
 
         def systemctl(answers):
@@ -196,7 +198,13 @@ class LinuxStopReasonTest(unittest.TestCase):
         self.assertEqual("system", pl.stop_reason(signal.SIGTERM, systemctl(
             {**running, ("is-system-running",): "stopping"})))
         self.assertEqual("system", pl.stop_reason(signal.SIGTERM, systemctl(
-            {**running, ("--user", "is-active", "graphical-session.target"): "deactivating"})))
+            {("is-system-running",): "stopping",
+             ("--user", "is-active", "graphical-session.target"): "deactivating"})))
+        for state in ("deactivating", "inactive", ""):   # "": the user's manager is gone
+            for system in ("running", "degraded"):
+                self.assertEqual("logoff", pl.stop_reason(signal.SIGTERM, systemctl(
+                    {("is-system-running",): system,
+                     ("--user", "is-active", "graphical-session.target"): state})))
         self.assertEqual("stopped", pl.stop_reason(signal.SIGTERM, systemctl({})))  # no systemctl
         self.assertEqual("stopped", pl.stop_reason(signal.SIGINT, systemctl(running)))
 
