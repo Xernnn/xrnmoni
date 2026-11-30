@@ -451,6 +451,35 @@ class SessionEndTest(unittest.TestCase):
         finally:
             platform_win._stop_reason = global_reason
 
+    def test_signing_out_is_a_logoff_not_the_machine_shutting_down(self):
+        # WM_ENDSESSION's lParam: ENDSESSION_LOGOFF (0x80000000) is the user signing out; no
+        # flag is the system shutting down or restarting. Both were "system", which excused
+        # the quiet after a sign-out however long the PC was then used without recording.
+        self.assertEqual(platform_win.ENDSESSION_LOGOFF, 0x80000000)
+        self.assertEqual(platform_win.ENDSESSION_CLOSEAPP, 0x00000001)
+        critical = 0x40000000   # ENDSESSION_CRITICAL: forced, but still a sign-out
+        for lparam in (platform_win.ENDSESSION_LOGOFF, platform_win.ENDSESSION_LOGOFF | critical,
+                       -0x80000000):   # a 32-bit LPARAM arrives sign-extended
+            with self.subTest(lparam=hex(lparam)):
+                watch, calls = self.make()
+                self.assertEqual(watch.on_message(platform_win.WM_ENDSESSION, 1, lparam), 0)
+                self.assertEqual(calls, ["logoff"])
+        watch, calls = self.make()
+        watch.on_message(platform_win.WM_ENDSESSION, 1, critical)
+        self.assertEqual(calls, ["session end"])
+        watch, calls = self.make()
+        self.assertTrue(watch.on_console(platform_win.CTRL_LOGOFF_EVENT))
+        self.assertEqual(calls, ["logoff"])
+        saved = platform_win._stop_reason
+        try:
+            with unittest.mock.patch.object(platform_win._thread, "interrupt_main", lambda *a: None):
+                platform_win._interrupt_main("logoff")
+                self.assertEqual(platform_win.stop_reason(), "logoff")
+                platform_win._interrupt_main("session end")
+                self.assertEqual(platform_win.stop_reason(), "system")
+        finally:
+            platform_win._stop_reason = saved
+
     def test_cancelled_end_session_keeps_running(self):
         watch, calls = self.make()
         watch.on_message(platform_win.WM_ENDSESSION, 0)
@@ -560,8 +589,8 @@ class StopReasonTest(unittest.TestCase):
     def test_session_end_is_system_and_the_rest_is_stopped(self):
         self.assertEqual("stopped", platform_win.stop_reason())
         with unittest.mock.patch.object(platform_win._thread, "interrupt_main"):
-            for reason, want in (("session end", "system"), ("close", "stopped"),
-                                 ("console closed", "stopped")):
+            for reason, want in (("session end", "system"), ("logoff", "logoff"),
+                                 ("close", "stopped"), ("console closed", "stopped")):
                 platform_win._interrupt_main(reason)
                 self.assertEqual(want, platform_win.stop_reason())
 

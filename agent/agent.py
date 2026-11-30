@@ -833,9 +833,11 @@ def recover(saved, now, boot_id, boot_at, limit, awake=None, sleeps=None):
     - the open interval's unsent part, up to that tick, when it didn't stop cleanly (a crash
       or End task lost it; it was what the machine was doing);
     - in the same boot, the time since that tick (_gap): `stopped` for the part the machine
-      was awake, "ended" when it didn't stop cleanly, "stopped" when it was stopped by hand
-      (a logoff or shutdown, "system", is no gap: nobody was there), and `sleep` for the part
-      it wasn't. The awake clock now (`awake`) against the saved one says how much was awake;
+      was awake, "ended" when it didn't stop cleanly, "stopped" when it was stopped by hand,
+      "signed out" after a logoff (the machine stayed on, maybe in another account, and the
+      agent ran again only at this sign-in), and `sleep` for the part it wasn't. A shutdown
+      or restart ("system") is no gap: the machine was off. The awake clock now (`awake`)
+      against the saved one says how much was awake;
       `sleeps(start, end)` (Windows' log of its sleeps) says when it slept, where that clock
       can't be trusted (Modern Standby). Windows' Fast Startup keeps the boot across a
       "shutdown", so this is how a night after an End task isn't all "ended";
@@ -862,7 +864,8 @@ def recover(saved, now, boot_id, boot_at, limit, awake=None, sleeps=None):
                 slept = sleeps(wall, now)
             except Exception as e:
                 log(f"[agent] the system's sleep log is unreadable: {e!r}")
-        out += _gap(wall, now, "ended" if clean is None else "stopped", limit, awake_for, slept)
+        why = {None: "ended", "logoff": "signed out"}.get(clean, "stopped")
+        out += _gap(wall, now, why, limit, awake_for, slept)
     return out
 
 
@@ -1171,14 +1174,15 @@ class PowerNotices:
 
 def stop_reason(platform, signum):
     """Why the agent is stopping, for its shutdown event and the next start: "system" when
-    the session or the machine is ending, else "stopped" (by hand: the stop script, a
-    service stop, Ctrl-C). The backend may know better (Windows' session-end message)."""
+    the machine is shutting down or restarting, "logoff" when the user signs out (the
+    machine stays on), else "stopped" (by hand: the stop script, a service stop, Ctrl-C).
+    The backend may know better (Windows' session-end message, systemd's state)."""
     fn = getattr(platform, "stop_reason", None)
     try:
         why = fn(signum) if fn else None
     except Exception:
         why = None
-    return why if why in ("system", "stopped") else "stopped"
+    return why if why in ("system", "logoff", "stopped") else "stopped"
 
 
 class TickState:
