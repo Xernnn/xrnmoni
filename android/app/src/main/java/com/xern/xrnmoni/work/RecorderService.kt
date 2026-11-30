@@ -15,6 +15,7 @@ import androidx.core.content.ContextCompat
 import com.xern.xrnmoni.MainActivity
 import com.xern.xrnmoni.MoniApp
 import com.xern.xrnmoni.R
+import com.xern.xrnmoni.data.Collector
 import com.xern.xrnmoni.domain.Tracker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -27,9 +28,11 @@ import kotlinx.coroutines.launch
 
 /**
  * Keeps xrnmoni running in the open: a foreground service with a notification that stays while it
- * records. It reads and sends every minute while the phone is awake, when the screen comes on or the
- * phone is unlocked, and twice just after the screen goes off ([Tracker.SCREEN_OFF_ROUNDS_MS], with
- * the CPU held awake for that minute), so the hub hears that the phone sleeps before it dozes.
+ * records. It reads and sends every minute while the phone is awake, when the screen comes on and
+ * when the phone is unlocked (each a `wake` point first, sent at once), and twice just after the
+ * screen goes off ([Tracker.SCREEN_OFF_ROUNDS_MS], with the CPU held awake for that minute), so the
+ * hub hears that the phone sleeps before it dozes, and that it woke before anything could stop the
+ * recording.
  * Its type is specialUse: dataSync would be stopped after 6 hours a day on Android 15.
  */
 class RecorderService : Service() {
@@ -41,7 +44,8 @@ class RecorderService : Service() {
             if (intent.action == Intent.ACTION_SCREEN_OFF) {
                 afterScreenOff()
             } else {
-                scope.launch { (application as MoniApp).recorder.tick() }
+                val wake = intent.action in Collector.WAKE_ACTIONS
+                scope.launch { (application as MoniApp).recorder.tick(wake = wake) }
             }
         }
     }

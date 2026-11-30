@@ -2,6 +2,7 @@ package com.xern.xrnmoni
 
 import com.xern.xrnmoni.data.CollectMemo
 import com.xern.xrnmoni.data.Collector
+import com.xern.xrnmoni.data.HubAnswer
 import com.xern.xrnmoni.data.Outbox
 import com.xern.xrnmoni.data.Round
 import com.xern.xrnmoni.data.TrackFile
@@ -12,7 +13,10 @@ import com.xern.xrnmoni.domain.UsageType.ACTIVITY_STOPPED
 import com.xern.xrnmoni.domain.UsageType.DEVICE_SHUTDOWN
 import com.xern.xrnmoni.domain.UsageType.DEVICE_STARTUP
 import com.xern.xrnmoni.domain.UsageType.KEYGUARD_HIDDEN
+import com.xern.xrnmoni.domain.UsageType.KEYGUARD_SHOWN
+import com.xern.xrnmoni.domain.UsageType.SCREEN_INTERACTIVE
 import com.xern.xrnmoni.domain.UsageType.SCREEN_NON_INTERACTIVE
+import android.content.Intent
 import java.io.File
 import java.nio.file.Files
 import java.time.LocalDateTime
@@ -59,19 +63,33 @@ class CollectorTest {
         var boot = "count 5"
         var bootAt = at(8, 0)
         var asked = 0
+        var allowed = true
+        var dated = true // the hub's answers carry a Date
+        var refused = false // the hub refuses the token
 
-        fun round(now: Long) = collector.collect(
+        fun round(now: Long, wake: Boolean = false) = collector.collect(
             Round(
                 now = now + shift,
                 elapsed = now - bootAt,
                 boot = boot,
-                allowed = true,
-                health = { mapOf("usage access" to "ok") },
+                allowed = allowed,
+                health = { mapOf("usage access" to if (allowed) "ok" else "off") },
                 read = { b, e -> history.map { it.copy(time = it.time + shift) }.filter { it.time >= b && it.time < e } },
-                skew = { asked++; if (online) shift else null },
+                ask = {
+                    asked++
+                    when {
+                        refused -> HubAnswer.Refused.also { canAsk = false } // as Prefs.refuse
+                        !online -> HubAnswer.None
+                        else -> HubAnswer.Clock(if (dated) shift else null)
+                    }
+                },
                 canAsk = canAsk,
+                wake = wake,
             ),
         )
+
+        /** The round a broadcast of the screen's starts. */
+        fun on(now: Long, action: String) = round(now, wake = action in Collector.WAKE_ACTIONS)
 
         fun rounds(from: Long, to: Long) {
             var now = from
@@ -198,6 +216,25 @@ class CollectorTest {
         assertEquals(secs(at(10, 24) - at(10, 0)), intervals(queued()).filter { it.type == "app" }.sumOf { it.duration }, 1e-6)
     }
 
+    @Test fun aHubThatAnswersWithoutADateLetsTheHistoryBeReadAtOnce() {
+        // The hub is there, its clock unknown: waiting half a day for a Date that never comes
+        // would only hold the history back, as on the long wait without the hub.
+        val phone = Phone(day.take(3))
+        phone.dated = false
+        phone.rounds(at(10, 1), at(10, 25))
+        assertEquals(secs(at(10, 24) - at(10, 0)), intervals(queued()).filter { it.type == "app" }.sumOf { it.duration }, 1e-6)
+        assertEquals(1, phone.asked)
+    }
+
+    @Test fun aRefusedTokenReadsNothingEvenAfterHalfADayWithoutTheHub() {
+        val phone = Phone(day.take(3))
+        phone.bootAt = at(10, 0) - 13 * 3_600_000L
+        phone.refused = true
+        phone.rounds(at(10, 1), at(10, 25))
+        assertTrue(queued().isEmpty())
+        assertEquals(1, phone.asked)
+    }
+
     @Test fun withNoTokenNothingIsReadThatCouldBeInTheWrongTime() {
         val phone = Phone(day.take(3))
         phone.bootAt = at(10, 0) - 13 * 3_600_000L
@@ -205,5 +242,76 @@ class CollectorTest {
         phone.rounds(at(10, 1), at(10, 25))
         assertTrue(queued().isEmpty())
         assertEquals(0, phone.asked)
+    }
+
+    @Test fun theScreenOnRoundSendsAWakeAtTheTimeAsItIs() {
+        val phone = Phone(day.take(3))
+        phone.rounds(at(10, 1), at(10, 5))
+        phone.shift = 2 * 3_600_000L // set within the boot: the offset takes it off
+        phone.rounds(at(10, 6), at(10, 9))
+        phone.round(at(10, 9, 30), wake = true)
+        phone.allowed = false // nothing is read, but the screen coming on still goes
+        phone.round(at(10, 12, 15), wake = true)
+        phone.round(at(10, 13))
+        val wakes = queued().filter { it.type == "wake" }
+        assertEquals(listOf(secs(at(10, 9, 30)), secs(at(10, 12, 15))), wakes.map { it.start })
+        assertTrue(wakes.all { it.end == it.start && it.duration == 0.0 && it.app == null })
+        assertEquals(2, wakes.map { it.id }.toSet().size)
+    }
+
+    /** The hub's pick of the phone's newest word: the event ending last, a point after a stretch ending with it. */
+    private fun newest(events: List<Event>) = events.maxWith(compareBy<Event>({ it.end }, { it.end <= it.start }))
+
+    /** Chat until the screen goes off at 10:05; on again at 10:20, the lock screen until 10:22:10, then the game. */
+    private val unlocked = listOf(
+        Usage(at(10, 0), ACTIVITY_RESUMED, "com.example.chat"),
+        Usage(at(10, 5), SCREEN_NON_INTERACTIVE, "android"),
+        Usage(at(10, 5), KEYGUARD_SHOWN, "android"),
+        Usage(at(10, 5, 1), ACTIVITY_STOPPED, "com.example.chat"),
+        Usage(at(10, 20), SCREEN_INTERACTIVE, "android"),
+        Usage(at(10, 22, 10), KEYGUARD_HIDDEN, "android"),
+        Usage(at(10, 22, 11), ACTIVITY_RESUMED, "com.example.game"),
+    )
+
+    /** What reached the outbox when the recording is stopped half a minute after the unlock. */
+    private fun unlockedThenStopped(unlockRound: Long): List<Event> {
+        val phone = Phone(unlocked)
+        phone.rounds(at(10, 1), at(10, 6))
+        phone.on(at(10, 20) + 100, Intent.ACTION_SCREEN_ON)
+        phone.rounds(at(10, 21), at(10, 22)) // the lock screen's whole minutes go
+        phone.on(unlockRound, Intent.ACTION_USER_PRESENT)
+        phone.round(at(10, 22, 40)) // reads the unlock: the lock screen's stretch ends there
+        return queued()
+    }
+
+    @Test fun theUnlockRoundSendsAWakeAfterTheLockScreenItEnds() {
+        val events = unlockedThenStopped(at(10, 22, 10) + 300)
+        val last = newest(events)
+        assertEquals("wake", last.type)
+        assertTrue(last.end >= secs(at(10, 22, 10)))
+        // One for the screen coming on, one for the unlock.
+        assertEquals(2, events.count { it.type == "wake" })
+    }
+
+    @Test fun anUnlockBroadcastBeforeTheHistoryMarksItStillEndsInAWake() {
+        // The broadcast's round can run before the history has the lock screen gone: the stretch
+        // read later ends after that round's wake, so a wake at its end follows it.
+        val events = unlockedThenStopped(at(10, 22, 10) - 300)
+        val last = newest(events)
+        assertEquals("wake", last.type)
+        assertTrue(last.end >= secs(at(10, 22, 10)))
+        assertEquals(3, events.count { it.type == "wake" })
+    }
+
+    @Test fun aGlanceAtTheLockScreenEndsInTheSleepWithOneWake() {
+        val glance = unlocked.take(5) + Usage(at(10, 20, 8), SCREEN_NON_INTERACTIVE, "android")
+        val phone = Phone(glance)
+        phone.rounds(at(10, 1), at(10, 6))
+        phone.on(at(10, 20) + 100, Intent.ACTION_SCREEN_ON)
+        phone.round(at(10, 20, 13)) // the rounds 5 s and 67 s after the screen goes off
+        phone.round(at(10, 21, 15))
+        val events = queued()
+        assertEquals("sleep", newest(events).type)
+        assertEquals(1, events.count { it.type == "wake" })
     }
 }
