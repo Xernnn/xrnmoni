@@ -1219,15 +1219,60 @@ class DayTest(HubTest):
         self.assertEqual([["game.exe", 7200, None]], laptop["apps"])
         self.assertNotIn("sleep", laptop["totals"])
 
+    def test_an_away_stretch_sent_minutes_after_cant_erase_what_was_shown_either(self):
+        # An away stretch reaching the hub more than 10 minutes after the app time it lay over
+        # couldn't erase it, but one sent sooner could: a script posting a "sleep" over the last
+        # 9 minutes every 5 minutes made an evening of Minecraft show as asleep.
+        evening = T0 + 10 * 3600
+        for i in range(40):
+            at = evening + (i + 1) * 60
+            self.stored([ev("app", at - 60, at, app="Minecraft.exe")], at)
+            if i % 5 == 4:
+                self.stored([ev("sleep", at - 540, at)], at + 2)
+        laptop = self.day()["laptop"]
+        self.assertEqual(2400, laptop["active"])
+        self.assertEqual([["Minecraft.exe", 2400, None]], laptop["apps"])
+        self.assertEqual(240, laptop["totals"]["sleep"])  # only before the game, where nothing else was
+
     def test_an_away_stretch_that_comes_with_the_app_time_still_wins(self):
-        # An agent dates idle back to the last input, over app time it posted a minute before, and
-        # one back from days offline sends its app and sleep time together.
+        # One back from days offline sends its app and sleep time together. An agent also dates
+        # idle back to the last input, over app time it posted a minute before: that time stays
+        # active, as anything already shown does.
         self.stored([ev("app", T0, T0 + 600, app="zen")], T0 + 600)
         self.stored([ev("idle", T0 + 300, T0 + 900)], T0 + 900)
         self.stored([ev("app", T0 + 3600, T0 + 4200, app="zen"), ev("sleep", T0 + 3900, T0 + 4200)], T0 + 9 * 3600)
         laptop = self.day()["laptop"]
-        self.assertEqual(600, laptop["active"])
-        self.assertEqual({"app": 600, "idle": 600, "sleep": 300}, laptop["totals"])
+        self.assertEqual(900, laptop["active"])
+        self.assertEqual({"app": 900, "idle": 300, "sleep": 300}, laptop["totals"])
+
+    def test_app_time_made_up_over_time_already_shown_cant_take_it(self):
+        # A script with the device's token posted hour-long "WINWORD.EXE" stretches over Monday's
+        # game, each beginning a little before it: the one that began first kept the time, so the
+        # game became homework. Now what reached the hub first keeps it; a made-up stretch has only
+        # time nothing else had.
+        self.stored([ev("app", T0 + i * 60, T0 + (i + 1) * 60, app="game.exe") for i in range(120)]
+                    + [ev("web", T0 + i * 30, T0 + (i + 1) * 30, domain="games.example") for i in range(240)], T0 + 7200)
+        self.stored([ev("app", T0 - 1800 + h * 3600, T0 + 1800 + h * 3600, app="WINWORD.EXE") for h in range(3)]
+                    + [ev("web", T0 - 1800, T0 + 1800, domain="homework.example")], T0 + 5 * 3600)
+        laptop = self.day()["laptop"]
+        self.assertEqual([["game.exe", 7200, None], ["WINWORD.EXE", 1800, None]], laptop["apps"])
+        self.assertEqual([["games.example", 7200, None]], laptop["sites"])
+        self.assertEqual(9000, laptop["active"])
+        self.assertEqual([T0, T0 + 7200, "app", "game.exe", None], laptop["segments"][0])
+
+    def test_nothing_is_drawn_further_ahead_than_3_minutes_past_when_it_came(self):
+        # The hub takes events dated up to 10 minutes ahead of its clock. A "sleep" over the next
+        # nine minutes showed the laptop asleep before it was, and the card said so.
+        self.stored([ev("app", T0, T0 + 60, app="game.exe"), ev("sleep", T0 + 90, T0 + 590),
+                     ev("locked", T0 + 300, T0 + 400), ev("shutdown", T0 + 500)], T0 + 60)
+        laptop = self.day()["laptop"]
+        self.assertEqual({"app": 60, "sleep": 150}, laptop["totals"])
+        self.assertEqual([[T0 + 240, "shutdown"]], laptop["marks"])
+        now = time.time()
+        self.stored([ev("app", now - 60, now, app="game.exe"), ev("sleep", now + 30, now + 590)], now)
+        doing = {d["device"]: d["now"] for d in self.get("/api/devices")["devices"]}["laptop"]
+        self.assertEqual("sleep", doing["type"])
+        self.assertLessEqual(doing["until"], now + 180)
 
     def test_first_and_last_are_when_someone_was_there(self):
         # A night asleep made the day start at midnight.
