@@ -242,6 +242,45 @@ class SleepLogTest(unittest.TestCase):
         got = self.pw.parse_sleep_events(text, start, start + 7200)
         self.assertEqual([(a - start, b - start) for a, b in got], [(0, 1800)])
 
+    def test_modern_standby_that_hibernated_is_one_sleep_from_its_own_start(self):
+        # End task at 20:00, the laptop used until 22:00, then Modern Standby (506), which
+        # hibernated at 02:00 (42); woken at 07:00, Windows logs 107 for the hibernation and
+        # then 507 for the standby. Any end closed any begin, so 107 closed the standby and the
+        # 507 left over "closed" a sleep from the start of the window: the night and the two
+        # hours of use before it were all asleep, and End task sent nothing at all.
+        start = self.pw._utc("2026-11-29T20:00:00Z")
+        end = self.pw._utc("2026-11-30T07:00:00Z")
+        text = self.xml((506, "2026-11-29T22:00:00Z"), (42, "2026-11-30T02:00:00Z"),
+                        (107, "2026-11-30T06:59:50Z"), (507, "2026-11-30T06:59:55Z"))
+        got = self.pw.parse_sleep_events(text, start, end)
+        self.assertEqual([(a - start, b - start) for a, b in got], [(7200, 39595)])
+        gap = agent._gap(start, end, "ended", 12, slept=got)
+        self.assertEqual(sum(e["duration"] for e in gap if e["type"] == "stopped"), 7200)
+
+    def test_an_end_with_no_begin_closes_a_sleep_only_as_the_first_mark(self):
+        start = self.pw._utc("2026-11-29T10:00:00Z")
+        end = start + 6 * 3600
+        # a 507 whose 506 isn't in the log, after a sleep and a wake: it says nothing more
+        text = self.xml((42, "2026-11-29T11:00:00Z"), (107, "2026-11-29T12:00:00Z"),
+                        (507, "2026-11-29T13:00:00Z"))
+        got = self.pw.parse_sleep_events(text, start, end)
+        self.assertEqual([(a - start, b - start) for a, b in got], [(3600, 7200)])
+        # each begin has its own end: a 107 doesn't end Modern Standby, nor a 507 a sleep
+        text = self.xml((506, "2026-11-29T11:00:00Z"), (107, "2026-11-29T12:00:00Z"),
+                        (507, "2026-11-29T13:00:00Z"), (42, "2026-11-29T14:00:00Z"),
+                        (507, "2026-11-29T14:30:00Z"), (107, "2026-11-29T15:00:00Z"))
+        got = self.pw.parse_sleep_events(text, start, end)
+        self.assertEqual([(a - start, b - start) for a, b in got], [(3600, 10800), (14400, 18000)])
+
+    def test_the_boot_after_a_shutdown_is_not_in_this_log(self):
+        # 27 is Kernel-Boot's ("the boot type was ..."), not Kernel-Power's, so the query never
+        # returns it: a shutdown (109) is off until the window ends, the agent's start
+        self.assertNotIn(27, self.pw.SLEEP_ENDS)
+        start = self.pw._utc("2026-11-29T10:00:00Z")
+        text = self.xml((109, "2026-11-29T12:00:00Z"))
+        got = self.pw.parse_sleep_events(text, start, start + 4 * 3600)
+        self.assertEqual([(a - start, b - start) for a, b in got], [(7200, 14400)])
+
     def test_the_query_and_a_failing_wevtutil(self):
         import types
         calls = []

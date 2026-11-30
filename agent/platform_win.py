@@ -335,10 +335,16 @@ def awake_seconds():
 
 
 # Windows' own record of its sleeps (Microsoft-Windows-Kernel-Power in the System log, which a
-# standard user may read): when each began and ended. 42 / 107 sleep and resume, 506 / 507
-# Modern Standby entered and left, 109 / 27 a shutdown and the boot after it (Fast Startup
-# keeps the boot, so the agent finds itself in the same one).
-SLEEP_BEGINS, SLEEP_ENDS = {42, 506, 109}, {107, 507, 27}
+# standard user may read): when each began and ended, each kind with its own end. 42 / 107 a
+# sleep or hibernation and the resume from it, 506 / 507 Modern Standby entered and left (a
+# standby that hibernates logs 42 inside it, then 107 and 507 on the wake), 109 a shutdown.
+# The end of a shutdown is the boot after it, which is Kernel-Boot's event 27, not
+# Kernel-Power's, so the query never returns it: a shutdown lasts to the end of the window,
+# the agent's start at the sign-in after that boot. (Fast Startup keeps the boot across a
+# shutdown, so the agent finds itself in the same one.)
+SLEEP_PAIRS = {42: 107, 506: 507, 109: None}
+SLEEP_BEGINS = set(SLEEP_PAIRS)
+SLEEP_ENDS = {e for e in SLEEP_PAIRS.values() if e is not None}
 WEVTUTIL_TIMEOUT_S = 10
 CREATE_NO_WINDOW = 0x08000000   # wevtutil is a console program: no window flashing up
 
@@ -358,9 +364,12 @@ def _iso(ts):
 
 
 def parse_sleep_events(xml_text, start, end):
-    """(from, to) sleeps within [start, end] from wevtutil's /f:xml output (Event elements
-    one after another). A sleep that was going on at `start` begins there; one never seen to
-    end ends at `end`."""
+    """(from, to) sleeps within [start, end], earliest first and none overlapping, from
+    wevtutil's /f:xml output (Event elements one after another). Each begin is closed only by
+    its own kind's end (SLEEP_PAIRS). An end seen first of all closes a sleep that was going on
+    before the window, from `start`; any other end with no begin of its kind before it says
+    nothing (when the standby a 507 ends began isn't in the log, after a sleep and a wake, it
+    was not the whole time since `start`). A sleep never seen to end ends at `end`."""
     import xml.etree.ElementTree as ET
     root = ET.fromstring("<Events>" + (xml_text or "") + "</Events>")
     marks = []
@@ -374,17 +383,26 @@ def parse_sleep_events(xml_text, start, end):
         except (TypeError, ValueError):
             continue
     marks.sort()
-    out, began = [], None
-    for t, ident in marks:
-        if ident in SLEEP_BEGINS:
-            if began is None:
-                began = t
-        elif ident in SLEEP_ENDS:
-            out.append((start if began is None else began, t))
-            began = None
-    if began is not None:
-        out.append((began, end))
-    return [(max(a, start), min(b, end)) for a, b in out if min(b, end) > max(a, start)]
+    ends = {e: b for b, e in SLEEP_PAIRS.items() if e is not None}
+    out, began = [], {}     # began: begin id -> when the sleep of that kind began
+    for n, (t, ident) in enumerate(marks):
+        if ident in SLEEP_PAIRS:
+            began.setdefault(ident, t)
+        elif ident in ends:
+            if ends[ident] in began:
+                out.append((began.pop(ends[ident]), t))
+            elif n == 0:
+                out.append((start, t))
+    out += [(t, end) for t in began.values()]
+    merged = []
+    for a, b in sorted((max(a, start), min(b, end)) for a, b in out):
+        if b <= a:
+            continue
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    return merged
 
 
 def sleep_periods(start, end, run=None):
