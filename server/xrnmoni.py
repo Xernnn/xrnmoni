@@ -672,11 +672,14 @@ def after_word(android):
 
 def unerased(aways, active):
     """[aways] (start, end, kind, received) less the app and page time in [active] (start, end,
-    received) that reached the hub before them. One back from days offline sends its app and sleep
-    time together, and there the away stretch wins. But the device's token sits in a file the child
-    can read: one made-up "sleep" posted hours later wiped hours already shown, and one posted every
-    five minutes over the last nine wiped an evening's game. An agent also dates idle back to the
-    last input, over app time it sent a minute before; that minute now stays active."""
+    received) that reached the hub before them, and any over their part after they came. One back
+    from days offline sends its app and sleep time together, and there the away stretch wins. But
+    the device's token sits in a file the child can read: one made-up "sleep" posted hours later
+    wiped hours already shown, one posted every five minutes over the last nine wiped an evening's
+    game, and one dated over the next few minutes (ARRIVED_S) took the game's minutes sent after it.
+    An agent sends what has happened, so time after a stretch came is what the device says later.
+    An agent also dates idle back to the last input, over app time it sent a minute before; that
+    minute now stays active."""
     # Each away stretch looks back as far as the longest active one: a long stored row (from an old
     # agent, or made up before the hub refused those) made every lookup scan the whole range, and a
     # week's view took minutes on the server phone. Looked at in pieces of a minute, it can't.
@@ -698,6 +701,8 @@ def unerased(aways, active):
                 a, b, got = active[i]
                 if b > start and got is not None and got < received:
                     cuts.append((a, b))
+                elif b > received:
+                    cuts.append((max(a, received), b))
                 i += 1
         out.extend((x, y, kind) for x, y in (without(start, end, cuts) if cuts else [(start, end)]))
     return out
