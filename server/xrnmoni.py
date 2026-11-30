@@ -587,6 +587,15 @@ def excuses(kind, title, point, android):
     return bool(android) and kind in ("sleep", "locked")
 
 
+def after_word(android):
+    """The stretches looked back past for a device's word that it is going to sleep or off: a Modern
+    Standby laptop says it sleeps when its screen goes off, then may post idle minutes, and locked
+    ones (it locks at screen-off; Win+L before the display timed out does the same), before Windows
+    pauses its agent or the machine suspends without a second word. On a phone a locked stretch is
+    the word itself."""
+    return ("idle",) if android else ("idle", "locked")
+
+
 def unerased(aways, active):
     """[aways] (start, end, kind, received) less the app and page time in [active] (start, end,
     received) that reached the hub more than LATE_AWAY_S before them. An agent dates idle back to the
@@ -686,10 +695,10 @@ class Day:
     def no_data(self, until, before, android=False):
         """The stretches of at least NO_DATA_S in [since, until) that no event covers, and that
         nothing explains (excuses): the device was on, as far as anyone knows, and said nothing.
-        Idle stretches after the word that it was going to sleep don't undo that word (a Modern
-        Standby laptop may post a few before Windows pauses its agent), and a gap with a boot in it
+        Idle and a desktop's locked stretches after the word that it was going to sleep don't undo
+        that word (after_word), and a gap with a boot in it
         was the device off up to that boot (power lost with no shutdown said). [before] is (type,
-        title, end, start) of the device's last event before [since], idle left out, None if it has
+        title, end, start) of the device's last event before [since], after_word's left out, None if it has
         none: the time before its first event ever isn't missing. [android]: a phone's device."""
         gaps, at = [], self.since
         for s, e in sorted(self.covered) + [(until, until)]:
@@ -700,6 +709,7 @@ class Day:
         times = [m[0] for m in marks]
         boots = sorted(self.boots)
         earlier = (before[2], before[0], before[1], before[2] <= before[3]) if before else None
+        skip = after_word(android)
         out = []
         for a, b in gaps:
             k = bisect.bisect_left(boots, b)
@@ -709,7 +719,7 @@ class Day:
                     out.append([round(boots[k - 1], 1), round(b, 1)])
                 continue
             i = bisect.bisect_right(times, a + 1)
-            while i and marks[i - 1][1] == "idle":
+            while i and marks[i - 1][1] in skip:
                 i -= 1
             last = marks[i - 1] if i else earlier
             if last is None:
@@ -1667,16 +1677,14 @@ class App:
         and its last word doesn't explain the quiet (excuses). A killed
         agent, a removed one, a revoked token and a phone whose usage access was turned off all
         look like this; a laptop with its lid shut doesn't, once its agent says so, even when idle
-        minutes come after that. None otherwise."""
+        or locked minutes come after that. None otherwise."""
         now = time.time() if now is None else now
-        limit = SILENT_PHONE_S if (d.get("os") or "").lower() == "android" else SILENT_S
+        android = (d.get("os") or "").lower() == "android"
+        limit = SILENT_PHONE_S if android else SILENT_S
         if d.get("last_seen") is None or now - d["last_seen"] <= limit:
             return None
-        # Idle stretches after the word that it was going to sleep don't undo it: a Modern Standby
-        # laptop says so when its screen goes off, then may post idle minutes before Windows
-        # pauses its agent.
-        newest = self.store.before(d["device"], now + AHEAD_S, skip=("idle",))
-        if newest and excuses(newest[0], newest[1], newest[2] <= newest[3], limit == SILENT_PHONE_S):
+        newest = self.store.before(d["device"], now + AHEAD_S, skip=after_word(android))
+        if newest and excuses(newest[0], newest[1], newest[2] <= newest[3], android):
             return None
         return {"since": d["last_seen"]}
 
@@ -2162,8 +2170,9 @@ class Handler(BaseHTTPRequestHandler):
                 end = now if self.app.silence(d, now) else max((e for _, e in day.covered), default=since)
             else:
                 end = until
-            gaps = day.no_data(end, self.app.store.before(d["device"], since, skip=("idle",)),
-                               android=(d.get("os") or "").lower() == "android")
+            android = (d.get("os") or "").lower() == "android"
+            gaps = day.no_data(end, self.app.store.before(d["device"], since, skip=after_word(android)),
+                               android=android)
             doc["nodata"] = round(sum(b - a for a, b in gaps), 1)
             if timeline:
                 doc["gaps"] = gaps
