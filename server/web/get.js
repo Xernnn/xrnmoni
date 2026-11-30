@@ -1,7 +1,8 @@
 // The Get page: what a device needs to be set up (the agents' installers, the extension, the phone
 // app), each with its size and SHA-256. It opens for a signed-in viewer, or with the device token
 // that device will post with, so the owner's password never has to be typed on a child's device.
-// The token stays in this page's memory only.
+// The token stays in this page's memory only, and on screen after Show, with its own Copy, for the
+// installer asking for it on the same machine: the parent is there, so it shows what is typed.
 
 const CLIENT = { "X-Xrn-Client": "xrnmoni" };
 const $app = document.getElementById("app");
@@ -50,7 +51,11 @@ function copyButton(text) {
   return button;
 }
 
-function show(files) {
+function copyRow(label, text) {
+  return h("section", { class: "card hub" }, h("div", { class: "k", text: label }), h("code", { class: "secret", text }), copyButton(text));
+}
+
+function show(files, token) {
   const hub = hubAddress();
   const rows = files.map((f) => h("div", { class: "file" },
     h("div", { class: "head" }, h("span", { class: "kind", text: f.kind }), h("span", { class: "size", text: size(f.size) })),
@@ -59,13 +64,14 @@ function show(files) {
     h("a", { class: "button", href: f.href, download: f.name, text: "Download" })));
   $app.replaceChildren(h("main", { class: "get" },
     h("header", { class: "gethead" }, h("img", { class: "tile", src: "icon.svg", alt: "xrnmoni" }), h("h1", { text: "Get" })),
-    h("section", { class: "card hub" }, h("div", { class: "k", text: "Hub" }), h("code", { class: "secret", text: hub }), copyButton(hub)),
+    copyRow("Hub", hub),
+    token ? copyRow("Token", token) : null,
     h("section", { class: "card files" }, rows.length ? rows : h("div", { class: "none", text: "—" }))));
 }
 
 function askToken(message = "") {
   const msg = h("div", { class: "msg", text: message });
-  const token = h("input", { name: "token", type: "password", autocomplete: "off", spellcheck: "false", placeholder: "Token", required: true });
+  const token = h("input", { name: "token", type: "text", autocomplete: "off", autocapitalize: "off", spellcheck: "false", placeholder: "Token", required: true });
   const button = h("button", { class: "primary", type: "submit", text: "Show" });
   const form = h("form", {
     onsubmit: async (e) => {
@@ -92,7 +98,7 @@ async function load(token, msg) {
     else $app.replaceChildren(h("div", { class: "error", text: "Server unreachable" }));
     return;
   }
-  if (res.ok) return show((await res.json()).files);
+  if (res.ok) return show((await res.json()).files, token);
   const said = { 401: token ? "Token refused" : "", 429: "Locked for 15 min" }[res.status] ?? `Error ${res.status}`;
   if (msg) msg.textContent = said;
   else askToken(said);

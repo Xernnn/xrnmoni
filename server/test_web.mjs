@@ -80,15 +80,18 @@ const live = await import(pathToFileURL(path.join(here, "web", "live.js")).href)
 
 test("only the parts whose newest status isn't ok are shown, by their own names", () => {
   const info = { statuses: [{ part: "extension", state: "no posts" }, { part: "usage access", state: "ok" },
-    { part: "battery", state: "restricted" }, { part: "something new", state: "off" }] };
-  assert.deepEqual(live.problems(info), ["Extension · no posts", "Battery · restricted", "something new · off"]);
+    { part: "battery", state: "restricted" }, { part: "something new", state: "off" }, { part: "clock", state: "ahead" }] };
+  assert.deepEqual(live.problems(info), ["Extension · no posts", "Battery · restricted", "something new · off", "Clock · ahead"]);
   assert.deepEqual(live.problems({}), []);
   assert.deepEqual(live.problems(undefined), []);
 });
 
-test("the card names the day's last clock change", () => {
-  assert.equal(live.clockJump([[1, "boot"], [2, "clock", "+2d 3h"], [3, "clock", "-45m"]]), "-45m");
+test("the card names every clock change of the day, in order", () => {
+  // Only the last was shown: a clock put a day ahead and back again read as "-1d", a day back.
+  assert.equal(live.clockJump([[1, "boot"], [2, "clock", "+1d"], [3, "clock", "-1d"]]), "+1d, -1d");
+  assert.equal(live.clockJump([[2, "clock", "+2d 3h"], [3, "clock"], [4, "clock", "-45m"]]), "+2d 3h, -45m");
   assert.equal(live.clockJump([[1, "boot"]]), "");
+  assert.equal(live.clockJump(undefined), "");
 });
 
 test("now is shown only while the device's newest stretch reaches the last two minutes", () => {
@@ -98,4 +101,54 @@ test("now is shown only while the device's newest stretch reaches the last two m
   assert.equal(live.nowState(info(now - 4 * 3600), now), null); // a spool from the night, posted just now
   assert.equal(live.nowState(info(now - 10, now - 600), now), null); // not heard from lately
   assert.equal(live.nowState({ last_seen: now }, now), null);
+});
+
+// ---- the Get page (web/get.js), in a small stand-in for the browser's DOM -----------------------
+
+class FakeElement {
+  constructor(tag) {
+    Object.assign(this, { tag, attrs: {}, children: [], listeners: {}, className: "", textContent: "", value: "", style: {}, disabled: false });
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  addEventListener(type, fn) { this.listeners[type] = fn; }
+  append(...kids) { this.children.push(...kids); }
+  replaceChildren(...kids) { this.children = kids; }
+  focus() {}
+  *walk() {
+    yield this;
+    for (const kid of this.children) if (kid instanceof FakeElement) yield* kid.walk();
+  }
+}
+
+test("the Get page keeps the token on screen, with its own Copy, so it can be pasted into the installer", async () => {
+  const root = new FakeElement("div");
+  const copied = [];
+  const token = "xrnmoni_0123abcd_" + "A".repeat(43);
+  globalThis.document = {
+    getElementById: () => root,
+    createElement: (tag) => new FakeElement(tag),
+    documentElement: { dataset: {} },
+    baseURI: "https://hub.example/xrnmoni/get",
+  };
+  globalThis.localStorage = { getItem: () => null };
+  Object.defineProperty(globalThis, "navigator", { value: { clipboard: { writeText: async (t) => copied.push(t) } }, configurable: true });
+  globalThis.fetch = async (_url, opts) => {
+    const auth = opts.headers.Authorization;
+    if (auth !== `Bearer ${token}`) return { ok: false, status: 401 };
+    return { ok: true, status: 200, json: async () => ({ files: [{ kind: "Windows", name: "xrnmoni-windows.zip", size: 2048, sha256: "ab", href: "downloads/x" }] }) };
+  };
+  const settle = () => new Promise((r) => setTimeout(r, 0));
+  await import(pathToFileURL(path.join(here, "web", "get.js")).href);
+  await settle();
+  const input = [...root.walk()].find((el) => el.tag === "input");
+  assert.equal(input.attrs.type, "text"); // it shows what is typed: the parent is there, pasting it
+  input.value = `  ${token} `;
+  const form = [...root.walk()].find((el) => el.tag === "form");
+  await form.listeners.submit({ preventDefault() {} });
+  await settle();
+  const cards = [...root.walk()].filter((el) => el.tag === "section" && el.className === "card hub");
+  const shown = cards.map((card) => card.children.map((el) => el.textContent));
+  assert.deepEqual(shown, [["Hub", "https://hub.example/xrnmoni", "Copy"], ["Token", token, "Copy"]]);
+  await cards[1].children[2].listeners.click();
+  assert.deepEqual(copied, [token]);
 });
