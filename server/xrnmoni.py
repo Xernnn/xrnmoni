@@ -274,6 +274,11 @@ class BadEvent(ValueError):
     pass
 
 
+class Untimely(BadEvent):
+    """An event refused for its time: dated ahead of the hub's clock, or longer than any agent sends
+    (a clock moved in the middle of a stretch)."""
+
+
 def number(value, name):
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         raise BadEvent(f"{name} must be a number")
@@ -321,14 +326,16 @@ def clean_event(e, now):
         raise BadEvent("duration is negative")
     if end is None:
         end = start + (duration or 0.0)
-    if not EARLIEST <= start <= now + AHEAD_S or end > now + AHEAD_S:
+    if start < EARLIEST:
         raise BadEvent("time out of range")
+    if start > now + AHEAD_S or end > now + AHEAD_S:
+        raise Untimely("time out of range")
     if end < start:
         raise BadEvent("ts_end is before ts_start")
     if kind == WAKE:
         end, duration = start, 0.0  # a moment: it takes back the word that the device was going to sleep
     if end - start > MAX_SPAN_S:
-        raise BadEvent("longer than an hour")
+        raise Untimely("longer than an hour")
     url = text_field(e, "url")
     domain = text_field(e, "domain")
     domain = domain.strip().lower() if domain else domain_of(url)
@@ -413,10 +420,12 @@ class Store:
             GROUP BY device, app""")
         self.db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
-    def insert(self, device, os_name, rows, now, version=None):
+    def insert(self, device, os_name, rows, now, version=None, clock=None):
         """Stores [rows] (from clean_event) for [device]; one already here by its id is left out.
         Each part's newest `status` is kept apart too, so the devices list needn't search the events
-        for it. Returns how many were new."""
+        for it, and [clock], what the hub found of the device's clock in this post: "ahead" (events
+        refused for their time), "ok" (events taken, none refused so) or None. Returns how many were
+        new."""
         span = max((r[7] - r[6] for r in rows), default=0.0)
         # Dated no later than now, so a status from a clock running ahead can't outrank the next one.
         statuses = [(device, r[2], r[3], min(r[6], now)) for r in rows if r[1] == "status" and r[2]]
@@ -432,6 +441,14 @@ class Store:
                 """INSERT INTO statuses (device, part, state, ts) VALUES (?,?,?,?)
                    ON CONFLICT(device, part) DO UPDATE SET state = excluded.state, ts = excluded.ts
                    WHERE excluded.ts >= statuses.ts""", statuses)
+            if clock == "ahead":
+                self.db.execute(
+                    """INSERT INTO statuses (device, part, state, ts) VALUES (?, 'clock', 'ahead', ?)
+                       ON CONFLICT(device, part) DO UPDATE SET state = excluded.state, ts = excluded.ts""",
+                    (device, now))
+            elif clock == "ok":  # written only over a problem: most devices never have one
+                self.db.execute("UPDATE statuses SET state = 'ok', ts = ? WHERE device = ? AND part = 'clock' "
+                                "AND state != 'ok'", (now, device))
             self.db.execute(
                 """INSERT INTO devices (device, os, first_seen, last_seen, max_span, version) VALUES (?,?,?,?,?,?)
                    ON CONFLICT(device) DO UPDATE SET
@@ -2072,15 +2089,19 @@ class Handler(BaseHTTPRequestHandler):
         version = doc.get("version")
         version = version.strip()[:FIELD_MAX["version"]] or None if isinstance(version, str) else None
         now = time.time()
-        rows, rejected = [], []
+        rows, rejected, untimely = [], [], False
         for i, e in enumerate(events):
             try:
                 rows.append(clean_event(e, now))
             except BadEvent as err:
+                untimely = untimely or isinstance(err, Untimely)
                 uid = e.get("id") if isinstance(e, dict) and isinstance(e.get("id"), str) else None
                 rejected.append({"index": i, "id": uid[:64] if uid else None, "error": str(err)})
+        # The agent drops what is refused, so a clock set ahead left the device heard from and its
+        # day empty, with nothing amber: the card says "Clock · ahead" until its events are taken.
+        clock = "ahead" if untimely else "ok" if any(r[1] not in QUIET_POINTS for r in rows) else None
         try:
-            inserted = self.app.store.insert(device, os_name, rows, now, version)
+            inserted = self.app.store.insert(device, os_name, rows, now, version, clock)
         except sqlite3.Error as e:
             log(f"database: {e}")
             return self.send(503, "the database can't be written")

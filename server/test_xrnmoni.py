@@ -1628,6 +1628,27 @@ class GapTest(HubTest):
         self.post([ev("app", T0, T0 + 600, app="code"), ev("clock", T0 + 600, title="+2d 3h"), ev("boot", T0 + 10)])
         self.assertEqual([[T0 + 10, "boot"], [T0 + 600, "clock", "+2d 3h"]], self.day()["marks"])
 
+    def test_events_refused_for_their_time_show_as_a_problem(self):
+        # A clock set a day ahead: everything the agent sent was refused, each post was answered
+        # 200 and moved "last heard", and the card showed an empty day with nothing amber.
+        now = time.time()
+        clock = lambda name="laptop": {s["part"]: s["state"] for s in self.device(name)["statuses"]}.get("clock")  # noqa: E731
+        status, answer = self.post([ev("app", now + 86400, now + 86460, app="game.exe"), ev("status", now, app="bridge", title="ok")])
+        self.assertEqual((200, 1, 1), (status, answer["inserted"], len(answer["rejected"])))
+        self.assertEqual("ahead", clock())
+        self.post([ev("status", now, app="bridge", title="ok")])  # a post with nothing refused...
+        self.assertEqual("ahead", clock())
+        self.post([])  # ...or nothing in it says nothing about the clock
+        self.assertEqual("ahead", clock())
+        self.post([ev("app", now - 60, now, app="game.exe")])  # taken again
+        self.assertEqual("ok", clock())
+        # A stretch longer than an hour is refused for its time too (a clock moved mid-stretch).
+        self.post([ev("app", now - 7200, now, app="game.exe")], token=self.pc_token)
+        self.assertEqual("ahead", clock("pc"))
+        # Anything else wrong with an event isn't the clock.
+        self.post([ev("app", "soon")], token=self.app.tokens.add("tablet"))
+        self.assertIsNone(clock("tablet"))
+
     def test_each_device_keeps_the_version_it_last_sent(self):
         self.post([], version="1.2.0")
         self.assertEqual("1.2.0", self.device()["version"])
