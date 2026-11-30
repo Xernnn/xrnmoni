@@ -13,7 +13,10 @@ import com.xern.xrnmoni.domain.UsageType.ACTIVITY_STOPPED
 import com.xern.xrnmoni.domain.UsageType.DEVICE_SHUTDOWN
 import com.xern.xrnmoni.domain.UsageType.DEVICE_STARTUP
 import com.xern.xrnmoni.domain.UsageType.KEYGUARD_HIDDEN
+import com.xern.xrnmoni.domain.UsageType.KEYGUARD_SHOWN
+import com.xern.xrnmoni.domain.UsageType.SCREEN_INTERACTIVE
 import com.xern.xrnmoni.domain.UsageType.SCREEN_NON_INTERACTIVE
+import android.content.Intent
 import java.io.File
 import java.nio.file.Files
 import java.time.LocalDateTime
@@ -84,6 +87,9 @@ class CollectorTest {
                 wake = wake,
             ),
         )
+
+        /** The round a broadcast of the screen's starts. */
+        fun on(now: Long, action: String) = round(now, wake = action in Collector.WAKE_ACTIONS)
 
         fun rounds(from: Long, to: Long) {
             var now = from
@@ -251,5 +257,61 @@ class CollectorTest {
         assertEquals(listOf(secs(at(10, 9, 30)), secs(at(10, 12, 15))), wakes.map { it.start })
         assertTrue(wakes.all { it.end == it.start && it.duration == 0.0 && it.app == null })
         assertEquals(2, wakes.map { it.id }.toSet().size)
+    }
+
+    /** The hub's pick of the phone's newest word: the event ending last, a point after a stretch ending with it. */
+    private fun newest(events: List<Event>) = events.maxWith(compareBy<Event>({ it.end }, { it.end <= it.start }))
+
+    /** Chat until the screen goes off at 10:05; on again at 10:20, the lock screen until 10:22:10, then the game. */
+    private val unlocked = listOf(
+        Usage(at(10, 0), ACTIVITY_RESUMED, "com.example.chat"),
+        Usage(at(10, 5), SCREEN_NON_INTERACTIVE, "android"),
+        Usage(at(10, 5), KEYGUARD_SHOWN, "android"),
+        Usage(at(10, 5, 1), ACTIVITY_STOPPED, "com.example.chat"),
+        Usage(at(10, 20), SCREEN_INTERACTIVE, "android"),
+        Usage(at(10, 22, 10), KEYGUARD_HIDDEN, "android"),
+        Usage(at(10, 22, 11), ACTIVITY_RESUMED, "com.example.game"),
+    )
+
+    /** What reached the outbox when the recording is stopped half a minute after the unlock. */
+    private fun unlockedThenStopped(unlockRound: Long): List<Event> {
+        val phone = Phone(unlocked)
+        phone.rounds(at(10, 1), at(10, 6))
+        phone.on(at(10, 20) + 100, Intent.ACTION_SCREEN_ON)
+        phone.rounds(at(10, 21), at(10, 22)) // the lock screen's whole minutes go
+        phone.on(unlockRound, Intent.ACTION_USER_PRESENT)
+        phone.round(at(10, 22, 40)) // reads the unlock: the lock screen's stretch ends there
+        return queued()
+    }
+
+    @Test fun theUnlockRoundSendsAWakeAfterTheLockScreenItEnds() {
+        val events = unlockedThenStopped(at(10, 22, 10) + 300)
+        val last = newest(events)
+        assertEquals("wake", last.type)
+        assertTrue(last.end >= secs(at(10, 22, 10)))
+        // One for the screen coming on, one for the unlock.
+        assertEquals(2, events.count { it.type == "wake" })
+    }
+
+    @Test fun anUnlockBroadcastBeforeTheHistoryMarksItStillEndsInAWake() {
+        // The broadcast's round can run before the history has the lock screen gone: the stretch
+        // read later ends after that round's wake, so a wake at its end follows it.
+        val events = unlockedThenStopped(at(10, 22, 10) - 300)
+        val last = newest(events)
+        assertEquals("wake", last.type)
+        assertTrue(last.end >= secs(at(10, 22, 10)))
+        assertEquals(3, events.count { it.type == "wake" })
+    }
+
+    @Test fun aGlanceAtTheLockScreenEndsInTheSleepWithOneWake() {
+        val glance = unlocked.take(5) + Usage(at(10, 20, 8), SCREEN_NON_INTERACTIVE, "android")
+        val phone = Phone(glance)
+        phone.rounds(at(10, 1), at(10, 6))
+        phone.on(at(10, 20) + 100, Intent.ACTION_SCREEN_ON)
+        phone.round(at(10, 20, 13)) // the rounds 5 s and 67 s after the screen goes off
+        phone.round(at(10, 21, 15))
+        val events = queued()
+        assertEquals("sleep", newest(events).type)
+        assertEquals(1, events.count { it.type == "wake" })
     }
 }

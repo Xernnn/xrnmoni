@@ -33,7 +33,8 @@ class Recorder(
 
     /**
      * Reads and sends; [force] sends even while backing off (the network just came back, Send).
-     * [wake]: the screen just came on; a `wake` point is queued and sent at once, backing off or not.
+     * [wake]: the screen just came on or the phone was unlocked; a `wake` point is queued and sent at
+     * once, backing off or not.
      */
     suspend fun tick(force: Boolean = false, wake: Boolean = false) = mutex.withLock {
         withContext(Dispatchers.IO) {
