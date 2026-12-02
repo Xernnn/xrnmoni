@@ -69,6 +69,17 @@ test("a week runs Monday to Sunday around the day picked", (t) => {
   assert.equal(out.bounds[0], Date.UTC(2026, 10, 15, 23) / 1000);
 });
 
+test("a detail sheet names the days its figures cover: the week's, or the one day", (t) => {
+  // A week's app or site opened a sheet labelled with the picked day ("Wed, Dec 2") over the
+  // whole week's time. This week ends on the day summer time ends, so it is 169 hours long.
+  const out = check(t, "Europe/Berlin", `
+    const w = d.weekBounds("2026-10-22");
+    return { week: d.spanKeys(w[0], w[7]), day: d.spanKeys(...d.dayBounds("2026-10-25")) };`);
+  if (!out) return;
+  assert.deepEqual(out.week, ["2026-10-19", "2026-10-25"]);
+  assert.deepEqual(out.day, ["2026-10-25", "2026-10-25"]);
+});
+
 test("only real dates are taken", (t) => {
   const out = check(t, "UTC", `return ["2026-02-30", "2026-1-5", "x", "2026-02-28"].map((k) => d.parseKey(k) !== null);`);
   if (out) assert.deepEqual(out, [false, false, false, true]);
@@ -151,4 +162,26 @@ test("the Get page keeps the token on screen, with its own Copy, so it can be pa
   assert.deepEqual(shown, [["Hub", "https://hub.example/xrnmoni", "Copy"], ["Token", token, "Copy"]]);
   await cards[1].children[2].listeners.click();
   assert.deepEqual(copied, [token]);
+});
+
+test("a locked-out token says the minutes the hub gives, as the sign-in does", () => {
+  // It always said "Locked for 15 min", however little of the lockout was left. In a node of its
+  // own: the page above is loaded already, and a second import of it doesn't run it again.
+  const script = `const FakeElement = ${FakeElement};
+    const root = new FakeElement("div");
+    globalThis.document = { getElementById: () => root, createElement: (tag) => new FakeElement(tag),
+      documentElement: { dataset: {} }, baseURI: "https://hub.example/xrnmoni/get" };
+    globalThis.localStorage = { getItem: () => null };
+    globalThis.fetch = async (_url, opts) => (opts.headers.Authorization
+      ? { ok: false, status: 429, headers: { get: (k) => (k === "Retry-After" ? "130" : null) } }
+      : { ok: false, status: 401, headers: { get: () => null } });
+    const settle = () => new Promise((r) => setTimeout(r, 0));
+    await import(${JSON.stringify(pathToFileURL(path.join(here, "web", "get.js")).href)});
+    await settle();
+    [...root.walk()].find((el) => el.tag === "input").value = "xrnmoni_0123abcd_" + "B".repeat(43);
+    await [...root.walk()].find((el) => el.tag === "form").listeners.submit({ preventDefault() {} });
+    await settle();
+    console.log(JSON.stringify([...root.walk()].find((el) => el.className === "msg").textContent));`;
+  const out = execFileSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8" });
+  assert.equal(JSON.parse(out), "Too many tries · 3 min");
 });
