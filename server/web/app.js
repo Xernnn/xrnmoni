@@ -1027,7 +1027,7 @@ async function peopleView() {
 
   const box = h("div", { class: "tokens" });
   const row = (person) => {
-    const el = h("div", { class: "token" },
+    const el = h("div", { class: "token person" },
       h("span", { class: "n", text: person.name, title: person.name }),
       h("span", { class: "age", text: person.owner ? "you · owner" : (person.added ? `monitor · added ${ago(nowS() - person.added)}` : "monitor") }));
     if (!person.owner && manageable) {

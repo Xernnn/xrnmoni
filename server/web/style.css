@@ -190,7 +190,7 @@ tr.total td { font-weight: 600; border-bottom: 0; }
 .rules { display: grid; gap: 6px; }
 .rule { display: grid; grid-template-columns: 84px minmax(0, 1fr) minmax(0, 1fr) 32px 32px; gap: 6px; }
 .rule input, .rule select { width: 100%; min-width: 0; }
-.actions { display: flex; gap: 8px; align-items: center; margin-top: 10px; }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
 .actions .msg { color: var(--muted); }
 .uncat { display: grid; grid-template-columns: minmax(0, 1fr) 64px minmax(0, 160px) 56px; gap: 6px; align-items: center; }
 .uncat .n { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -208,6 +208,9 @@ tr.total td { font-weight: 600; border-bottom: 0; }
 .token .n .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .token .meta { display: flex; flex-wrap: wrap; gap: 2px 10px; color: var(--muted); font-size: 12px; }
 .token .age { margin-left: 0; }
+/* People: a name, who they are, and Remove; no dot, version or id. */
+.token.person { grid-template-columns: minmax(0, 1fr) auto auto; }
+.token.person .n { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .token .id, .files .sum { color: var(--muted); font: 11px/1.4 ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
 .made { margin-top: 12px; padding: 10px 12px; border-radius: 8px; background: var(--surface-2); }
 .made .k { color: var(--muted); font-size: 11px; }
