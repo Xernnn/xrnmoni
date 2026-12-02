@@ -1026,6 +1026,7 @@ async function peopleView() {
   const { people, manageable } = await res.json();
 
   const box = h("div", { class: "tokens" });
+  const shown = new Map(); // name -> row
   const row = (person) => {
     const el = h("div", { class: "token person" },
       h("span", { class: "n", text: person.name, title: person.name }),
@@ -1047,9 +1048,11 @@ async function peopleView() {
           return;
         }
         el.remove();
+        shown.delete(person.name);
       });
       el.append(remove);
     }
+    shown.set(person.name, el);
     return el;
   };
   box.replaceChildren(...people.map(row));
@@ -1079,7 +1082,8 @@ async function peopleView() {
             return;
           }
           const p = await post.json();
-          box.append(row({ name: p.name, owner: false, added: nowS() }));
+          // A name already there is given the new password: it keeps its row.
+          if (!shown.has(p.name)) box.append(row({ name: p.name, owner: false, added: nowS() }));
           name.value = "";
           pass.value = "";
           msg.textContent = `${p.name} can now sign in`;
