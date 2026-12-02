@@ -163,3 +163,25 @@ test("the Get page keeps the token on screen, with its own Copy, so it can be pa
   await cards[1].children[2].listeners.click();
   assert.deepEqual(copied, [token]);
 });
+
+test("a locked-out token says the minutes the hub gives, as the sign-in does", () => {
+  // It always said "Locked for 15 min", however little of the lockout was left. In a node of its
+  // own: the page above is loaded already, and a second import of it doesn't run it again.
+  const script = `const FakeElement = ${FakeElement};
+    const root = new FakeElement("div");
+    globalThis.document = { getElementById: () => root, createElement: (tag) => new FakeElement(tag),
+      documentElement: { dataset: {} }, baseURI: "https://hub.example/xrnmoni/get" };
+    globalThis.localStorage = { getItem: () => null };
+    globalThis.fetch = async (_url, opts) => (opts.headers.Authorization
+      ? { ok: false, status: 429, headers: { get: (k) => (k === "Retry-After" ? "130" : null) } }
+      : { ok: false, status: 401, headers: { get: () => null } });
+    const settle = () => new Promise((r) => setTimeout(r, 0));
+    await import(${JSON.stringify(pathToFileURL(path.join(here, "web", "get.js")).href)});
+    await settle();
+    [...root.walk()].find((el) => el.tag === "input").value = "xrnmoni_0123abcd_" + "B".repeat(43);
+    await [...root.walk()].find((el) => el.tag === "form").listeners.submit({ preventDefault() {} });
+    await settle();
+    console.log(JSON.stringify([...root.walk()].find((el) => el.className === "msg").textContent));`;
+  const out = execFileSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8" });
+  assert.equal(JSON.parse(out), "Too many tries · 3 min");
+});
