@@ -2065,6 +2065,20 @@ class ProcessTest(unittest.TestCase):
         self.assertEqual(0, self.cli("token", "revoke", token[8:16]).returncode)
         self.assertNotIn("laptop", self.cli("token", "list").stdout)
 
+    def test_removing_a_user_on_the_server_ends_their_place_as_a_monitor(self):
+        # `user remove` dropped the account but left the name on the monitors' list, so whoever was
+        # next made with that name watched the child's devices without being added on People.
+        data = os.path.join(self.tmp.name, "data")
+        for name in ("alex", "gran"):
+            self.assertEqual(0, self.cli("user", "add", name, stdin="a-long-password\n").returncode)
+        srv.Monitors(os.path.join(data, "viewers.json")).add("gran")  # added on People
+        self.assertEqual(0, self.cli("user", "remove", "gran").returncode)
+        r = self.cli("user", "add", "gran", stdin="someone-else-now\n")
+        self.assertIn("once added as a monitor", r.stderr)
+        app = srv.App(data)
+        self.addCleanup(app.close)
+        self.assertFalse(app.is_viewer("gran"))
+
 
 if __name__ == "__main__":
     unittest.main()
