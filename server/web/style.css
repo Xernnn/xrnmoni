@@ -1,3 +1,7 @@
+/* MiSans Latin VF by Xiaomi, unmodified, served with the page: a phone without it installed
+   showed its own system font. */
+@font-face { font-family: "MiSans Latin"; src: url("MiSansLatinVF.woff2") format("woff2"); font-weight: 150 700; font-display: swap; }
+
 :root {
   color-scheme: dark;
   --page: #0d0d0d;
