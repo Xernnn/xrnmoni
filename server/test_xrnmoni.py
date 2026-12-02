@@ -11,6 +11,7 @@ import io
 import json
 import math
 import os
+import re
 import socket
 import sqlite3
 import struct
@@ -1843,7 +1844,7 @@ class WebTest(HubTest):
     def test_every_path_the_page_uses_is_relative(self):
         web = os.path.join(HERE, "web")
         for name in os.listdir(web):
-            if name.endswith(".png"):
+            if name.endswith((".png", ".woff2")):
                 continue
             with open(os.path.join(web, name), encoding="utf-8") as f:
                 text = f.read().replace('<base href="/xrnmoni/">', "")
@@ -1870,6 +1871,20 @@ class WebTest(HubTest):
                 width, height = struct.unpack(">II", body[16:24])
                 want = icon.get("sizes", "180x180").split("x")
                 self.assertEqual((int(want[0]), int(want[1])), (width, height), icon)
+
+    def test_the_page_brings_its_own_misans(self):
+        # Its text asked for a MiSans installed on the viewer's machine, which the other parent's
+        # phone hasn't, so it fell back to the system's font; the CSP would have refused one anyway.
+        css, headers = self.page("/style.css")
+        self.assertIn("font-src 'self';", headers["Content-Security-Policy"])
+        faces = re.findall(r'@font-face\s*{[^}]*font-family:\s*"([^"]+)"[^}]*url\("([^"]+)"\)', css)
+        self.assertTrue(faces, "no @font-face")
+        body_font = re.search(r"\n\s*font: [^;]*?\d+px/[\d.]+ ([^;]+);", css).group(1)
+        for family, url in faces:
+            self.assertTrue(body_font.startswith(f'"{family}"'), (family, body_font))
+            status, body, h = self.call("GET", "/xrnmoni/" + url, auth=None)
+            self.assertEqual((200, "font/woff2"), (status, h["Content-Type"]), url)
+            self.assertEqual(b"wOF2", body[:4])
 
     def test_the_page_runs_only_its_own_files(self):
         html, headers = self.page()
