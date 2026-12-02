@@ -2604,7 +2604,10 @@ def user_cli(argv):
     if not args.name or not USER_NAME.fullmatch(args.name):
         sys.exit("give a name of letters, digits, . _ or -, starting with a letter or digit")
     if args.action == "remove":
-        if not remove_user(path, args.name):
+        gone = remove_user(path, args.name)
+        # Off the monitors' list too, or the next account made with this name would watch.
+        Monitors(os.path.join(args.data, "viewers.json")).remove(args.name)
+        if not gone:
             sys.exit(f"{args.name} isn't in {path}")
         print(f"Removed {args.name}.", file=sys.stderr)
         return
