@@ -258,7 +258,8 @@ that). The screenshots in this README come from it. Delete the folder afterwards
 - One device or all of them (the picker), colours by app or by category, a light and a
   dark theme, and a layout that works at phone width. The view, date, device and colouring
   are in the address, so a link opens the same view. **Add to Home Screen** on a phone
-  gives it its own tile.
+  gives it its own tile. Its text is MiSans Latin by Xiaomi, unmodified, served with the
+  page (`web/MiSansLatinVF.woff2`), so a phone without it installed shows it too.
 
 Days are the viewer's own: the page sends its local midnights. Time counts as active
 when an app or page is in front and the device isn't idle, locked or asleep, so a page
@@ -362,8 +363,10 @@ token from `python3 server/xrnmoni.py token add <device> --data DIR` on the hub.
   once. Idle then starts `afk_threshold` after the watching ended.
 - Time the agent wasn't recording while the machine was on is sent as `stopped` when it
   next runs, titled `ended` (it was killed or crashed), `stopped` (stopped by hand: the
-  stop script, `systemctl --user stop`, the task disabled) or `paused` (the process was
-  suspended). Its `shutdown` point says `system` (logoff, shutdown) or `stopped`.
+  stop script, `systemctl --user stop`, the task disabled), `paused` (the process was
+  suspended) or `signed out` (the person signed out and the machine stayed on). Its
+  `shutdown` point says `system` (the machine shutting down or restarting), `logoff`
+  (signing out) or `stopped`.
 - `status` points say how each part is: `bridge` (`port busy` when another program holds
   the bridge's port: apps are still recorded, and it tries again every minute) and
   `extension` (`no posts` after 5 minutes of a browser in front with nothing from the
@@ -550,7 +553,7 @@ that the agent gives it, and intervals are at most 60 s long:
 | `idle`     | no input for `afk_threshold` s (was `afk`) |                                 |
 | `locked`   | the screen locked                          |                                 |
 | `sleep`    | machine asleep (or, before 1.2, the agent not running) |                     |
-| `stopped`  | the machine on, the agent not recording    | app (`agent`), title: `ended`, `stopped` or `paused` |
+| `stopped`  | the machine on, the agent not recording    | app (`agent`), title: `ended`, `stopped`, `paused` or `signed out` |
 | `boot`     | machine boot time (a point: no end)        |                                 |
 | `wake`     | the screen came on or the machine woke (a point) |                           |
 | `shutdown` | agent stopping (a point)                   | title: `system` (the machine shutting down), `logoff` (signing out) or `stopped` (by hand) |
@@ -632,6 +635,9 @@ request. `DELETE /api/session` signs out. Times are epoch seconds; each read tak
 | `GET /api/tokens` | the owner only: each device token's `id`, `device`, `created` and the device's `last_seen` (never the token) |
 | `POST /api/tokens` | the owner only: `{"device"}` makes a token, answered `{"id", "device", "token"}` this once |
 | `DELETE /api/tokens/<id>` | the owner only: revokes one at once |
+| `GET /api/viewers` | the owner only: who can sign in (`people`: each `name`, `owner`, and when a monitor was `added`), and whether the People page may change them (`manageable`: the hub keeps its own users file) |
+| `POST /api/viewers` | the owner only: `{"name", "password"}` adds a monitor, or gives one already there that password |
+| `DELETE /api/viewers/<name>` | the owner only: removes a monitor's sign-in (never the owner's) |
 | `GET /api/downloads` | a viewer, **or a device token**: the files in `DIR/downloads` with `kind`, `size`, `sha256` and an `href` that fetches it without a login for an hour |
 
 A range is at most 62 days (400 for the export). `GET /get` is the downloads page, which
