@@ -41,13 +41,26 @@ val MiSans = FontFamily(
 
 private fun type(size: Int, weight: FontWeight = FontWeight.Normal) = TextStyle(fontFamily = MiSans, fontSize = size.sp, fontWeight = weight)
 
-private val typography = Typography(
-    titleMedium = type(18, FontWeight.SemiBold),
-    bodyLarge = type(16),
-    bodyMedium = type(15),
-    labelLarge = type(15, FontWeight.Medium),
-    labelMedium = type(13, FontWeight.Medium),
-)
+/** Every style in MiSans: Material's parts use ones set nowhere here, as a text field's floating label does. */
+internal val typography = Typography().run {
+    copy(
+        displayLarge = displayLarge.copy(fontFamily = MiSans),
+        displayMedium = displayMedium.copy(fontFamily = MiSans),
+        displaySmall = displaySmall.copy(fontFamily = MiSans),
+        headlineLarge = headlineLarge.copy(fontFamily = MiSans),
+        headlineMedium = headlineMedium.copy(fontFamily = MiSans),
+        headlineSmall = headlineSmall.copy(fontFamily = MiSans),
+        titleLarge = titleLarge.copy(fontFamily = MiSans),
+        titleMedium = type(18, FontWeight.SemiBold),
+        titleSmall = titleSmall.copy(fontFamily = MiSans),
+        bodyLarge = type(16),
+        bodyMedium = type(15),
+        bodySmall = bodySmall.copy(fontFamily = MiSans),
+        labelLarge = type(15, FontWeight.Medium),
+        labelMedium = type(13, FontWeight.Medium),
+        labelSmall = labelSmall.copy(fontFamily = MiSans),
+    )
+}
 
 @Composable
 fun MoniTheme(content: @Composable () -> Unit) {

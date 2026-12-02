@@ -2,7 +2,7 @@
 //
 // Everything shown comes from agents, and window and page titles are chosen by whatever app or
 // website was open, so text only ever goes in through textContent, never as HTML.
-import { dayBounds, hourMarks, parseKey, shiftKey, today, weekBounds, weekDays } from "./dates.js";
+import { dayBounds, hourMarks, parseKey, shiftKey, spanKeys, today, weekBounds, weekDays } from "./dates.js";
 import { ONLINE_S, clockJump, nowState, online as heard, problems } from "./live.js";
 
 const CLIENT = { "X-Xrn-Client": "xrnmoni" };
@@ -677,10 +677,14 @@ async function openDetail(kind, name, device, span) {
   });
   closeSheet();
   const label = { app: "App", site: "Site", category: "Category" }[kind];
+  // The days its figures are from: a week's app was labelled with the day picked in it.
+  const [first, last] = spanKeys(since, until);
+  const short = { day: "numeric", month: "short" };
+  const days = first === last ? dayLabel(first) : `${dayLabel(first, short)} – ${dayLabel(last, short)}`;
   $sheet = h("aside", { class: "sheet", "aria-label": name || "Other" },
     h("div", { class: "sheet-head" },
       h("div", { class: "t" },
-        h("div", { class: "k", text: [label, device || "All devices", state.view === "week" && !span ? "Week" : dayLabel(state.date)].join(" · ") }),
+        h("div", { class: "k", text: [label, device || "All devices", days].join(" · ") }),
         h("div", { class: "name", text: name || "Other" }),
         doc.error ? null : h("div", { class: "v", text: dur(doc.total) })),
       h("button", { class: "icon-btn", type: "button", "aria-label": "Close", text: "×", onclick: closeSheet })),
@@ -1022,8 +1026,9 @@ async function peopleView() {
   const { people, manageable } = await res.json();
 
   const box = h("div", { class: "tokens" });
+  const shown = new Map(); // name -> row
   const row = (person) => {
-    const el = h("div", { class: "token" },
+    const el = h("div", { class: "token person" },
       h("span", { class: "n", text: person.name, title: person.name }),
       h("span", { class: "age", text: person.owner ? "you · owner" : (person.added ? `monitor · added ${ago(nowS() - person.added)}` : "monitor") }));
     if (!person.owner && manageable) {
@@ -1043,9 +1048,11 @@ async function peopleView() {
           return;
         }
         el.remove();
+        shown.delete(person.name);
       });
       el.append(remove);
     }
+    shown.set(person.name, el);
     return el;
   };
   box.replaceChildren(...people.map(row));
@@ -1075,7 +1082,8 @@ async function peopleView() {
             return;
           }
           const p = await post.json();
-          box.append(row({ name: p.name, owner: false, added: nowS() }));
+          // A name already there is given the new password: it keeps its row.
+          if (!shown.has(p.name)) box.append(row({ name: p.name, owner: false, added: nowS() }));
           name.value = "";
           pass.value = "";
           msg.textContent = `${p.name} can now sign in`;

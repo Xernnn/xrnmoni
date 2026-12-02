@@ -49,6 +49,11 @@ export function weekBounds(key) {
   return Array.from({ length: 8 }, (_, i) => addDays(start, i).getTime() / 1000);
 }
 
+// The first and last days the range [since, until) covers, as keys: the same key twice for a day.
+export function spanKeys(since, until) {
+  return [dayKey(new Date(since * 1000)), dayKey(new Date((until - 1) * 1000))];
+}
+
 // The moments of the day's hours that exist, as [hour, epoch seconds]: on a daylight-saving day
 // one is missing or comes twice.
 export function hourMarks(key, every = 3) {

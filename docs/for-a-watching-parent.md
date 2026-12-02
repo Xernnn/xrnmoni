@@ -6,8 +6,8 @@ anything — just ask the person who set this up.
 
 ## What this is
 
-The child's laptop and phone quietly keep a tally of which apps and websites they use, and for how
-long. You can look at that tally on a web page, from your own phone or computer, whenever you like.
+The child's laptop and phone keep a tally of which apps and websites they use, and for how long.
+You can look at that tally on a web page, from your own phone or computer, whenever you like.
 It's open — the child can see it's there — and you can only look; you can't change anything on
 their devices.
 
