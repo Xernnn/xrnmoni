@@ -2186,11 +2186,18 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_json({"id": token[8:16], "device": device.strip(), "token": token})
 
     def get_viewers(self):
-        """The people who can sign in: the owner, then the monitors the owner added. For the owner only."""
+        """The people who can sign in: the owner, then the monitors the owner added. For the owner only.
+        Each says whether they can watch: a name in the users file can sign in without being a viewer
+        (one made on the server with `user add` and never added on People gets "No access"). A shared
+        file's other names are other services' accounts, which this page can't change: they're left out."""
         names = read_names(self.app.users)
         added = {v["name"]: v.get("created") for v in self.app.monitors.read()}
-        people = [{"name": name, "owner": i == 0, "added": (None if i == 0 else added.get(name))}
-                  for i, name in enumerate(names)]
+        people = []
+        for i, name in enumerate(names):
+            watches = i == 0 or name in self.app.viewers or name in added
+            if watches or self.app.owns_users:
+                people.append({"name": name, "owner": i == 0, "added": (None if i == 0 else added.get(name)),
+                               "watches": watches})
         return self.send_json({"people": people, "manageable": self.app.owns_users})
 
     def post_viewer(self):

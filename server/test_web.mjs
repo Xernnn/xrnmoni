@@ -114,6 +114,18 @@ test("now is shown only while the device's newest stretch reaches the last two m
   assert.equal(live.nowState({ last_seen: now }, now), null);
 });
 
+// ---- what the People page says about each person (web/people.js) ------------------------------
+
+const people = await import(pathToFileURL(path.join(here, "web", "people.js")).href);
+
+test("People says no access for a name in the users file that isn't a monitor", () => {
+  // Every name but the owner read "monitor", including one made with `user add` on the server and
+  // never added on People, who got "No access" signing in.
+  assert.equal(people.role({ name: "alex", owner: true, added: null, watches: true }), "you · owner");
+  assert.equal(people.role({ name: "gran", owner: false, added: 1_800_000_000, watches: true }), "monitor");
+  assert.equal(people.role({ name: "guest", owner: false, added: null, watches: false }), "no access");
+});
+
 // ---- the Get page (web/get.js), in a small stand-in for the browser's DOM -----------------------
 
 class FakeElement {
