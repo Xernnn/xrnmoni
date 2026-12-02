@@ -2,7 +2,7 @@
 //
 // Everything shown comes from agents, and window and page titles are chosen by whatever app or
 // website was open, so text only ever goes in through textContent, never as HTML.
-import { dayBounds, hourMarks, parseKey, shiftKey, today, weekBounds, weekDays } from "./dates.js";
+import { dayBounds, hourMarks, parseKey, shiftKey, spanKeys, today, weekBounds, weekDays } from "./dates.js";
 import { ONLINE_S, clockJump, nowState, online as heard, problems } from "./live.js";
 
 const CLIENT = { "X-Xrn-Client": "xrnmoni" };
@@ -677,10 +677,14 @@ async function openDetail(kind, name, device, span) {
   });
   closeSheet();
   const label = { app: "App", site: "Site", category: "Category" }[kind];
+  // The days its figures are from: a week's app was labelled with the day picked in it.
+  const [first, last] = spanKeys(since, until);
+  const short = { day: "numeric", month: "short" };
+  const days = first === last ? dayLabel(first) : `${dayLabel(first, short)} – ${dayLabel(last, short)}`;
   $sheet = h("aside", { class: "sheet", "aria-label": name || "Other" },
     h("div", { class: "sheet-head" },
       h("div", { class: "t" },
-        h("div", { class: "k", text: [label, device || "All devices", state.view === "week" && !span ? "Week" : dayLabel(state.date)].join(" · ") }),
+        h("div", { class: "k", text: [label, device || "All devices", days].join(" · ") }),
         h("div", { class: "name", text: name || "Other" }),
         doc.error ? null : h("div", { class: "v", text: dur(doc.total) })),
       h("button", { class: "icon-btn", type: "button", "aria-label": "Close", text: "×", onclick: closeSheet })),
