@@ -35,8 +35,8 @@ android {
         // 28: the lock screen (KEYGUARD_SHOWN/HIDDEN) and shutdown/startup usage events start there.
         minSdk = 28
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.2.2"
+        versionCode = 5
+        versionName = "0.2.3"
         buildConfigField("String", "DEFAULT_HUB", "\"${filled("xrnmoni.hub")}\"")
     }
 
