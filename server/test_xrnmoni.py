@@ -885,6 +885,19 @@ class MonitorsTest(HubTest):
         # "guest" is in the users file but was never made a monitor, so it isn't a viewer.
         self.assertEqual(403, self.call("GET", "/api/devices", auth=("guest", GUEST))[0])
 
+    def test_the_people_list_says_who_can_watch(self):
+        # Every name in the users file was listed as a monitor, so an account made on the server with
+        # `user add` and never added on People read "monitor", while signing in it got "No access".
+        self.add_monitor("gran")
+        byname = {p["name"]: p for p in self.get("/api/viewers")["people"]}
+        self.assertEqual({"alex": True, "gran": True, "guest": False},
+                         {name: p["watches"] for name, p in byname.items()})
+        self.assertEqual(403, self.call("GET", "/api/devices", auth=("guest", GUEST))[0])
+        # Adding them on People gives them the dashboard, and the list says so.
+        self.assertEqual(200, self.add_monitor("guest", GUEST)[0])
+        self.assertTrue({p["name"]: p for p in self.get("/api/viewers")["people"]}["guest"]["watches"])
+        self.assertEqual(200, self.call("GET", "/api/devices", auth=("guest", GUEST))[0])
+
     def test_removing_a_monitor_stops_them_seeing_anything(self):
         self.add_monitor("gran")
         self.assertEqual(200, self.call("GET", "/api/devices", auth=("gran", self.GRAN))[0])
@@ -949,6 +962,14 @@ class SharedUsersMonitorsTest(HubTest):
         self.assertFalse(self.get("/api/viewers")["manageable"])
         self.assertEqual(409, self.call("POST", "/api/viewers", {"name": "gran", "password": "longenough"})[0])
         self.assertEqual(409, self.call("DELETE", "/api/viewers/gran")[0])
+
+    def test_people_lists_only_who_watches_from_a_shared_file(self):
+        # The other services' accounts in a shared file were each listed as a monitor of this
+        # dashboard, though none of them can open it and the page can't remove them.
+        people = lambda: [(p["name"], p["watches"]) for p in self.get("/api/viewers")["people"]]
+        self.assertEqual([("alex", True)], people())
+        self.app.viewers.add("guest")  # as --viewer guest
+        self.assertEqual([("alex", True), ("guest", True)], people())
 
 
 class DeviceTokenTest(HubTest):
