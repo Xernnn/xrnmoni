@@ -69,6 +69,17 @@ test("a week runs Monday to Sunday around the day picked", (t) => {
   assert.equal(out.bounds[0], Date.UTC(2026, 10, 15, 23) / 1000);
 });
 
+test("a detail sheet names the days its figures cover: the week's, or the one day", (t) => {
+  // A week's app or site opened a sheet labelled with the picked day ("Wed, Dec 2") over the
+  // whole week's time. This week ends on the day summer time ends, so it is 169 hours long.
+  const out = check(t, "Europe/Berlin", `
+    const w = d.weekBounds("2026-10-22");
+    return { week: d.spanKeys(w[0], w[7]), day: d.spanKeys(...d.dayBounds("2026-10-25")) };`);
+  if (!out) return;
+  assert.deepEqual(out.week, ["2026-10-19", "2026-10-25"]);
+  assert.deepEqual(out.day, ["2026-10-25", "2026-10-25"]);
+});
+
 test("only real dates are taken", (t) => {
   const out = check(t, "UTC", `return ["2026-02-30", "2026-1-5", "x", "2026-02-28"].map((k) => d.parseKey(k) !== null);`);
   if (out) assert.deepEqual(out, [false, false, false, true]);
