@@ -99,7 +99,9 @@ async function load(token, msg) {
     return;
   }
   if (res.ok) return show((await res.json()).files, token);
-  const said = { 401: token ? "Token refused" : "", 429: "Locked for 15 min" }[res.status] ?? `Error ${res.status}`;
+  // A lockout says the minutes left that the hub gives, as the dashboard's sign-in does.
+  const wait = () => `Too many tries · ${Math.max(1, Math.ceil((Number(res.headers.get("Retry-After")) || 900) / 60))} min`;
+  const said = res.status === 429 ? wait() : { 401: token ? "Token refused" : "" }[res.status] ?? `Error ${res.status}`;
   if (msg) msg.textContent = said;
   else askToken(said);
 }
