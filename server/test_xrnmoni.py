@@ -885,6 +885,19 @@ class MonitorsTest(HubTest):
         # "guest" is in the users file but was never made a monitor, so it isn't a viewer.
         self.assertEqual(403, self.call("GET", "/api/devices", auth=("guest", GUEST))[0])
 
+    def test_the_people_list_says_who_can_watch(self):
+        # Every name in the users file was listed as a monitor, so an account made on the server with
+        # `user add` and never added on People read "monitor", while signing in it got "No access".
+        self.add_monitor("gran")
+        byname = {p["name"]: p for p in self.get("/api/viewers")["people"]}
+        self.assertEqual({"alex": True, "gran": True, "guest": False},
+                         {name: p["watches"] for name, p in byname.items()})
+        self.assertEqual(403, self.call("GET", "/api/devices", auth=("guest", GUEST))[0])
+        # Adding them on People gives them the dashboard, and the list says so.
+        self.assertEqual(200, self.add_monitor("guest", GUEST)[0])
+        self.assertTrue({p["name"]: p for p in self.get("/api/viewers")["people"]}["guest"]["watches"])
+        self.assertEqual(200, self.call("GET", "/api/devices", auth=("guest", GUEST))[0])
+
     def test_removing_a_monitor_stops_them_seeing_anything(self):
         self.add_monitor("gran")
         self.assertEqual(200, self.call("GET", "/api/devices", auth=("gran", self.GRAN))[0])
@@ -949,6 +962,14 @@ class SharedUsersMonitorsTest(HubTest):
         self.assertFalse(self.get("/api/viewers")["manageable"])
         self.assertEqual(409, self.call("POST", "/api/viewers", {"name": "gran", "password": "longenough"})[0])
         self.assertEqual(409, self.call("DELETE", "/api/viewers/gran")[0])
+
+    def test_people_lists_only_who_watches_from_a_shared_file(self):
+        # The other services' accounts in a shared file were each listed as a monitor of this
+        # dashboard, though none of them can open it and the page can't remove them.
+        people = lambda: [(p["name"], p["watches"]) for p in self.get("/api/viewers")["people"]]
+        self.assertEqual([("alex", True)], people())
+        self.app.viewers.add("guest")  # as --viewer guest
+        self.assertEqual([("alex", True), ("guest", True)], people())
 
 
 class DeviceTokenTest(HubTest):
@@ -2043,6 +2064,20 @@ class ProcessTest(unittest.TestCase):
             self.assertNotIn(token[17:], f.read())
         self.assertEqual(0, self.cli("token", "revoke", token[8:16]).returncode)
         self.assertNotIn("laptop", self.cli("token", "list").stdout)
+
+    def test_removing_a_user_on_the_server_ends_their_place_as_a_monitor(self):
+        # `user remove` dropped the account but left the name on the monitors' list, so whoever was
+        # next made with that name watched the child's devices without being added on People.
+        data = os.path.join(self.tmp.name, "data")
+        for name in ("alex", "gran"):
+            self.assertEqual(0, self.cli("user", "add", name, stdin="a-long-password\n").returncode)
+        srv.Monitors(os.path.join(data, "viewers.json")).add("gran")  # added on People
+        self.assertEqual(0, self.cli("user", "remove", "gran").returncode)
+        r = self.cli("user", "add", "gran", stdin="someone-else-now\n")
+        self.assertIn("once added as a monitor", r.stderr)
+        app = srv.App(data)
+        self.addCleanup(app.close)
+        self.assertFalse(app.is_viewer("gran"))
 
 
 if __name__ == "__main__":

@@ -337,7 +337,7 @@ jobs:
 
       - name: Point Gradle at the SDK
         run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" > /dev/null
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.2" > /dev/null
           printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
 
       - name: JVM tests and a debug APK

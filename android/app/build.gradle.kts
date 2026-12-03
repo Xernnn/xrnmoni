@@ -28,15 +28,18 @@ fun filled(name: String): String = (findProperty(name) ?: machine.getProperty(na
 
 android {
     namespace = "com.xern.xrnmoni"
-    compileSdk = 35
+    // Compose 1.13 asks for 37.1 or later.
+    compileSdk {
+        version = release(37) { minorApiLevel = 2 }
+    }
 
     defaultConfig {
         applicationId = "com.xern.xrnmoni"
         // 28: the lock screen (KEYGUARD_SHOWN/HIDDEN) and shutdown/startup usage events start there.
         minSdk = 28
-        targetSdk = 35
-        versionCode = 5
-        versionName = "0.2.3"
+        targetSdk = 37
+        versionCode = 6
+        versionName = "0.2.4"
         buildConfigField("String", "DEFAULT_HUB", "\"${filled("xrnmoni.hub")}\"")
     }
 

@@ -5,10 +5,10 @@ import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import android.os.Build
 import android.os.Process
 import android.provider.Settings
+import androidx.core.net.toUri
 
 /**
  * OEM battery managers (Xiaomi's HyperOS and MIUI, Oppo, Vivo, Huawei, OnePlus) refuse to start a
@@ -37,7 +37,7 @@ object OemAutostart {
     }
 
     fun open(context: Context) {
-        val details = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+        val details = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:${context.packageName}".toUri())
         for (intent in candidates(Build.MANUFACTURER.lowercase()) + details) {
             try {
                 context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))

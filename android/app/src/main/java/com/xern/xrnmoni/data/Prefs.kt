@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import androidx.core.content.edit
 import com.xern.xrnmoni.BuildConfig
 import java.security.KeyStore
 import java.util.Base64
@@ -45,7 +46,7 @@ class Prefs internal constructor(private val prefs: SharedPreferences, private v
     /** This install's own random id: every event id is made from it, so two phones never share one. */
     override val installId: String
         get() = prefs.getString("install", null) ?: UUID.randomUUID().toString().replace("-", "").also {
-            prefs.edit().putString("install", it).commit()
+            prefs.edit(commit = true) { putString("install", it) }
         }
 
     val hub: String get() = prefs.getString("hub", null) ?: BuildConfig.DEFAULT_HUB
@@ -65,50 +66,55 @@ class Prefs internal constructor(private val prefs: SharedPreferences, private v
      * saved gets its 401 after the Save: that refusal is the old token's, and the new one is tried.
      */
     fun refuse(gen: Int) {
-        if (gen == tokenGen) prefs.edit().putBoolean("tokenRefused", true).apply()
+        if (gen == tokenGen) prefs.edit { putBoolean("tokenRefused", true) }
     }
 
     /** A new token is saved: it is tried, whatever the hub said of the last. */
-    internal fun tokenReplaced(edit: SharedPreferences.Editor = prefs.edit()): SharedPreferences.Editor =
-        edit.putInt("tokenGen", tokenGen + 1).putBoolean("tokenRefused", false)
+    private fun SharedPreferences.Editor.freshToken(): SharedPreferences.Editor =
+        putInt("tokenGen", tokenGen + 1).putBoolean("tokenRefused", false)
+
+    /** What a Save with a new token does to a refusal, without a Keystore to seal one with (tests). */
+    internal fun tokenReplaced() = prefs.edit { freshToken() }
 
     override var bootKey: String?
         get() = prefs.getString("bootKey", null)
-        set(value) = prefs.edit().putString("bootKey", value).apply()
+        set(value) = prefs.edit { putString("bootKey", value) }
 
     override var usageAccess: Boolean
         get() = prefs.getBoolean("usageAccess", false)
-        set(value) = prefs.edit().putBoolean("usageAccess", value).apply()
+        set(value) = prefs.edit { putBoolean("usageAccess", value) }
 
     /** The parts' statuses last sent ([com.xern.xrnmoni.domain.Health.encode]) and when (ms). */
     override var statusLast: String?
         get() = prefs.getString("statusLast", null)
-        set(value) = prefs.edit().putString("statusLast", value).apply()
+        set(value) = prefs.edit { putString("statusLast", value) }
 
     override var statusAt: Long
         get() = prefs.getLong("statusAt", 0)
-        set(value) = prefs.edit().putLong("statusAt", value).apply()
+        set(value) = prefs.edit { putLong("statusAt", value) }
 
     var autostartOpened: Boolean
         get() = prefs.getBoolean("autostartOpened", false)
-        set(value) = prefs.edit().putBoolean("autostartOpened", value).apply()
+        set(value) = prefs.edit { putBoolean("autostartOpened", value) }
 
     /** Saves the hub and, when given, a new token; a new token is tried again even after a 401. */
     fun save(hub: String, token: String?) {
-        val edit = prefs.edit().putString("hub", hub)
-        if (token != null) tokenReplaced(edit.putString("token", Sealed.seal(token)))
-        edit.apply()
+        prefs.edit {
+            putString("hub", hub)
+            if (token != null) putString("token", Sealed.seal(token)).freshToken()
+        }
         publish()
     }
 
     fun posted(at: Long, status: Int) {
-        val edit = prefs.edit().putLong("lastPostAt", at).putInt("lastPost", status)
-        if (status in 200..299) edit.putLong("lastOkAt", at)
-        edit.apply()
+        prefs.edit {
+            putLong("lastPostAt", at).putInt("lastPost", status)
+            if (status in 200..299) putLong("lastOkAt", at)
+        }
     }
 
     override fun noteRead(at: Long) {
-        prefs.edit().putLong("lastReadAt", at).apply()
+        prefs.edit { putLong("lastReadAt", at) }
     }
 
     /** Shows the figures as they are now. */
