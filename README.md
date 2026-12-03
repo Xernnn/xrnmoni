@@ -192,6 +192,9 @@ or remove anyone. The page works only when xrnmoni keeps its own users file (the
 `DIR/users`): there a monitor's account opens this dashboard and nothing else. If instead
 `--users` points at a file other services share, add people on the server with `user add` and
 `--viewer`, and the sign-in is shared with those services — so keep a monitor off a shared file.
+An account made on the server with `user add` can sign in but watches nothing until it's added
+on People (the same name, a password): People lists it as **no access** until then, and a shared
+file's other accounts aren't listed at all. `user remove` takes a monitor off People too.
 
 **Device tokens.** Each agent posts with its own token: put the one `token add NAME`
 printed in that machine's agent config as `token`. The owner (the users file's first user)
@@ -247,7 +250,8 @@ that). The screenshots in this README come from it. Delete the folder afterwards
   **Revoke** and **Remove**.
 
   ![The Devices page: each device with its version, last heard and a problem it reports, and Add, Revoke and Remove](docs/screenshots/devices.png)
-- **People** (the owner): the monitors' sign-ins.
+- **People** (the owner): the monitors' sign-ins, and as **no access** any other account in the
+  hub's own users file.
 - **Week**: a column per day stacked by device (or by category), the same figures as a
   table, and the week's apps, sites and categories.
 - Any app, site or category opens to the window titles or pages behind it.
@@ -635,7 +639,7 @@ request. `DELETE /api/session` signs out. Times are epoch seconds; each read tak
 | `GET /api/tokens` | the owner only: each device token's `id`, `device`, `created` and the device's `last_seen` (never the token) |
 | `POST /api/tokens` | the owner only: `{"device"}` makes a token, answered `{"id", "device", "token"}` this once |
 | `DELETE /api/tokens/<id>` | the owner only: revokes one at once |
-| `GET /api/viewers` | the owner only: who can sign in (`people`: each `name`, `owner`, and when a monitor was `added`), and whether the People page may change them (`manageable`: the hub keeps its own users file) |
+| `GET /api/viewers` | the owner only: who can sign in (`people`: each `name`, `owner`, when a monitor was `added`, and `watches`: whether they can open the dashboard; from a shared users file, only those who can), and whether the People page may change them (`manageable`: the hub keeps its own users file) |
 | `POST /api/viewers` | the owner only: `{"name", "password"}` adds a monitor, or gives one already there that password |
 | `DELETE /api/viewers/<name>` | the owner only: removes a monitor's sign-in (never the owner's) |
 | `GET /api/downloads` | a viewer, **or a device token**: the files in `DIR/downloads` with `kind`, `size`, `sha256` and an `href` that fetches it without a login for an hour |
