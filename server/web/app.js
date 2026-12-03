@@ -4,6 +4,7 @@
 // website was open, so text only ever goes in through textContent, never as HTML.
 import { dayBounds, hourMarks, parseKey, shiftKey, spanKeys, today, weekBounds, weekDays } from "./dates.js";
 import { ONLINE_S, clockJump, nowState, online as heard, problems } from "./live.js";
+import { role } from "./people.js";
 
 const CLIENT = { "X-Xrn-Client": "xrnmoni" };
 const AWAY = { idle: "Idle", locked: "Locked", sleep: "Asleep" };
@@ -1014,7 +1015,8 @@ async function devicesView() {
 }
 
 // The People page (owner only): the people who can watch the dashboard. The owner, plus the
-// monitors the owner adds here — each sees everything a device sends, and can change nothing.
+// monitors the owner adds here — each sees everything a device sends, and can change nothing. A
+// name in the hub's own users file that isn't a monitor says "no access" until it's added here.
 async function peopleView() {
   const res = await fetch("api/viewers", { credentials: "same-origin", headers: CLIENT });
   if (res.status === 401) {
@@ -1026,11 +1028,11 @@ async function peopleView() {
   const { people, manageable } = await res.json();
 
   const box = h("div", { class: "tokens" });
-  const shown = new Map(); // name -> row
+  const shown = new Map(); // name -> { el, person }
   const row = (person) => {
     const el = h("div", { class: "token person" },
       h("span", { class: "n", text: person.name, title: person.name }),
-      h("span", { class: "age", text: person.owner ? "you · owner" : (person.added ? `monitor · added ${ago(nowS() - person.added)}` : "monitor") }));
+      h("span", { class: "age", text: person.added ? `${role(person)} · added ${ago(nowS() - person.added)}` : role(person) }));
     if (!person.owner && manageable) {
       const remove = h("button", { type: "button", text: "Remove" });
       remove.addEventListener("click", async () => {
@@ -1052,7 +1054,7 @@ async function peopleView() {
       });
       el.append(remove);
     }
-    shown.set(person.name, el);
+    shown.set(person.name, { el, person });
     return el;
   };
   box.replaceChildren(...people.map(row));
@@ -1082,8 +1084,11 @@ async function peopleView() {
             return;
           }
           const p = await post.json();
-          // A name already there is given the new password: it keeps its row.
-          if (!shown.has(p.name)) box.append(row({ name: p.name, owner: false, added: nowS() }));
+          // A name already there is given the new password and keeps its row; one with no access
+          // is now a monitor, and its row says so.
+          const was = shown.get(p.name);
+          if (!was) box.append(row({ name: p.name, owner: false, added: nowS(), watches: true }));
+          else if (was.person.watches === false) was.el.replaceWith(row({ ...was.person, added: nowS(), watches: true }));
           name.value = "";
           pass.value = "";
           msg.textContent = `${p.name} can now sign in`;

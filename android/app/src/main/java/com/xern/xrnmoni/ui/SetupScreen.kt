@@ -25,6 +25,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -59,7 +60,7 @@ fun SetupScreen(status: Status, access: Access, recording: Boolean, actions: Set
     var hub by remember(status.hub) { mutableStateOf(status.hub) }
     var token by remember { mutableStateOf("") }
     var note by remember { mutableStateOf<String?>(null) }
-    var savedAt by remember { mutableStateOf(0L) }
+    var savedAt by remember { mutableLongStateOf(0L) }
     val c = MaterialTheme.colorScheme
     Column(
         Modifier.fillMaxSize().background(c.background).safeDrawingPadding().verticalScroll(rememberScrollState())
