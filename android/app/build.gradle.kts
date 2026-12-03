@@ -28,6 +28,7 @@ fun filled(name: String): String = (findProperty(name) ?: machine.getProperty(na
 
 android {
     namespace = "com.xern.xrnmoni"
+    // Compose 1.13 asks for 37.1 or later.
     compileSdk {
         version = release(37) { minorApiLevel = 2 }
     }
