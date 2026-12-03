@@ -47,12 +47,12 @@ class PrefsTest {
         val prefs = Prefs(Memory()) { 0 }
         // A post with the old token is on its way when the parent saves a new one.
         val inFlight = prefs.tokenGen
-        prefs.tokenReplaced().apply()
+        prefs.tokenReplaced()
         prefs.refuse(inFlight) // its 401 arrives after the Save
         assertFalse(prefs.tokenRefused)
         prefs.refuse(prefs.tokenGen) // the new token refused: that one counts
         assertTrue(prefs.tokenRefused)
-        prefs.tokenReplaced().apply()
+        prefs.tokenReplaced()
         assertFalse(prefs.tokenRefused)
     }
 }
