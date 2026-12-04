@@ -1325,6 +1325,28 @@ class DayTest(HubTest):
         self.assertEqual((T0 + 8 * 3600, T0 + 9 * 3600), (laptop["first"], laptop["last"]))
         self.assertEqual(8 * 3600, laptop["totals"]["sleep"])
 
+    def test_sittings_are_counted_and_the_longest_is_named(self):
+        # A game from 10:00 to 11:30 with a three-minute break in it is one sitting; the hour
+        # locked after it ends that one, and twenty minutes of pages at noon are a second.
+        ten = T0 + 10 * 3600
+        self.post([*(ev("app", ten + i * 60, ten + (i + 1) * 60, app="game.exe") for i in range(50)),
+                   ev("idle", ten + 3000, ten + 3180),
+                   *(ev("app", ten + 3180 + i * 60, ten + 3180 + (i + 1) * 60, app="game.exe") for i in range(37)),
+                   ev("locked", ten + 5400, ten + 7200),
+                   ev("web", ten + 7200, ten + 8400, domain="video.example")])
+        laptop = self.day()["laptop"]
+        self.assertEqual(2, laptop["sittings"])
+        self.assertEqual([ten, ten + 5400], laptop["longest"])
+        # A break of five minutes or more ends a sitting, and the figures come without the timeline too.
+        self.post([ev("app", ten + 8700, ten + 9000, app="game.exe")])
+        laptop = self.day(extra="&timeline=0")["laptop"]
+        self.assertEqual((3, [ten, ten + 5400]), (laptop["sittings"], laptop["longest"]))
+
+    def test_a_day_with_no_one_at_it_has_no_sitting(self):
+        self.post([ev("idle", T0, T0 + 600)])
+        laptop = self.day()["laptop"]
+        self.assertEqual((0, None), (laptop["sittings"], laptop["longest"]))
+
     def test_a_day_is_the_range_the_viewer_sends(self):
         # The viewer's own midnights: an evening running past one is split between the two days.
         self.post([ev("app", T0 - 1800, T0 + 1800, app="code")])

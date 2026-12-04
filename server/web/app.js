@@ -482,6 +482,13 @@ function quietCard(d) {
 function deviceCard(d, ctx) {
   const head = deviceHead(d, ctx.isToday);
   const figs = h("div", { class: "figs" }, fig("Active", dur(d.active)));
+  if (d.sittings) {
+    // How many times someone sat down at it, and the longest of those, start to end.
+    const [a, b] = d.longest;
+    const longest = fig("Longest", dur(b - a));
+    longest.title = `${clock(a)}–${clock(b)}`;
+    figs.append(fig("Sittings", String(d.sittings)), longest);
+  }
   for (const [type, label] of Object.entries(AWAY)) {
     if (d.totals[type]) figs.append(fig(label, dur(d.totals[type]), `var(--${type})`));
   }
