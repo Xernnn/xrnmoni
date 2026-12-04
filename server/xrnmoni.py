@@ -981,9 +981,11 @@ def clean_rules(rules):
 
 
 def clean_targets(targets):
-    """The daily targets as they'll be kept, or ValueError: [{"category", "seconds"}], at most one
-    per category. A target is what was agreed with the child, drawn against the day's time in
-    that category; nothing is blocked when it is passed."""
+    """The daily targets as they'll be kept, or ValueError: [{"category", "seconds", "weekend"}], at
+    most one per category. A target is what was agreed with the child, drawn against the day's time
+    in that category; nothing is blocked when it is passed. "seconds" is for Monday to Friday and
+    "weekend" for Saturday and Sunday; a target without "weekend" (as the first ones were kept)
+    holds every day, and null is no target on those days."""
     if not isinstance(targets, list) or len(targets) > MAX_TARGETS:
         raise ValueError(f"targets must be a list of at most {MAX_TARGETS}")
     out, seen = [], set()
@@ -994,10 +996,11 @@ def clean_targets(targets):
         if cat.strip() in seen:
             raise ValueError("one target per category")
         seen.add(cat.strip())
-        seconds = t.get("seconds")
-        if type(seconds) is not int or not 0 <= seconds <= 86400:
-            raise ValueError("a target is 0 to 86400 seconds")
-        out.append({"category": cat.strip(), "seconds": seconds})
+        times = {k: t[k] for k in ("seconds", "weekend") if k in t}
+        if "seconds" not in times or set(times.values()) == {None} or any(
+                v is not None and (type(v) is not int or not 0 <= v <= 86400) for v in times.values()):
+            raise ValueError("a target is 0 to 86400 seconds, or null on the days it doesn't hold")
+        out.append({"category": cat.strip(), **times})
     return out
 
 

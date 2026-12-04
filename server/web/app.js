@@ -646,7 +646,7 @@ function list(title, rows, kind, ctx) {
 // Each target against the child's time in its category today: this device's part solid, the other
 // devices' lighter, the target a line; amber once past it.
 function targetBlock(d, ctx) {
-  const rows = targetRows(ctx.targets, d.categories, ctx.allCats);
+  const rows = targetRows(ctx.targets, d.categories, ctx.allCats, state.date);
   if (!rows.length) return null;
   return h("div", { class: "block" }, h("h3", { text: "Targets" }), rows.map((r) => {
     const p = barParts(r);
@@ -949,12 +949,16 @@ async function rulesView() {
 async function targetsCard() {
   const res = await api("api/targets");
   let etag = res.headers.get("ETag");
-  const rows = (await res.json()).targets.map((t) => ({ category: t.category, text: formatTarget(t.seconds) }));
+  const text = (s) => (s == null ? "" : formatTarget(s));
+  // Monday to Friday, and Saturday and Sunday: one kept before weekends had their own holds both.
+  const rows = (await res.json()).targets.map((t) => ({ category: t.category, school: text(t.seconds), weekend: text("weekend" in t ? t.weekend : t.seconds) }));
   const head = h("div", { class: "list" }, h("h3", { text: "Targets" }));
   const box = h("div", { class: "rules" });
+  const days = (cls) => h("div", { class: `rule target days${cls}` }, h("span"), h("span", { text: "Mon–Fri" }), h("span", { text: "Sat–Sun" }));
   if (!isOwner) {
-    box.replaceChildren(...(rows.length ? rows.map((t) => h("div", { class: "rule ro target" },
-      h("span", { class: "n", text: t.category, title: t.category }), h("span", { class: "c", text: t.text }))) : [h("div", { class: "none", text: "—" })]));
+    box.replaceChildren(...(rows.length ? [days(" ro"), ...rows.map((t) => h("div", { class: "rule ro target" },
+      h("span", { class: "n", text: t.category, title: t.category }), h("span", { class: "c", text: t.school || "—" }),
+      h("span", { class: "c", text: t.weekend || "—" })))] : [h("div", { class: "none", text: "—" })]));
     return h("section", { class: "card" }, head, box);
   }
   const msg = h("span", { class: "msg" });
@@ -963,17 +967,27 @@ async function targetsCard() {
     save.disabled = false;
     msg.textContent = "";
   };
-  const draw = () => box.replaceChildren(...rows.map((t, i) => h("div", { class: "rule target" },
+  const time = (t, key, label) => h("input", {
+    value: t[key], placeholder: "1h 30m", "aria-label": `${t.category || "Target"} ${label}`,
+    oninput: (e) => { t[key] = e.target.value; e.target.removeAttribute("aria-invalid"); dirty(); },
+  });
+  const draw = () => box.replaceChildren(...(rows.length ? [days("")] : []), ...rows.map((t, i) => h("div", { class: "rule target" },
     h("input", { value: t.category, placeholder: "Category", list: "cats", "aria-label": "Category", oninput: (e) => { t.category = e.target.value; dirty(); } }),
-    h("input", { value: t.text, placeholder: "1h 30m", "aria-label": "Target", oninput: (e) => { t.text = e.target.value; e.target.removeAttribute("aria-invalid"); dirty(); } }),
+    time(t, "school", "Mon–Fri"), time(t, "weekend", "Sat–Sun"),
     h("button", { class: "icon-btn", type: "button", "aria-label": "Remove", text: "×", onclick: () => { rows.splice(i, 1); dirty(); draw(); } }))));
   draw();
+  // Which field of a row is wrong: the category, a time that isn't one, or no time at all.
+  const wrong = (t) => {
+    const [a, b] = [parseDuration(t.school), parseDuration(t.weekend)];
+    if (!t.category.trim()) return 0;
+    if (Number.isNaN(a) || (a === null && b === null)) return 1;
+    return Number.isNaN(b) ? 2 : -1;
+  };
   save.addEventListener("click", async () => {
-    const kept = rows.filter((t) => t.category.trim() || t.text.trim());
-    const bad = kept.findIndex((t) => !t.category.trim() || !Number.isFinite(parseDuration(t.text)));
-    if (bad >= 0) {
-      const t = kept[bad];
-      box.children[rows.indexOf(t)].querySelectorAll("input")[t.category.trim() ? 1 : 0].setAttribute("aria-invalid", "true");
+    const kept = rows.filter((t) => t.category.trim() || t.school.trim() || t.weekend.trim());
+    const bad = kept.find((t) => wrong(t) >= 0);
+    if (bad) {
+      box.children[rows.indexOf(bad) + 1].querySelectorAll("input")[wrong(bad)].setAttribute("aria-invalid", "true");
       msg.textContent = "Check the times";
       return;
     }
@@ -982,7 +996,7 @@ async function targetsCard() {
       const put = await fetch("api/targets", {
         method: "PUT", credentials: "same-origin",
         headers: { ...CLIENT, "Content-Type": "application/json", "If-Match": etag || "*" },
-        body: JSON.stringify({ targets: kept.map((t) => ({ category: t.category.trim(), seconds: parseDuration(t.text) })) }),
+        body: JSON.stringify({ targets: kept.map((t) => ({ category: t.category.trim(), seconds: parseDuration(t.school), weekend: parseDuration(t.weekend) })) }),
       });
       if (put.status === 401) return showSignIn();
       if (put.status === 412) {
@@ -1001,7 +1015,7 @@ async function targetsCard() {
       save.disabled = false;
     }
   });
-  const add = h("button", { type: "button", text: "Add", onclick: () => { rows.push({ category: "", text: "" }); dirty(); draw(); } });
+  const add = h("button", { type: "button", text: "Add", onclick: () => { rows.push({ category: "", school: "", weekend: "" }); dirty(); draw(); } });
   return h("section", { class: "card" }, head, box, h("div", { class: "actions" }, add, save, msg));
 }
 

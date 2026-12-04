@@ -1855,6 +1855,19 @@ class TargetTest(HubTest):
         # Nothing at all is a target too: no games on a school day.
         self.assertEqual(200, self.put_targets([{"category": "Games", "seconds": 0}])[0])
 
+    def test_school_days_and_the_weekend_have_targets_of_their_own(self):
+        week = [{"category": "Games", "seconds": 1800, "weekend": 7200},
+                {"category": "School", "seconds": None, "weekend": 0},
+                {"category": "Video", "seconds": 5400, "weekend": None},
+                {"category": "Social", "seconds": 600}]  # as the first targets were kept: every day
+        self.assertEqual(200, self.put_targets(week)[0])
+        self.assertEqual(week, self.get("/api/targets")["targets"])
+        for bad in ({"category": "Games", "weekend": 60}, {"category": "Games", "seconds": None},
+                    {"category": "Games", "seconds": None, "weekend": None}, {"category": "Games", "seconds": 60, "weekend": 86401},
+                    {"category": "Games", "seconds": 60, "weekend": "1h"}):
+            self.assertEqual(400, self.put_targets([bad])[0], bad)
+        self.assertEqual(week, self.get("/api/targets")["targets"])
+
     def test_damaged_targets_are_never_answered_as_none(self):
         self.put_targets([{"category": "Games", "seconds": 3600}])
         path = os.path.join(self.data, "targets.json")

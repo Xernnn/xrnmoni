@@ -1,5 +1,6 @@
 // The daily targets per category, agreed with the child and drawn on the Day cards: no DOM here,
 // so node can test it (server/test_web.mjs). A target blocks nothing; past it, the bar turns amber.
+import { parseKey } from "./dates.js";
 
 // What the owner types for a target: "1h 30m", "1h30", "90m", "90" (minutes), "1:30" or "2h".
 // "" is no target (null); anything else, or more than a day, is NaN.
@@ -24,14 +25,27 @@ export function formatTarget(s) {
   return m ? `${h}h ${m}m` : `${h}h`;
 }
 
-// Each target's row for one device's card: [mine] is that device's categories ([name, seconds]),
-// [all] every device's for the same day, merged. The child's day counts against a target, so the
-// bar holds every device's time, with this device's part drawn solid.
-export function targetRows(targets, mine, all) {
+export function isWeekend(key) {
+  const day = parseKey(key).getDay();
+  return day === 0 || day === 6;
+}
+
+// A target's time on the day [key]: "seconds" Monday to Friday, "weekend" on Saturday and Sunday,
+// and "seconds" every day for a target kept before weekends had their own. null: none that day.
+export function targetOn(t, key) {
+  return isWeekend(key) && "weekend" in t ? t.weekend : t.seconds;
+}
+
+// Each target's row for one device's card on the day [key]: [mine] is that device's categories
+// ([name, seconds]), [all] every device's for the same day, merged. The child's day counts against
+// a target, so the bar holds every device's time, with this device's part drawn solid.
+export function targetRows(targets, mine, all, key) {
   const of = (rows, c) => (rows.find(([name]) => name === c) || [c, 0])[1];
-  return (targets || []).map((t) => {
+  return (targets || []).flatMap((t) => {
+    const target = targetOn(t, key);
+    if (target == null) return [];
     const total = of(all, t.category);
-    return { category: t.category, target: t.seconds, mine: of(mine, t.category), total, over: total > t.seconds };
+    return [{ category: t.category, target, mine: of(mine, t.category), total, over: total > target }];
   });
 }
 
