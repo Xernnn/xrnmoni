@@ -776,6 +776,45 @@ class SessionTest(HubTest):
         made_there = other.make_session("alex")
         self.assertEqual(200, self.read_with(f"xrnmoni_session={made_there}")[0])
 
+    def test_signing_everyone_out_ends_every_cookie_but_the_owners_new_one(self):
+        # After a lost phone, or a backup that held session.key: every sign-in, the owner's and the
+        # monitors', ends at once, from People.
+        import bcrypt
+
+        with open(self.users, "a") as f:
+            f.write("gran:" + bcrypt.hashpw(b"grandma-pass-1", bcrypt.gensalt(4)).decode() + "\n")
+        self.app.monitors.add("gran")
+        _, mine, _ = self.sign_in()
+        _, lost_phone, _ = self.sign_in()
+        _, grans, _ = self.sign_in("gran", "grandma-pass-1")
+        with open(os.path.join(self.data, "session.key"), "rb") as f:
+            old_key = f.read()
+        for cookie in (mine, lost_phone, grans):
+            self.assertEqual(200, self.read_with(cookie)[0])
+        # A monitor can't; nor can a page on another site.
+        status, _, _ = self.call("DELETE", "/api/sessions", auth=None, headers={"Cookie": grans, "X-Xrn-Client": "xrnmoni"})
+        self.assertEqual(403, status)
+        status, _, _ = self.call("DELETE", "/api/sessions", auth=None,
+                                 headers={"Cookie": mine, "X-Xrn-Client": "xrnmoni", "Origin": "https://elsewhere.example"})
+        self.assertEqual(403, status)
+        self.assertEqual(200, self.read_with(lost_phone)[0])
+        status, body, h = self.call("DELETE", "/api/sessions", auth=None, headers={"Cookie": mine, "X-Xrn-Client": "xrnmoni"})
+        self.assertEqual((200, {"ok": True}), (status, json.loads(body)))
+        for cookie in (mine, lost_phone, grans):
+            self.assertEqual(401, self.read_with(cookie)[0])
+        fresh = h["Set-Cookie"].split(";")[0]
+        self.assertEqual(200, self.read_with(fresh)[0])  # the page that asked stays signed in
+        with open(os.path.join(self.data, "session.key"), "rb") as f:
+            new_key = f.read()
+        self.assertEqual(32, len(new_key))
+        self.assertNotEqual(old_key, new_key)
+        if os.name == "posix":
+            self.assertEqual(0o600, os.stat(os.path.join(self.data, "session.key")).st_mode & 0o777)
+        # The new key is the one a restart reads; passwords still sign in.
+        self.assertEqual("alex", srv.Login(self.users).check_session(fresh))
+        self.assertEqual(200, self.sign_in("gran", "grandma-pass-1")[0])
+        self.assertEqual(200, self.call("GET", "/api/devices")[0])
+
     def test_its_cookie_has_a_name_of_its_own(self):
         # The other xrn services on the same address keep their sign-in in xrn_session at Path=/.
         # Signed with xrnmoni's own key under that name, signing in here signed the browser out of
@@ -962,6 +1001,14 @@ class SharedUsersMonitorsTest(HubTest):
         self.assertFalse(self.get("/api/viewers")["manageable"])
         self.assertEqual(409, self.call("POST", "/api/viewers", {"name": "gran", "password": "longenough"})[0])
         self.assertEqual(409, self.call("DELETE", "/api/viewers/gran")[0])
+
+    def test_the_web_cant_sign_out_the_other_services(self):
+        # Their key is shared and kept in their memory: a new one here would sign this hub out of step.
+        with open(os.path.join(os.path.dirname(self.users), "session.key"), "rb") as f:
+            key = f.read()
+        self.assertEqual(409, self.call("DELETE", "/api/sessions")[0])
+        with open(os.path.join(os.path.dirname(self.users), "session.key"), "rb") as f:
+            self.assertEqual(key, f.read())
 
     def test_people_lists_only_who_watches_from_a_shared_file(self):
         # The other services' accounts in a shared file were each listed as a monitor of this
