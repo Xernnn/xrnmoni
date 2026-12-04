@@ -1459,6 +1459,38 @@ class GapTest(HubTest):
     def device(self, name="laptop"):
         return {d["device"]: d for d in self.get("/api/devices")["devices"]}[name]
 
+    def coverage(self, days=2, start=T0):
+        bounds = ",".join(str(start + i * 86400) for i in range(days + 1))
+        return {d["device"]: d["days"] for d in self.get(f"/api/coverage?bounds={bounds}")["devices"]}
+
+    def test_coverage_says_how_much_of_each_day_was_recorded(self):
+        # Day one: an hour of the game, then the agent stopped for half an hour, then a gap of 20
+        # minutes nobody explains, then an hour locked and shut down. Day two: off all day.
+        self.post([ev("app", T0, T0 + 3600, app="game.exe"), ev("idle", T0 + 3000, T0 + 3600),
+                   ev("stopped", T0 + 3600, T0 + 5400, app="agent", title="paused"),
+                   ev("app", T0 + 6600, T0 + 7200, app="game.exe"), ev("locked", T0 + 7200, T0 + 10800),
+                   ev("shutdown", T0 + 10800)])
+        self.post([ev("app", T0, T0 + 600, app="chrome.exe")], token=self.pc_token, os_name="windows")
+        laptop = self.coverage()["laptop"]
+        self.assertEqual([{"length": 86400, "recorded": 3600 + 600 + 3600, "stopped": 1800, "nodata": 1200},
+                          {"length": 86400, "recorded": 0, "stopped": 0, "nodata": 0}], laptop)
+        self.assertEqual(600, self.coverage()["pc"][0]["recorded"])
+        self.assertEqual(["pc"], [d["device"] for d in self.get(f"/api/coverage?bounds={T0},{T0 + 86400}&device=pc")["devices"]])
+        # A day still going counts only up to now.
+        now = time.time()
+        today = self.coverage(1, now - 3600)["laptop"][0]
+        self.assertAlmostEqual(3600, today["length"], delta=5)
+        for bad in ("", "1", f"{T0},{T0}", ",".join(str(T0 + i) for i in range(srv.MAX_DAYS + 2))):
+            self.assertEqual(400, self.call("GET", f"/api/coverage?bounds={bad}")[0], bad)
+        self.assertEqual(401, self.call("GET", f"/api/coverage?bounds={T0},{T0 + 1}", auth=None)[0])
+
+    def test_coverage_matches_the_day_view(self):
+        self.post([ev("app", T0, T0 + 600, app="code"), ev("app", T0 + 1800, T0 + 2400, app="code"),
+                   ev("web", T0 + 1800, T0 + 2000, domain="docs.example"), ev("shutdown", T0 + 2400)])
+        day = self.day()
+        cover = self.coverage(1)["laptop"][0]
+        self.assertEqual((day["nodata"], 1200), (cover["nodata"], cover["recorded"]))
+
     def test_a_stopped_stretch_is_not_recording_and_never_erases_activity(self):
         self.post([ev("app", T0, T0 + 600, app="code"), ev("stopped", T0 + 300, T0 + 1800, app="agent", title="ended"),
                    ev("shutdown", T0 + 1800)])

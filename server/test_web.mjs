@@ -217,6 +217,25 @@ test("the starter rules add only what isn't there, after the owner's own", () =>
   assert.equal(starter.STARTER[0].category, "Games"); // the rules on the page are copies
 });
 
+// ---- the Devices page's 7-day strip (web/coverage.js) -------------------------------------------
+
+const coverage = await import(pathToFileURL(path.join(here, "web", "coverage.js")).href);
+
+test("a day's column is filled as far as it was recorded, and amber where it wasn't", () => {
+  const day = 86400;
+  assert.deepEqual(coverage.coverageCell({ length: day, recorded: 43200, stopped: 0, nodata: 0 }, day),
+    { recorded: 50, stopped: 0, nodata: 0, trouble: false });
+  assert.deepEqual(coverage.coverageCell({ length: day, recorded: 21600, stopped: 8640, nodata: 4320 }, day),
+    { recorded: 25, stopped: 10, nodata: 5, trouble: true });
+  // Today, half gone, is half a column at most; a day off is empty, not amber.
+  assert.deepEqual(coverage.coverageCell({ length: day / 2, recorded: day / 2, stopped: 0, nodata: 0 }, day).recorded, 50);
+  assert.deepEqual(coverage.coverageCell({ length: day, recorded: 0, stopped: 0, nodata: 0 }, day),
+    { recorded: 0, stopped: 0, nodata: 0, trouble: false });
+  // A daylight-saving day is 25 hours long, and nothing overflows its column.
+  assert.equal(coverage.coverageCell({ recorded: 90000 }, 90000).recorded, 100);
+  assert.equal(coverage.coverageCell({ recorded: 100000 }, 90000).recorded, 100);
+});
+
 // ---- the Get page (web/get.js), in a small stand-in for the browser's DOM -----------------------
 
 class FakeElement {
