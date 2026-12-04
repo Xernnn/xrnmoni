@@ -5,6 +5,7 @@
 import { dayBounds, hourMarks, parseKey, shiftKey, spanKeys, today, weekBounds, weekDays } from "./dates.js";
 import { ONLINE_S, clockJump, nowState, online as heard, problems } from "./live.js";
 import { role } from "./people.js";
+import { barParts, formatTarget, parseDuration, targetRows } from "./targets.js";
 
 const CLIENT = { "X-Xrn-Client": "xrnmoni" };
 const AWAY = { idle: "Idle", locked: "Locked", sleep: "Asleep" };
@@ -211,6 +212,16 @@ async function loadDevices() {
   skew = doc.now - Date.now() / 1000;
   if (!seq) seq = doc.seq;
   return devices;
+}
+
+// The daily targets. A hub that can't read them still shows the day, without them.
+async function loadTargets() {
+  try {
+    return (await getJSON("api/targets")).targets;
+  } catch (e) {
+    if (e instanceof Unauthorized) throw e;
+    return [];
+  }
 }
 
 // ---- where we are ------------------------------------------------------------------------------
@@ -442,7 +453,9 @@ function topNames(lists) {
 
 async function dayView() {
   const [since, until] = dayBounds(state.date);
-  const [day] = await Promise.all([getJSON(`api/day?since=${since}&until=${until}${deviceParam()}`), loadDevices()]);
+  const [day, targets] = await Promise.all([getJSON(`api/day?since=${since}&until=${until}${deviceParam()}`), loadTargets(), loadDevices()]);
+  // A target is for the child's day on every device, so one device's card still needs the others'.
+  const every = targets.length && state.device ? (await getJSON(`api/day?since=${since}&until=${until}&timeline=0`)).devices : day.devices;
   const shown = day.devices.filter((d) => d.active || d.segments.length || (d.gaps && d.gaps.length));
   const isToday = state.date === today();
   const quiet = isToday ? day.devices.filter((d) => !shown.includes(d)).map((d) => quietCard(d)) : [];
@@ -452,6 +465,8 @@ async function dayView() {
     isToday,
     apps: colours("app", topNames(shown.map((d) => d.apps))),
     cats: colours("cat", topNames(shown.map((d) => d.categories))),
+    targets,
+    allCats: merge(every.map((d) => d.categories)),
   };
   const total = shown.reduce((a, d) => a + d.active, 0);
   const hero = h("section", { class: "hero" },
@@ -501,7 +516,7 @@ function deviceCard(d, ctx) {
   const jump = clockJump(d.marks);
   if (jump) figs.append(fig("Clock", jump, "var(--warn)"));
   const scope = { ...ctx, device: d.device };
-  return h("section", { class: "card" }, head, figs, timeline(d, scope),
+  return h("section", { class: "card" }, head, figs, timeline(d, scope), targetBlock(d, scope),
     h("div", { class: "cols" },
       list("Apps", d.apps, "app", scope),
       list("Sites", d.sites, "site", scope)),
@@ -626,6 +641,30 @@ function list(title, rows, kind, ctx) {
     box.append(more);
   }
   return box;
+}
+
+// Each target against the child's time in its category today: this device's part solid, the other
+// devices' lighter, the target a line; amber once past it.
+function targetBlock(d, ctx) {
+  const rows = targetRows(ctx.targets, d.categories, ctx.allCats);
+  if (!rows.length) return null;
+  return h("div", { class: "block" }, h("h3", { text: "Targets" }), rows.map((r) => {
+    const p = barParts(r);
+    const colour = r.over ? "var(--warn)" : ctx.cats.get(r.category) || "var(--other)";
+    const mine = h("div", { class: "mine" });
+    mine.style.width = `${p.mine}%`;
+    const rest = h("div", { class: "rest" });
+    rest.style.left = `${p.mine}%`;
+    rest.style.width = `${p.total - p.mine}%`;
+    mine.style.background = rest.style.background = colour;
+    const line = h("div", { class: "line" });
+    line.style.left = `${p.line}%`;
+    return h("button", {
+      class: `row target${r.over ? " over" : ""}`, type: "button",
+      onclick: () => openDetail("category", r.category, ctx.device, [ctx.since, ctx.until]),
+    }, swatch(colour), h("span", { class: "n", text: r.category }), h("div", { class: "tb" }, mine, rest, line),
+    h("span", { class: "d", text: `${r.total ? dur(r.total) : "0m"} / ${formatTarget(r.target)}` }));
+  }));
 }
 
 function categoryBlock(cats, ctx) {
@@ -896,6 +935,7 @@ async function rulesView() {
   const apps = uncategorised("app", merge(recent.devices.map((d) => d.apps)));
   const sites = uncategorised("site", merge(recent.devices.map((d) => d.sites)));
   return [
+    await targetsCard(),
     h("section", { class: "card" }, h("div", { class: "list" }, h("h3", { text: "Rules" })), box, datalist,
       isOwner ? h("div", { class: "actions" }, add, save, msg) : null),
     apps.length || sites.length ? h("section", { class: "card" },
@@ -903,6 +943,66 @@ async function rulesView() {
         h("div", { class: "list" }, h("h3", { text: "Apps without one · 7 days" }), apps.length ? apps : h("div", { class: "none", text: "—" })),
         h("div", { class: "list" }, h("h3", { text: "Sites without one · 7 days" }), sites.length ? sites : h("div", { class: "none", text: "—" })))) : null,
   ];
+}
+
+// The daily targets per category, below the rules: the owner sets them, a monitor sees them.
+async function targetsCard() {
+  const res = await api("api/targets");
+  let etag = res.headers.get("ETag");
+  const rows = (await res.json()).targets.map((t) => ({ category: t.category, text: formatTarget(t.seconds) }));
+  const head = h("div", { class: "list" }, h("h3", { text: "Targets" }));
+  const box = h("div", { class: "rules" });
+  if (!isOwner) {
+    box.replaceChildren(...(rows.length ? rows.map((t) => h("div", { class: "rule ro target" },
+      h("span", { class: "n", text: t.category, title: t.category }), h("span", { class: "c", text: t.text }))) : [h("div", { class: "none", text: "—" })]));
+    return h("section", { class: "card" }, head, box);
+  }
+  const msg = h("span", { class: "msg" });
+  const save = h("button", { class: "primary", type: "button", text: "Save", disabled: true });
+  const dirty = () => {
+    save.disabled = false;
+    msg.textContent = "";
+  };
+  const draw = () => box.replaceChildren(...rows.map((t, i) => h("div", { class: "rule target" },
+    h("input", { value: t.category, placeholder: "Category", list: "cats", "aria-label": "Category", oninput: (e) => { t.category = e.target.value; dirty(); } }),
+    h("input", { value: t.text, placeholder: "1h 30m", "aria-label": "Target", oninput: (e) => { t.text = e.target.value; e.target.removeAttribute("aria-invalid"); dirty(); } }),
+    h("button", { class: "icon-btn", type: "button", "aria-label": "Remove", text: "×", onclick: () => { rows.splice(i, 1); dirty(); draw(); } }))));
+  draw();
+  save.addEventListener("click", async () => {
+    const kept = rows.filter((t) => t.category.trim() || t.text.trim());
+    const bad = kept.findIndex((t) => !t.category.trim() || !Number.isFinite(parseDuration(t.text)));
+    if (bad >= 0) {
+      const t = kept[bad];
+      box.children[rows.indexOf(t)].querySelectorAll("input")[t.category.trim() ? 1 : 0].setAttribute("aria-invalid", "true");
+      msg.textContent = "Check the times";
+      return;
+    }
+    save.disabled = true;
+    try {
+      const put = await fetch("api/targets", {
+        method: "PUT", credentials: "same-origin",
+        headers: { ...CLIENT, "Content-Type": "application/json", "If-Match": etag || "*" },
+        body: JSON.stringify({ targets: kept.map((t) => ({ category: t.category.trim(), seconds: parseDuration(t.text) })) }),
+      });
+      if (put.status === 401) return showSignIn();
+      if (put.status === 412) {
+        notice = "Changed elsewhere";
+        return render();
+      }
+      if (!put.ok) {
+        msg.textContent = (await put.text()) || `Error ${put.status}`;
+        save.disabled = false;
+        return;
+      }
+      etag = put.headers.get("ETag");
+      msg.textContent = "Saved";
+    } catch {
+      msg.textContent = "Server unreachable";
+      save.disabled = false;
+    }
+  });
+  const add = h("button", { type: "button", text: "Add", onclick: () => { rows.push({ category: "", text: "" }); dirty(); draw(); } });
+  return h("section", { class: "card" }, head, box, h("div", { class: "actions" }, add, save, msg));
 }
 
 // ---- devices: a token for each, made here so a new device needs no ssh ---------------------------

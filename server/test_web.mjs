@@ -126,6 +126,41 @@ test("People says no access for a name in the users file that isn't a monitor", 
   assert.equal(people.role({ name: "guest", owner: false, added: null, watches: false }), "no access");
 });
 
+// ---- the daily targets on the Day cards and the Rules page (web/targets.js) ----------------------
+
+const targets = await import(pathToFileURL(path.join(here, "web", "targets.js")).href);
+
+test("a target is typed as a parent would write it", () => {
+  const cases = { "1h 30m": 5400, "1h30": 5400, "1H 30M": 5400, "90m": 5400, "90": 5400, "90 min": 5400, "1:30": 5400,
+    "2h": 7200, "0": 0, "0m": 0, "24h": 86400, "": null, "  ": null };
+  for (const [text, want] of Object.entries(cases)) assert.equal(targets.parseDuration(text), want, text);
+  for (const bad of ["h", "m", "1.5h", "25h", "1h 30m 10s", "-1h", "abc", "1:75", "24:01"]) {
+    assert.ok(Number.isNaN(targets.parseDuration(bad)), bad);
+  }
+  assert.deepEqual([5400, 7200, 2700, 0].map(targets.formatTarget), ["1h 30m", "2h", "45m", "0m"]);
+  // What is shown is read back as the same target.
+  for (const s of [0, 60, 3600, 5400, 86400]) assert.equal(targets.parseDuration(targets.formatTarget(s)), s);
+});
+
+test("a device's card draws the child's whole day against each target, its own part solid", () => {
+  const set = [{ category: "Games", seconds: 3600 }, { category: "Video", seconds: 5400 }, { category: "Reading", seconds: 0 }];
+  // The laptop played 40 minutes, the phone 30: 1h 10m of games against an hour.
+  const rows = targets.targetRows(set, [["Games", 2400], ["Video", 600]], [["Games", 4200], ["Video", 600], ["", 900]]);
+  assert.deepEqual(rows, [
+    { category: "Games", target: 3600, mine: 2400, total: 4200, over: true },
+    { category: "Video", target: 5400, mine: 600, total: 600, over: false },
+    { category: "Reading", target: 0, mine: 0, total: 0, over: false },
+  ]);
+  // Past the target the bar is as long as the time, and the target's line moves in.
+  const games = targets.barParts(rows[0]);
+  assert.equal(Math.round(games.line), 86);
+  assert.equal(games.total, 100);
+  assert.equal(Math.round(games.mine), 57);
+  assert.deepEqual(targets.barParts(rows[1]), { mine: (100 * 600) / 5400, total: (100 * 600) / 5400, line: 100 });
+  assert.deepEqual(targets.barParts(rows[2]), { mine: 0, total: 0, line: 0 });
+  assert.deepEqual(targets.targetRows([], [["Games", 60]], [["Games", 60]]), []);
+});
+
 // ---- the Get page (web/get.js), in a small stand-in for the browser's DOM -----------------------
 
 class FakeElement {

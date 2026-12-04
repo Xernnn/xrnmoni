@@ -26,6 +26,8 @@ may not strip that prefix. Standard library only, plus `bcrypt` to read the user
     GET    /api/summary?device=&since=&until=  totals in the shape the first dashboard read
     GET    /api/categories            the category rules; ETag: "<version>"
     PUT    /api/categories            replaces them; needs If-Match: "<version>" (or "*")
+    GET    /api/targets               the daily targets per category; ETag: "<version>"
+    PUT    /api/targets               replaces them (the owner only), as the rules are
     GET    /api/changes?seq=&wait=    {"seq"}, as soon as it isn't [seq] or [wait] seconds pass
     GET    /api/tokens                the device tokens (the owner only): id, device, made, last post
     POST   /api/tokens                {"device"}: a new device token, answered once and never again
@@ -50,7 +52,7 @@ monitor watches but manages nothing. Device tokens only post events.
     python3 xrnmoni.py user add|remove|list [NAME] --data DIR [--users FILE]
     python3 xrnmoni.py token add DEVICE|list|revoke ID --data DIR
 
-DIR holds the database, the device tokens, the category rules, the downloads/ folder the Get page
+DIR holds the database, the device tokens, the category rules and targets, the downloads/ folder the Get page
 lists (the agents' installers, put there by hand) and, by default, the users file.
 """
 import argparse
@@ -155,6 +157,7 @@ DOWNLOAD_KINDS = (("Windows", lambda n: "windows" in n and n.endswith((".zip", "
                   ("Firefox", lambda n: n.endswith(".xpi")))
 LINK_S = 3600  # how long a download link from /api/downloads works
 MAX_RULES = 500
+MAX_TARGETS = 100
 CATEGORY = re.compile(r"[^\x00-\x1f\x7f]{1,40}")
 PATTERN = re.compile(r"[^\x00-\x1f\x7f]{1,200}")
 TZ_NAME = re.compile(r"[A-Za-z0-9_+-]{1,32}(?:/[A-Za-z0-9_+-]{1,32}){0,2}")
@@ -955,7 +958,9 @@ class Day:
 # ---- categories ---------------------------------------------------------------------------------
 
 class Unreadable(Exception):
-    pass
+    def __init__(self, path, why):
+        super().__init__(f"{path} can't be read: {why}")
+        self.name = os.path.basename(path)
 
 
 def clean_rules(rules):
@@ -975,39 +980,68 @@ def clean_rules(rules):
     return out
 
 
-class Categories:
-    """The rules that put apps and sites into categories, in categories.json: {"version", "rules"}.
-    The first that matches wins. A pattern matches a name case-insensitively and may use * and ?;
-    a site pattern also matches its subdomains (youtube.com takes m.youtube.com)."""
+def clean_targets(targets):
+    """The daily targets as they'll be kept, or ValueError: [{"category", "seconds"}], at most one
+    per category. A target is what was agreed with the child, drawn against the day's time in
+    that category; nothing is blocked when it is passed."""
+    if not isinstance(targets, list) or len(targets) > MAX_TARGETS:
+        raise ValueError(f"targets must be a list of at most {MAX_TARGETS}")
+    out, seen = [], set()
+    for t in targets:
+        cat = t.get("category") if isinstance(t, dict) else None
+        if not isinstance(cat, str) or not CATEGORY.fullmatch(cat.strip()):
+            raise ValueError("each target needs a category of 1 to 40 characters")
+        if cat.strip() in seen:
+            raise ValueError("one target per category")
+        seen.add(cat.strip())
+        seconds = t.get("seconds")
+        if type(seconds) is not int or not 0 <= seconds <= 86400:
+            raise ValueError("a target is 0 to 86400 seconds")
+        out.append({"category": cat.strip(), "seconds": seconds})
+    return out
 
-    def __init__(self, path):
-        self.path = path
+
+class Kept:
+    """A list the owner edits from the dashboard, in a JSON file {"version", <key>: [...]}: each
+    save names the version it replaces, so two parents editing at once don't undo each other."""
+
+    def __init__(self, path, key, clean):
+        self.path, self.key, self.clean = path, key, clean
         self.lock = threading.Lock()
         self.seen = self.doc = None
 
     def read(self):
-        """{"version", "rules"}, read again when the file changes; Unreadable for a damaged file:
-        answered as empty, the dashboard would offer to save over the owner's rules with nothing."""
+        """{"version", <key>}, read again when the file changes; Unreadable for a damaged file:
+        answered as empty, the dashboard would offer to save over the owner's list with nothing."""
         stamp = file_stamp(self.path)
         with self.lock:
             if stamp == self.seen and self.doc is not None:
                 return self.doc
             if stamp is None:
-                doc = {"version": 0, "rules": []}
+                doc = {"version": 0, self.key: []}
             else:
                 try:
                     with open(self.path, encoding="utf-8") as f:
                         doc = json.load(f)
                     if not isinstance(doc, dict) or type(doc.get("version")) is not int:
-                        raise ValueError("not a rules file")
-                    doc = {"version": doc["version"], "rules": clean_rules(doc.get("rules"))}
+                        raise ValueError(f"not a {self.key} file")
+                    doc = {"version": doc["version"], self.key: self.clean(doc.get(self.key))}
                 except (OSError, ValueError, RecursionError) as e:
-                    raise Unreadable(f"{self.path} can't be read: {e}") from e
+                    raise Unreadable(self.path, e) from e
             self.seen, self.doc = stamp, doc
             return doc
 
-    def write(self, version, rules):
-        write_private(self.path, json.dumps({"version": version, "rules": rules}, ensure_ascii=False, indent=1))
+    def write(self, version, items):
+        write_private(self.path, json.dumps({"version": version, self.key: items}, ensure_ascii=False, indent=1))
+
+
+class Categories(Kept):
+    """The rules that put apps and sites into categories, in categories.json: {"version", "rules"}.
+    The first that matches wins. A pattern matches a name case-insensitively and may use * and ?;
+    a site pattern also matches its subdomains (youtube.com takes m.youtube.com)."""
+
+    def __init__(self, path):
+        super().__init__(path, "rules", clean_rules)
 
     def matcher(self):
         """category(kind, name): the category the rules give a name, or None. With rules that
@@ -1769,7 +1803,8 @@ class App:
             log("XRNMONI_TOKEN is short; device tokens (token add) are safer")
         self.tokens = Tokens(os.path.join(data, "tokens.json"), legacy_token)
         self.categories = Categories(os.path.join(data, "categories.json"))
-        self.categories_lock = threading.Lock()
+        self.targets = Kept(os.path.join(data, "targets.json"), "targets", clean_targets)
+        self.kept_lock = threading.Lock()
         self.downloads = Downloads(os.path.join(data, "downloads"))
         self.monitors = Monitors(os.path.join(data, "viewers.json"))
         self.changes = Changes()
@@ -2068,7 +2103,8 @@ class Handler(BaseHTTPRequestHandler):
         reads = {"/api/devices": self.get_devices, "/api/day": self.get_day, "/api/days": self.get_days,
                  "/api/detail": self.get_detail, "/api/activity": self.get_activity,
                  "/api/export": self.get_export, "/api/summary": self.get_summary,
-                 "/api/categories": self.get_categories, "/api/changes": self.get_changes}
+                 "/api/categories": self.get_categories, "/api/targets": self.get_targets,
+                 "/api/changes": self.get_changes}
         if path not in reads:
             return self.send(404, "not found")
         if not self.viewer():
@@ -2077,7 +2113,7 @@ class Handler(BaseHTTPRequestHandler):
             return reads[path](self.query())
         except Unreadable as e:
             log(str(e))
-            return self.send(503, "the category rules can't be read")
+            return self.send(503, f"{e.name} can't be read")
         except sqlite3.Error as e:
             log(f"database: {e}")
             return self.send(503, "the database can't be read")
@@ -2152,32 +2188,32 @@ class Handler(BaseHTTPRequestHandler):
                                "rejected": rejected, "device": device})
 
     def do_PUT(self):
-        if self.route() != "/api/categories":
+        kept = {"/api/categories": self.app.categories, "/api/targets": self.app.targets}.get(self.route())
+        if kept is None:
             return self.send(404, "not found")
-        if not self.owner():  # a monitor watches; the rules are the owner's
+        if not self.owner():  # a monitor watches; the rules and targets are the owner's
             return None
         doc = self.body()
         if doc is None:
             return None
         try:
-            rules = clean_rules(doc.get("rules") if isinstance(doc, dict) else None)
+            items = kept.clean(doc.get(kept.key) if isinstance(doc, dict) else None)
         except ValueError as e:
             return self.send(400, str(e))
         want = (self.headers.get("If-Match") or "").strip()
         if not want:
             return self.send(428, "If-Match required")
-        app = self.app
-        with app.categories_lock:
+        with self.app.kept_lock:
             try:
-                cur = app.categories.read()
+                cur = kept.read()
             except Unreadable as e:
                 log(str(e))
-                return self.send(503, "the category rules can't be read")
+                return self.send(503, f"{e.name} can't be read")
             if want != "*" and want.removeprefix("W/").strip('"') != str(cur["version"]):
                 return self.send(412, "changed since you read it", headers={"ETag": f'"{cur["version"]}"'})
             version = cur["version"] + 1
-            app.categories.write(version, rules)
-        return self.send_json({"version": version, "rules": rules}, {"ETag": f'"{version}"'})
+            kept.write(version, items)
+        return self.send_json({"version": version, kept.key: items}, {"ETag": f'"{version}"'})
 
     def post_token(self):
         """Makes a device token for a new device, for the owner: answered this once, kept only as a hash."""
@@ -2492,7 +2528,13 @@ class Handler(BaseHTTPRequestHandler):
         return None
 
     def get_categories(self, q):
-        doc = self.app.categories.read()
+        return self.send_kept(self.app.categories)
+
+    def get_targets(self, q):
+        return self.send_kept(self.app.targets)
+
+    def send_kept(self, kept):
+        doc = kept.read()
         etag = f'"{doc["version"]}"'
         if (self.headers.get("If-None-Match") or "").strip().removeprefix("W/") == etag:
             return self.send(304, headers={"ETag": etag})
