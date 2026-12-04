@@ -1813,6 +1813,63 @@ class CategoryTest(HubTest):
             self.assertEqual('{"version": 1, "rules": [{"ki', f.read())
 
 
+class TargetTest(HubTest):
+    """The daily targets per category the owner agrees with the child: kept as the rules are."""
+    viewers = ("guest",)
+
+    def put_targets(self, targets, match="*", auth=("alex", RIGHT)):
+        headers = {"If-Match": match} if match else {}
+        return self.call("PUT", "/api/targets", {"targets": targets}, headers, auth=auth)
+
+    def test_targets_need_the_version_they_replace(self):
+        status, body, headers = self.call("GET", "/api/targets")
+        self.assertEqual((200, {"version": 0, "targets": []}, '"0"'), (status, json.loads(body), headers["ETag"]))
+        games = [{"category": " Games ", "seconds": 3600}, {"category": "Video", "seconds": 5400}]
+        self.assertEqual(428, self.put_targets(games, None)[0])
+        status, body, headers = self.put_targets(games, '"0"')
+        self.assertEqual((200, '"1"'), (status, headers["ETag"]))
+        kept = [{"category": "Games", "seconds": 3600}, {"category": "Video", "seconds": 5400}]
+        self.assertEqual({"version": 1, "targets": kept}, json.loads(body))
+        self.assertEqual((412, '"1"'), (lambda r: (r[0], r[2]["ETag"]))(self.put_targets([], '"0"')))
+        self.assertEqual({"version": 1, "targets": kept}, self.get("/api/targets"))
+        self.assertEqual(304, self.call("GET", "/api/targets", headers={"If-None-Match": '"1"'})[0])
+        # The rules keep their own version.
+        self.assertEqual(0, self.get("/api/categories")["version"])
+
+    def test_a_monitor_sees_the_targets_but_only_the_owner_sets_them(self):
+        self.put_targets([{"category": "Games", "seconds": 3600}])
+        self.assertEqual(200, self.call("GET", "/api/targets", auth=("guest", GUEST))[0])
+        self.assertEqual(403, self.put_targets([], auth=("guest", GUEST))[0])
+        self.assertEqual(1, len(self.get("/api/targets")["targets"]))
+        self.assertEqual(401, self.call("GET", "/api/targets", auth=None)[0])
+
+    def test_bad_targets_are_refused(self):
+        for targets in ("x", [{"seconds": 60}], [{"category": "", "seconds": 60}], [{"category": "x" * 41, "seconds": 60}],
+                        [{"category": "Games"}], [{"category": "Games", "seconds": -1}],
+                        [{"category": "Games", "seconds": 86401}], [{"category": "Games", "seconds": 60.5}],
+                        [{"category": "Games", "seconds": True}], [{"category": "Games", "seconds": "60"}],
+                        [{"category": "Games", "seconds": 60}, {"category": "Games ", "seconds": 120}],
+                        [{"category": f"c{i}", "seconds": 60} for i in range(srv.MAX_TARGETS + 1)]):
+            self.assertEqual(400, self.put_targets(targets)[0], str(targets)[:60])
+        self.assertEqual({"version": 0, "targets": []}, self.get("/api/targets"))
+        # Nothing at all is a target too: no games on a school day.
+        self.assertEqual(200, self.put_targets([{"category": "Games", "seconds": 0}])[0])
+
+    def test_damaged_targets_are_never_answered_as_none(self):
+        self.put_targets([{"category": "Games", "seconds": 3600}])
+        path = os.path.join(self.data, "targets.json")
+        with open(path, "w") as f:
+            f.write('{"version": 1, "targets": [{"ca')
+        with unittest.mock.patch("sys.stderr", new_callable=io.StringIO) as log:
+            status, body, _ = self.call("GET", "/api/targets")
+            self.assertEqual((503, b"targets.json can't be read"), (status, body))
+            self.assertEqual(503, self.put_targets([])[0])
+            self.assertEqual(200, self.call("GET", "/api/categories")[0])
+        self.assertIn("can't be read", log.getvalue())
+        with open(path) as f:
+            self.assertEqual('{"version": 1, "targets": [{"ca', f.read())
+
+
 class ExportTest(HubTest):
     def test_the_range_comes_out_as_csv_in_the_viewers_zone(self):
         self.post([ev("app", T0, T0 + 60, app="code", title="=HYPERLINK(\"http://evil.example\")"),

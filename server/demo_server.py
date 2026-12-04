@@ -85,6 +85,9 @@ RULES = [
 ]
 
 
+TARGETS = [{"category": "Games", "seconds": 3600}, {"category": "Video", "seconds": 5400}]
+
+
 def laptop_plan(weekday, rng):
     """(start hour, end hour, what) for the laptop's day."""
     j = lambda: rng.uniform(-0.25, 0.25)  # noqa: E731
@@ -198,6 +201,7 @@ def fill(app, now):
                 "UPDATE devices SET last_seen = (SELECT MAX(ts_end) FROM events WHERE device=? AND type != 'status') WHERE device=?",
                 (device, device))
     app.categories.write(1, RULES)
+    app.targets.write(1, TARGETS)
 
 
 def keep_posting(port, token):
