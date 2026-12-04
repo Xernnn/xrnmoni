@@ -5,6 +5,7 @@
 import { dayBounds, hourMarks, parseKey, shiftKey, spanKeys, today, weekBounds, weekDays } from "./dates.js";
 import { ONLINE_S, clockJump, nowState, online as heard, problems } from "./live.js";
 import { role } from "./people.js";
+import { missingStarter } from "./starter.js";
 import { barParts, formatTarget, parseDuration, targetRows } from "./targets.js";
 
 const CLIENT = { "X-Xrn-Client": "xrnmoni" };
@@ -865,7 +866,12 @@ async function rulesView() {
     save.disabled = false;
     msg.textContent = "";
   };
+  const starter = h("button", {
+    type: "button", text: "Starter rules",
+    onclick: () => { rules.push(...missingStarter(rules)); dirty(); draw(); },
+  });
   const draw = () => {
+    starter.disabled = !missingStarter(rules).length;
     if (!isOwner) {
       // A monitor watches: the rules are shown, not offered for changing.
       box.replaceChildren(...(rules.length ? rules.map((r) => h("div", { class: "rule ro" },
@@ -937,7 +943,7 @@ async function rulesView() {
   return [
     await targetsCard(),
     h("section", { class: "card" }, h("div", { class: "list" }, h("h3", { text: "Rules" })), box, datalist,
-      isOwner ? h("div", { class: "actions" }, add, save, msg) : null),
+      isOwner ? h("div", { class: "actions" }, add, starter, save, msg) : null),
     apps.length || sites.length ? h("section", { class: "card" },
       h("div", { class: "cols" },
         h("div", { class: "list" }, h("h3", { text: "Apps without one · 7 days" }), apps.length ? apps : h("div", { class: "none", text: "—" })),
