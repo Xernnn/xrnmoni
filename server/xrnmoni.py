@@ -15,6 +15,8 @@ may not strip that prefix. Standard library only, plus `bcrypt` to read the user
                                            "rejected": [{"index", "id", "error"}], "device"}
     POST   /api/session               with Basic auth and X-Xrn-Client: sets the sign-in cookie
     DELETE /api/session               signs this browser out, and ends its cookie for good
+    DELETE /api/sessions              signs everyone out (the owner only): a new session key, and a
+                                      new cookie for the browser that asked
     GET    /api/devices               each device: when it was last heard from, what it's doing
     GET    /api/day?since=&until=     per device: the timeline, active time, apps, sites, categories
                                       (timeline=0: the figures without the timeline)
@@ -1478,7 +1480,8 @@ class Login:
     def __init__(self, users_path):
         self.users_path = users_path
         folder = os.path.dirname(os.path.abspath(users_path))
-        self.session_key = load_session_key(os.path.join(folder, "session.key"))
+        self.key_path = os.path.join(folder, "session.key")
+        self.session_key = load_session_key(self.key_path)
         self.signed_out = SignedOut(os.path.join(folder, SIGNED_OUT))
         self.cache = {}  # sha256(user:secret) -> (user, expires, users-file mtime)
         self.fail_lock = threading.Lock()
@@ -1623,6 +1626,20 @@ class Login:
         except OSError as e:
             log(f"sign-out not kept: {e}")
         return user
+
+    def rotate_key(self):
+        """Signs everyone out: a new session key, so every cookie signed with the old one is
+        refused from now on (after a lost phone, or a backup that held the key). Passwords and
+        device tokens are untouched. Written whole, as a new file that takes the old one's place."""
+        key = os.urandom(32)
+        tmp = f"{self.key_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(key)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.key_path)
+        self.session_key = key
 
     def recent_failures(self, addr, now):
         """This address's wrong logins within FAIL_WINDOW_S. Under fail_lock."""
@@ -2320,6 +2337,28 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(404, "no such monitor")
         return self.send_json({"ok": True})
 
+    def end_sessions(self):
+        """Signs every browser out, for the owner, by a new session key; the owner's own browser
+        gets a cookie made with it, so the page that asked stays signed in. Only when this hub has
+        its own users file: a shared file's key signs the other services' cookies too, and they keep
+        it in memory."""
+        user = self.owner()
+        if not user:
+            return None
+        if not self.app.owns_users:
+            return self.send(409, "this dashboard shares its sign-in with other services; delete "
+                                  "session.key beside the users file and restart them all")
+        try:
+            self.app.login.rotate_key()
+        except OSError as e:
+            log(f"session key: {e}")
+            return self.send(503, "the session key can't be written")
+        log(f"every sign-in ended by {user}")
+        headers = {}
+        if self.headers.get("X-Xrn-Client"):
+            headers["Set-Cookie"] = session_cookie(self.app.login.make_session(user), SESSION_S, self.secure_cookie())
+        return self.send_json({"ok": True}, headers)
+
     def delete_device(self, name):
         """Removes a device for good, for the owner only: its tokens are revoked, and everything it
         sent is deleted. The parents try xrnmoni on their own devices first and remove those before
@@ -2356,6 +2395,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.delete_viewer(path[len("/api/viewers/"):])
         if path.startswith("/api/devices/"):
             return self.delete_device(unquote(path[len("/api/devices/"):]))
+        if path == "/api/sessions":
+            return self.end_sessions()
         if path != "/api/session":
             return self.send(404, "not found")
         # Emptying the browser's cookie alone left any copy of it signing in for its full 30 days.

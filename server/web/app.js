@@ -1217,7 +1217,25 @@ async function peopleView() {
   };
   box.replaceChildren(...people.map(row));
 
-  const cards = [h("section", { class: "card" }, h("div", { class: "list" }, h("h3", { text: "People" })), box)];
+  // A new session key: every browser signed in is signed out (a lost phone), this one gets a new cookie.
+  const everywhere = h("button", { type: "button", text: "Sign out everywhere" });
+  everywhere.addEventListener("click", async () => {
+    if (everywhere.textContent !== "Sign out everywhere?") {
+      everywhere.textContent = "Sign out everywhere?"; // a second click to be sure
+      return;
+    }
+    everywhere.disabled = true;
+    const del = await fetch("api/sessions", { method: "DELETE", credentials: "same-origin", headers: CLIENT }).catch(() => null);
+    if (del && del.status === 401) return showSignIn();
+    if (!del || !del.ok) {
+      everywhere.disabled = false;
+      everywhere.textContent = del ? `Error ${del.status}` : "Server unreachable";
+      return;
+    }
+    everywhere.textContent = "Signed out everywhere";
+  });
+  const cards = [h("section", { class: "card" }, h("div", { class: "list" }, h("h3", { text: "People" })), box,
+    manageable ? h("div", { class: "actions" }, everywhere) : null)];
 
   if (manageable) {
     const name = h("input", { placeholder: "Name", "aria-label": "Monitor name", maxlength: "64", autocomplete: "off", required: true });
