@@ -19,6 +19,7 @@ may not strip that prefix. Standard library only, plus `bcrypt` to read the user
     GET    /api/day?since=&until=     per device: the timeline, active time, apps, sites, categories
                                       (timeline=0: the figures without the timeline)
     GET    /api/days?bounds=t0,t1,..  per day (t0-t1, t1-t2, ...) and device: active time, categories
+    GET    /api/coverage?bounds=t0,t1,..  per device and day: how much was recorded, not recorded, no data
     GET    /api/detail?since=&until=&app=|site=|category=
                                       the window titles or pages behind one row, with time
     GET    /api/activity?since=&until=  the events themselves, newest first
@@ -711,6 +712,16 @@ def unerased(aways, active):
                 i += 1
         out.extend((x, y, kind) for x, y in (without(start, end, cuts) if cuts else [(start, end)]))
     return out
+
+
+def spanned(intervals):
+    """How long the (start, end, ...) [intervals] cover together, each moment once."""
+    total, reach = 0.0, -math.inf
+    for start, end, *_ in sorted(intervals):
+        if end > reach:
+            total += end - max(start, reach)
+            reach = end
+    return total
 
 
 def add(table, key, seconds):
@@ -1866,6 +1877,22 @@ class App:
             return None
         return {"since": d["last_seen"]}
 
+    def day_of(self, d, since, until, category, now):
+        """The Day of device [d] (from Store.devices) between [since] and [until], and its No data
+        stretches."""
+        day = Day(self.store.rows(d["device"], since, until), since, until, category)
+        if until > now:
+            # Today: the time since its last event is missing only once the device has gone
+            # silent; till then its next post is on its way.
+            end = now if self.silence(d, now) else max((c[1] for c in day.covered), default=since)
+        else:
+            end = until
+        android = (d.get("os") or "").lower() == "android"
+        blind = blind_since(self.store.statuses(d["device"])) if android else None
+        gaps = day.no_data(end, self.store.before(d["device"], since, skip=after_word(android)),
+                           android=android, blind=blind, later=self.store.arrived_after(d["device"], until))
+        return day, gaps
+
     def now_doing(self, device):
         """What [device] last said it was doing: its event that reached furthest, and the page that
         was in front during it. None reaches further than ARRIVED_S past when it came."""
@@ -2104,6 +2131,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/viewers":
             return self.get_viewers() if self.owner() else None
         reads = {"/api/devices": self.get_devices, "/api/day": self.get_day, "/api/days": self.get_days,
+                 "/api/coverage": self.get_coverage,
                  "/api/detail": self.get_detail, "/api/activity": self.get_activity,
                  "/api/export": self.get_export, "/api/summary": self.get_summary,
                  "/api/categories": self.get_categories, "/api/targets": self.get_targets,
@@ -2356,32 +2384,36 @@ class Handler(BaseHTTPRequestHandler):
         for d in self.app.store.devices():
             if q.get("device") is not None and d["device"] != q["device"]:
                 continue
-            day = Day(self.app.store.rows(d["device"], since, until), since, until, category)
+            day, gaps = self.app.day_of(d, since, until, category, now)
             doc = day.answer(timeline)
-            if until > now:
-                # Today: the time since its last event is missing only once the device has gone
-                # silent; till then its next post is on its way.
-                end = now if self.app.silence(d, now) else max((c[1] for c in day.covered), default=since)
-            else:
-                end = until
-            android = (d.get("os") or "").lower() == "android"
-            blind = blind_since(self.app.store.statuses(d["device"])) if android else None
-            gaps = day.no_data(end, self.app.store.before(d["device"], since, skip=after_word(android)),
-                               android=android, blind=blind, later=self.app.store.arrived_after(d["device"], until))
             doc["nodata"] = round(sum(b - a for a, b in gaps), 1)
             if timeline:
                 doc["gaps"] = gaps
             out.append({"device": d["device"], "os": d["os"], **doc})
         return self.send_json({"since": since, "until": until, "devices": out})
 
+    def get_coverage(self, q):
+        """How much of each day (bounds, as /api/days) each device recorded: `length` (up to now),
+        `recorded`, `stopped` (Not recording) and `nodata` (No data), in seconds. The rest of a day
+        was the device off, asleep before it said so, or before its first event: nothing missing."""
+        bounds = day_bounds(q)
+        now = time.time()
+        out = []
+        for d in self.app.store.devices():
+            if q.get("device") is not None and d["device"] != q["device"]:
+                continue
+            days = []
+            for since, until in zip(bounds, bounds[1:]):
+                day, gaps = self.app.day_of(d, since, until, lambda kind, name: None, now)
+                stopped = day.totals.get(STOPPED, 0.0)
+                days.append({"length": round(max(0.0, min(until, now) - since), 1),
+                             "recorded": round(spanned(day.covered) - stopped, 1), "stopped": round(stopped, 1),
+                             "nodata": round(sum(b - a for a, b in gaps), 1)})
+            out.append({"device": d["device"], "os": d["os"], "days": days})
+        return self.send_json({"bounds": bounds, "devices": out})
+
     def get_days(self, q):
-        try:
-            bounds = [float(b) for b in q.get("bounds", "").split(",")]
-        except ValueError:
-            raise BadQuery("bounds must be numbers") from None
-        if not 2 <= len(bounds) <= MAX_DAYS + 1 or any(not math.isfinite(b) for b in bounds) \
-                or any(b >= c for b, c in zip(bounds, bounds[1:])) or bounds[-1] - bounds[0] > MAX_RANGE_S:
-            raise BadQuery(f"bounds must be 2 to {MAX_DAYS + 1} rising times, at most 62 days apart")
+        bounds = day_bounds(q)
         category = self.app.categories.matcher()
         days = [{"since": b, "until": c, "devices": {}} for b, c in zip(bounds, bounds[1:])]
         for name in self.app.device_names(q.get("device")):
@@ -2590,6 +2622,18 @@ class Handler(BaseHTTPRequestHandler):
 
 class BadQuery(ValueError):
     pass
+
+
+def day_bounds(q):
+    """bounds=t0,t1,...: the days [t0, t1), [t1, t2), ..., at most MAX_DAYS of them."""
+    try:
+        bounds = [float(b) for b in q.get("bounds", "").split(",")]
+    except ValueError:
+        raise BadQuery("bounds must be numbers") from None
+    if not 2 <= len(bounds) <= MAX_DAYS + 1 or any(not math.isfinite(b) for b in bounds) \
+            or any(b >= c for b, c in zip(bounds, bounds[1:])) or bounds[-1] - bounds[0] > MAX_RANGE_S:
+        raise BadQuery(f"bounds must be 2 to {MAX_DAYS + 1} rising times, at most 62 days apart")
+    return bounds
 
 
 def time_range(q, limit):

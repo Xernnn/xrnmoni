@@ -2,6 +2,7 @@
 //
 // Everything shown comes from agents, and window and page titles are chosen by whatever app or
 // website was open, so text only ever goes in through textContent, never as HTML.
+import { coverageCell } from "./coverage.js";
 import { dayBounds, hourMarks, parseKey, shiftKey, spanKeys, today, weekBounds, weekDays } from "./dates.js";
 import { ONLINE_S, clockJump, nowState, online as heard, problems } from "./live.js";
 import { role } from "./people.js";
@@ -1037,6 +1038,13 @@ async function devicesView() {
   if (!res.ok) throw new Error(String(res.status));
   const { tokens } = await res.json();
   await loadDevices().catch(() => null);
+  // The last seven days, today at the right, for each device's strip. Without it, no strips.
+  const week = Array.from({ length: 7 }, (_, i) => shiftKey(today(), i - 6));
+  const bounds = [...week.map((k) => dayBounds(k)[0]), dayBounds(today())[1]];
+  const cover = await getJSON(`api/coverage?bounds=${bounds.join(",")}`).then((doc) => doc.devices, (e) => {
+    if (e instanceof Unauthorized) throw e;
+    return [];
+  });
 
   const box = h("div", { class: "tokens" });
   // A button that asks again before it acts: [ask] on the first click, then DELETE [path].
@@ -1072,7 +1080,8 @@ async function devicesView() {
         h("div", { class: "name", text: t.device, title: t.device }),
         info && (info.version || issues.length) ? h("div", { class: "meta" },
           info.version ? h("span", { text: info.version }) : null,
-          issues.map((x) => h("span", { class: "warn", text: x }))) : null),
+          issues.map((x) => h("span", { class: "warn", text: x }))) : null,
+        strip(cover.find((c) => c.device === t.device), week, bounds)),
       t.last_seen ? h("span", { class: "age", "data-seen": t.last_seen, text: ago(nowS() - t.last_seen) })
         : h("span", { class: "age", text: "—" }),
       h("code", { class: "id", text: t.id || "" }),
@@ -1139,6 +1148,28 @@ async function devicesView() {
     h("section", { class: "card" }, h("div", { class: "list" }, h("h3", { text: "Downloads" })),
       h("a", { class: "button", href: "get", text: "Get" })),
   ];
+}
+
+// How much of each of the last seven days a device recorded, a column a day: Not recording and No
+// data in amber, so a stretch the agent was stopped or silent shows at a glance.
+function strip(cover, keys, bounds) {
+  if (!cover) return null;
+  return h("div", { class: "strip" }, cover.days.map((day, i) => {
+    const c = coverageCell(day, bounds[i + 1] - bounds[i]);
+    const col = h("div", { class: `cell${c.trouble ? " warn" : ""}`, role: "img",
+      "aria-label": [dayLabel(keys[i]), `Recorded ${dur(day.recorded)}`, day.stopped ? `${GAPS.stopped} ${dur(day.stopped)}` : null,
+        day.nodata ? `${GAPS.nodata} ${dur(day.nodata)}` : null].filter(Boolean).join(", ") });
+    for (const part of ["recorded", "stopped", "nodata"]) {
+      if (!c[part]) continue;
+      const el = h("div", { class: part });
+      el.style.height = `${c[part]}%`;
+      col.append(el);
+    }
+    col.addEventListener("pointermove", (e) => showTip(e, [[null, dayLabel(keys[i])], [dur(day.recorded), "Recorded"],
+      day.stopped ? [dur(day.stopped), GAPS.stopped] : null, day.nodata ? [dur(day.nodata), GAPS.nodata] : null]));
+    col.addEventListener("pointerleave", hideTip);
+    return col;
+  }));
 }
 
 // The People page (owner only): the people who can watch the dashboard. The owner, plus the
