@@ -145,7 +145,7 @@ test("a target is typed as a parent would write it", () => {
 test("a device's card draws the child's whole day against each target, its own part solid", () => {
   const set = [{ category: "Games", seconds: 3600 }, { category: "Video", seconds: 5400 }, { category: "Reading", seconds: 0 }];
   // The laptop played 40 minutes, the phone 30: 1h 10m of games against an hour.
-  const rows = targets.targetRows(set, [["Games", 2400], ["Video", 600]], [["Games", 4200], ["Video", 600], ["", 900]]);
+  const rows = targets.targetRows(set, [["Games", 2400], ["Video", 600]], [["Games", 4200], ["Video", 600], ["", 900]], "2026-12-02");
   assert.deepEqual(rows, [
     { category: "Games", target: 3600, mine: 2400, total: 4200, over: true },
     { category: "Video", target: 5400, mine: 600, total: 600, over: false },
@@ -158,7 +158,22 @@ test("a device's card draws the child's whole day against each target, its own p
   assert.equal(Math.round(games.mine), 57);
   assert.deepEqual(targets.barParts(rows[1]), { mine: (100 * 600) / 5400, total: (100 * 600) / 5400, line: 100 });
   assert.deepEqual(targets.barParts(rows[2]), { mine: 0, total: 0, line: 0 });
-  assert.deepEqual(targets.targetRows([], [["Games", 60]], [["Games", 60]]), []);
+  assert.deepEqual(targets.targetRows([], [["Games", 60]], [["Games", 60]], "2026-12-02"), []);
+});
+
+test("school days and the weekend each have their own target", () => {
+  const set = [{ category: "Games", seconds: 1800, weekend: 7200 }, { category: "School", seconds: null, weekend: 0 },
+    { category: "Video", seconds: 5400, weekend: null }, { category: "Social", seconds: 600 }];
+  const day = [["Games", 3600], ["Video", 600]];
+  const on = (key) => targets.targetRows(set, day, day, key).map((r) => [r.category, r.target, r.over]);
+  // Friday 4 December 2026, Saturday the 5th, Sunday the 6th, Monday the 7th.
+  const school = [["Games", 1800, true], ["Video", 5400, false], ["Social", 600, false]];
+  const weekend = [["Games", 7200, false], ["School", 0, false], ["Social", 600, false]];
+  assert.deepEqual(on("2026-12-04"), school);
+  assert.deepEqual(on("2026-12-05"), weekend);
+  assert.deepEqual(on("2026-12-06"), weekend);
+  assert.deepEqual(on("2026-12-07"), school);
+  assert.deepEqual(["2026-12-04", "2026-12-05", "2026-12-06", "2026-12-07"].map(targets.isWeekend), [false, true, true, false]);
 });
 
 // ---- the Get page (web/get.js), in a small stand-in for the browser's DOM -----------------------

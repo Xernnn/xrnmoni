@@ -85,7 +85,8 @@ RULES = [
 ]
 
 
-TARGETS = [{"category": "Games", "seconds": 3600}, {"category": "Video", "seconds": 5400}]
+TARGETS = [{"category": "Games", "seconds": 3600, "weekend": 7200},
+           {"category": "Video", "seconds": 5400, "weekend": 7200}]
 
 
 def laptop_plan(weekday, rng):

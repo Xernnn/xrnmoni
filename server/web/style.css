@@ -213,8 +213,11 @@ tr.total td { font-weight: 600; border-bottom: 0; }
 .rule.ro .kind { color: var(--muted); }
 .rule.ro .n, .rule.ro .c { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .uncat:not(:has(input)) { grid-template-columns: minmax(0, 1fr) 64px; }
-.rule.target { grid-template-columns: minmax(0, 1fr) 120px 32px; }
-.rule.ro.target, .rule.ro.target + .rule.ro.target { grid-template-columns: minmax(0, 1fr) auto; }
+.rule.target { grid-template-columns: minmax(0, 1fr) 110px 110px 32px; }
+.rule.ro.target, .rule.ro.target + .rule.ro.target { grid-template-columns: minmax(0, 1fr) 80px 80px; }
+.rule.target.days { min-height: 0; color: var(--muted); font-size: 11px; }
+.rule.target.days span { padding-left: 11px; }
+.rule.ro.target.days span { padding-left: 0; }
 .rule input[aria-invalid="true"] { border-color: var(--warn); }
 
 .tokens { display: grid; gap: 2px; }
@@ -283,7 +286,8 @@ button.drow:hover { background: var(--surface-2); }
   .figs { gap: 6px 16px; }
   .rule { grid-template-columns: 70px minmax(0, 1fr) minmax(0, 1fr) 32px; }
   .rule .up { display: none; }
-  .rule.target { grid-template-columns: minmax(0, 1fr) 96px 32px; }
+  .rule.target { grid-template-columns: minmax(0, 1fr) 80px 80px 32px; }
+  .rule.ro.target, .rule.ro.target + .rule.ro.target { grid-template-columns: minmax(0, 1fr) 64px 64px; }
   .uncat { grid-template-columns: minmax(0, 1fr) auto minmax(0, 110px) 48px; }
   .rule.ro, .rule.ro + .rule.ro { grid-template-columns: 48px minmax(0, 1fr) minmax(0, 1fr); }
   .uncat:not(:has(input)) { grid-template-columns: minmax(0, 1fr) auto; }
