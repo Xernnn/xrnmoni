@@ -110,6 +110,7 @@ SILENT_PHONE_S = 2700  # a phone posts at least every 15 minutes, and later when
 PRIVATE = "Private"  # what agents send for a private window's title and a private tab's page
 DEVICE_NAME = re.compile(r"[^\x00-\x1f\x7f]{1,64}")
 MERGE_GAP_S = 5  # pieces of the same thing this close are one stretch on the timeline
+SITTING_BREAK_S = 300  # active time with a break shorter than this between is one sitting
 # Nothing is drawn or counted further than this past when it reached the hub: an agent posts what
 # has happened, and the hub takes events dated up to AHEAD_S ahead only so a clock a little fast
 # isn't refused. A made-up "sleep" over the next nine minutes shows only as those minutes come.
@@ -733,6 +734,7 @@ class Day:
         self.apps, self.sites, self.categories = {}, {}, {}
         self.details = {}  # the titles or pages behind [want] = ("app"|"site"|"category", name)
         self.segments, self.web, self.marks = [], [], []
+        self.sittings = []  # [start, end] of each stretch of active time with no break of SITTING_BREAK_S
         self.first = self.last = None
         self.since, self.until = since, until
         self.covered = []  # (start, end, received) of every interval, whatever its kind: the device was there
@@ -879,6 +881,11 @@ class Day:
                     self.stretch(self.segments, x, y, STOPPED, stop[2], None)
                 continue
             self.active += d
+            # A few minutes away (a drink, the door) don't end a sitting; a longer break does.
+            if self.sittings and x - self.sittings[-1][1] < SITTING_BREAK_S:
+                self.sittings[-1][1] = y
+            else:
+                self.sittings.append([x, y])
             # The first and last moments someone was at it, not the night the device slept through.
             self.first = x if self.first is None else self.first
             self.last = y
@@ -933,6 +940,10 @@ class Day:
             "categories": ranked(self.categories, MAX_RULES),
             "first": self.first,
             "last": self.last,
+            # How many sittings, and the longest from its start to its end (short breaks in it too).
+            "sittings": len(self.sittings),
+            "longest": max(([round(a, 1), round(b, 1)] for a, b in self.sittings), key=lambda s: s[1] - s[0],
+                           default=None),
         }
         if timeline:
             r = lambda segs: [[round(s[0], 1), round(s[1], 1), *s[2:]] for s in segs]  # noqa: E731
