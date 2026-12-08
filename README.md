@@ -22,12 +22,13 @@ Linux laptop┘                      ▼  ▼
                             hub: server (Python + SQLite) + dashboard
 ```
 
-![The dashboard's Day view: a Linux laptop and a Windows PC, each with its day's timeline, top apps, sites and categories](docs/screenshots/day.png)
+![The dashboard's Day view: a Linux laptop and a Windows PC, each with its sittings, its day's timeline, the day's targets, top apps, sites and categories](docs/screenshots/day.png)
 
-*A day of two made-up devices: active, locked and asleep time, the timeline (apps and away
-time above, the browser's pages in the thin strip below; hover for what each stretch was,
-click to open it), a stretch the laptop wasn't recording (hatched), a change of its clock,
-and the day's apps, sites and categories.*
+*A day of two made-up devices: active, locked and asleep time, the sittings and the longest,
+the timeline (apps and away time above, the browser's pages in the thin strip below; hover for
+what each stretch was, click to open it), a stretch the laptop wasn't recording (hatched), a
+change of its clock, the day's targets for games and video (both past them, in amber), and the
+day's apps, sites and categories.*
 
 ## Layout
 
@@ -163,8 +164,9 @@ python3 server/xrnmoni.py --data ~/xrnmoni-data     # http://127.0.0.1:5240/
 ```
 
 `--data DIR` holds everything: the database (`xrnmoni.db`, SQLite in WAL mode),
-the device tokens, the category rules, the users file and, when there is no
-console, the log (`xrnmoni.log`).
+the device tokens, the category rules (`categories.json`) and targets (`targets.json`),
+the users file and its `session.key` and, when there is no console, the log
+(`xrnmoni.log`).
 
 | Option | Default | |
 |---|---|---|
@@ -183,7 +185,10 @@ of its own, so other services on the same address keep their sign-ins. Ten wrong
 for one name from one address lock that name out there for 15 minutes (fifty for all names
 together); other names, signed-in browsers and device tokens carry on, so a child typing
 wrong passwords at home can't stop the devices reporting. Signing out ends that cookie for
-good. The first user is the **owner**, who manages everything.
+good. **Sign out everywhere** on People (the owner) ends every cookie at once, after a lost
+phone or a leaked backup: it writes a new `session.key`, and only the browser that asked stays
+signed in (with a shared users file, delete `session.key` beside it and restart every service
+that reads it instead). The first user is the **owner**, who manages everything.
 
 **People (more than one parent).** The owner can let others watch, each with their own
 sign-in, from the dashboard's **People** page — **Add a monitor** with a name and password,
@@ -240,24 +245,32 @@ that). The screenshots in this README come from it. Delete the folder afterwards
 ## The dashboard
 
 - **Day**: every device with a timeline of the day (apps, idle, locked, asleep, and
-  the browser's pages below), active time, first and last active moment, top apps and
-  sites, the split by category, and what it's doing now with how long ago it was last
-  heard from. It follows new events as agents post them, and moves to the new day at
+  the browser's pages below), active time, how many **sittings** and the **longest** (active
+  time with no break of five minutes or more), first and last active moment, the day's
+  **targets**, top apps and sites, the split by category, and what it's doing now with how
+  long ago it was last heard from. It follows new events as agents post them, and moves to the new day at
   midnight. Gaps show too: **Not recording** and **No data** stretches, **Not heard from
   since**, the problems a device reports, and **Clock** when its clock was changed (see
   "What the dashboard tells you when something is off" above).
 - **Devices** (the owner): each device's version, last heard, problems and token; **Add**,
-  **Revoke** and **Remove**.
+  **Revoke** and **Remove**; and a strip of the last seven days, a column a day filled as far
+  as the device recorded it, with **Not recording** and **No data** in amber.
 
-  ![The Devices page: each device with its version, last heard and a problem it reports, and Add, Revoke and Remove](docs/screenshots/devices.png)
+  ![The Devices page: each device with its version, last heard, a problem it reports and its last seven days recorded, and Add, Revoke and Remove](docs/screenshots/devices.png)
 - **People** (the owner): the monitors' sign-ins, and as **no access** any other account in the
-  hub's own users file.
+  hub's own users file; **Sign out everywhere**.
 - **Week**: a column per day stacked by device (or by category), the same figures as a
   table, and the week's apps, sites and categories.
 - Any app, site or category opens to the window titles or pages behind it.
-- **Rules**: category rules (an app's name or a site, first match wins, `*` and `?`
-  allowed, a site matching its subdomains too), and the week's apps and sites without one.
-  Only the owner changes them; a monitor sees them.
+- **Rules**: the daily **targets** per category, one time for Monday to Friday and one for
+  the weekend; category rules (an app's name or a site, first match wins, `*` and `?`
+  allowed, a site matching its subdomains too), with **Starter rules** to add the usual ones
+  for a child (Games: Steam, Roblox, Minecraft, Epic, Fortnite; Video: YouTube, Netflix, Twitch; Social:
+  TikTok, Instagram, Discord; School: Classroom, Google Docs) after your own; and the week's
+  apps and sites without one. Only the owner changes them; a monitor sees them.
+- **Targets** are agreed with the child, not enforced: each Day card draws the child's time in
+  a category on every device against the target (this device's part solid, the others'
+  lighter, the target a line), amber once past it. Nothing is blocked.
 - **CSV** of the day or week shown, times in the viewer's time zone.
 - One device or all of them (the picker), colours by app or by category, a light and a
   dark theme, and a layout that works at phone width. The view, date, device and colouring
@@ -288,10 +301,11 @@ rewrite what was already shown:
 *Clicking an app opens the window titles behind it; a site opens its pages, a category its
 apps and sites.*
 
-![The Rules page: an ordered list of app and site patterns with their categories, and the week's apps and sites that have none](docs/screenshots/rules.png)
+![The Rules page: the daily targets for school days and the weekend, an ordered list of app and site patterns with their categories, and the week's apps and sites that have none](docs/screenshots/rules.png)
 
-*Category rules, first match wins, with the week's apps and sites that have none below,
-each with a field to give it one.*
+*Daily targets, one time for Monday to Friday and one for the weekend; category rules, first
+match wins, with Starter rules; and the week's apps and sites that have none below, each with a
+field to give it one.*
 
 <img src="docs/screenshots/phone.png" width="300" alt="The Day view at phone width in the light theme">
 
@@ -620,21 +634,25 @@ out; `Retry-After` says for how long).
 
 Sign in with `POST /api/session` (Basic auth and an `X-Xrn-Client` header; sets the
 cookie), send the cookie with `X-Xrn-Client` afterwards, or send Basic auth with every
-request. `DELETE /api/session` signs out. Times are epoch seconds; each read takes
-`device=` for one device.
+request. `DELETE /api/session` signs out; `DELETE /api/sessions` (the owner, with the hub's
+own users file) signs everyone out with a new session key and answers the caller with a new
+cookie. Times are epoch seconds; each read takes `device=` for one device.
 
 | | |
 |---|---|
 | `GET /api/devices` | each device, when it was last heard from, its `version`, `now`: what it's doing, `statuses`: each part's newest, and `silent`: `{"since"}` when it is not heard from |
 | `DELETE /api/devices/<name>` | the owner only: revokes the device's tokens and deletes everything it sent |
-| `GET /api/day?since=&until=` | per device: `active`, `totals` by type, `apps`, `sites`, `categories`, `first`, `last`, `nodata` (seconds), and the timeline (`segments`, `web`, `marks`, `gaps`; `timeline=0` leaves it out) |
+| `GET /api/day?since=&until=` | per device: `active`, `totals` by type, `apps`, `sites`, `categories`, `first`, `last`, `sittings` (stretches of active time with no break of 5 minutes), `longest` (`[start, end]` of the longest, or null), `nodata` (seconds), and the timeline (`segments`, `web`, `marks`, `gaps`; `timeline=0` leaves it out) |
 | `GET /api/days?bounds=t0,t1,…` | per day (`t0`–`t1`, `t1`–`t2`, …) and device: active time, totals, categories, top apps and sites |
+| `GET /api/coverage?bounds=t0,t1,…` | per device and day: `length` (up to now), `recorded` (any event, each moment once), `stopped` and `nodata`, in seconds |
 | `GET /api/detail?since=&until=&app=` | an app's window titles with time; `site=` a site's pages; `category=` a category's apps and sites |
 | `GET /api/activity?since=&until=` | the events themselves, newest first (`limit=`, up to 20,000) |
 | `GET /api/export?since=&until=&tz=` | the same as CSV, times in zone `tz` |
 | `GET /api/summary?device=&since=&until=` | the first server's per-device totals |
 | `GET /api/categories` | the category rules; `ETag` is their version |
 | `PUT /api/categories` | the owner only: `{"rules": [{"kind": "app" or "site", "pattern", "category"}]}`; needs `If-Match` (`428` without, `412` if changed) |
+| `GET /api/targets` | the daily targets per category; `ETag` is their version |
+| `PUT /api/targets` | the owner only: `{"targets": [{"category", "seconds", "weekend"}]}`, `seconds` for Monday to Friday and `weekend` for Saturday and Sunday (0 to 86400, or null for none those days; without `weekend`, `seconds` holds every day); `If-Match` as for the rules |
 | `GET /api/changes?seq=&wait=` | answers `{"seq"}` as soon as an agent posts, or after `wait` seconds (at most 30) |
 | `GET /api/tokens` | the owner only: each device token's `id`, `device`, `created` and the device's `last_seen` (never the token) |
 | `POST /api/tokens` | the owner only: `{"device"}` makes a token, answered `{"id", "device", "token"}` this once |
