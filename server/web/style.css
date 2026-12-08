@@ -167,7 +167,7 @@ main.loading { opacity: 0.55; }
 .row.cat { grid-template-columns: 8px minmax(0, 1fr) 44px 64px; }
 /* A target: the child's time in a category against what was agreed, the target a line. */
 .row.target { grid-template-columns: 8px minmax(0, 1fr) minmax(60px, 40%) auto; }
-.row.target .d { white-space: nowrap; min-width: 64px; }
+.row.target .d { white-space: nowrap; min-width: 112px; }
 .row.target .tb { position: relative; height: 8px; border-radius: 4px; background: var(--track); }
 .row.target .tb > div { position: absolute; top: 0; bottom: 0; }
 .row.target .tb .mine { left: 0; border-radius: 4px 0 0 4px; }
