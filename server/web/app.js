@@ -2,9 +2,12 @@
 //
 // Everything shown comes from agents, and window and page titles are chosen by whatever app or
 // website was open, so text only ever goes in through textContent, never as HTML.
+import { coverageCell } from "./coverage.js";
 import { dayBounds, hourMarks, parseKey, shiftKey, spanKeys, today, weekBounds, weekDays } from "./dates.js";
 import { ONLINE_S, clockJump, nowState, online as heard, problems } from "./live.js";
 import { role } from "./people.js";
+import { missingStarter } from "./starter.js";
+import { barParts, formatTarget, parseDuration, targetRows } from "./targets.js";
 
 const CLIENT = { "X-Xrn-Client": "xrnmoni" };
 const AWAY = { idle: "Idle", locked: "Locked", sleep: "Asleep" };
@@ -211,6 +214,16 @@ async function loadDevices() {
   skew = doc.now - Date.now() / 1000;
   if (!seq) seq = doc.seq;
   return devices;
+}
+
+// The daily targets. A hub that can't read them still shows the day, without them.
+async function loadTargets() {
+  try {
+    return (await getJSON("api/targets")).targets;
+  } catch (e) {
+    if (e instanceof Unauthorized) throw e;
+    return [];
+  }
 }
 
 // ---- where we are ------------------------------------------------------------------------------
@@ -442,7 +455,9 @@ function topNames(lists) {
 
 async function dayView() {
   const [since, until] = dayBounds(state.date);
-  const [day] = await Promise.all([getJSON(`api/day?since=${since}&until=${until}${deviceParam()}`), loadDevices()]);
+  const [day, targets] = await Promise.all([getJSON(`api/day?since=${since}&until=${until}${deviceParam()}`), loadTargets(), loadDevices()]);
+  // A target is for the child's day on every device, so one device's card still needs the others'.
+  const every = targets.length && state.device ? (await getJSON(`api/day?since=${since}&until=${until}&timeline=0`)).devices : day.devices;
   const shown = day.devices.filter((d) => d.active || d.segments.length || (d.gaps && d.gaps.length));
   const isToday = state.date === today();
   const quiet = isToday ? day.devices.filter((d) => !shown.includes(d)).map((d) => quietCard(d)) : [];
@@ -452,6 +467,8 @@ async function dayView() {
     isToday,
     apps: colours("app", topNames(shown.map((d) => d.apps))),
     cats: colours("cat", topNames(shown.map((d) => d.categories))),
+    targets,
+    allCats: merge(every.map((d) => d.categories)),
   };
   const total = shown.reduce((a, d) => a + d.active, 0);
   const hero = h("section", { class: "hero" },
@@ -482,6 +499,13 @@ function quietCard(d) {
 function deviceCard(d, ctx) {
   const head = deviceHead(d, ctx.isToday);
   const figs = h("div", { class: "figs" }, fig("Active", dur(d.active)));
+  if (d.sittings) {
+    // How many times someone sat down at it, and the longest of those, start to end.
+    const [a, b] = d.longest;
+    const longest = fig("Longest", dur(b - a));
+    longest.title = `${clock(a)}–${clock(b)}`;
+    figs.append(fig("Sittings", String(d.sittings)), longest);
+  }
   for (const [type, label] of Object.entries(AWAY)) {
     if (d.totals[type]) figs.append(fig(label, dur(d.totals[type]), `var(--${type})`));
   }
@@ -494,7 +518,7 @@ function deviceCard(d, ctx) {
   const jump = clockJump(d.marks);
   if (jump) figs.append(fig("Clock", jump, "var(--warn)"));
   const scope = { ...ctx, device: d.device };
-  return h("section", { class: "card" }, head, figs, timeline(d, scope),
+  return h("section", { class: "card" }, head, figs, timeline(d, scope), targetBlock(d, scope),
     h("div", { class: "cols" },
       list("Apps", d.apps, "app", scope),
       list("Sites", d.sites, "site", scope)),
@@ -619,6 +643,30 @@ function list(title, rows, kind, ctx) {
     box.append(more);
   }
   return box;
+}
+
+// Each target against the child's time in its category today: this device's part solid, the other
+// devices' lighter, the target a line; amber once past it.
+function targetBlock(d, ctx) {
+  const rows = targetRows(ctx.targets, d.categories, ctx.allCats, state.date);
+  if (!rows.length) return null;
+  return h("div", { class: "block" }, h("h3", { text: "Targets" }), rows.map((r) => {
+    const p = barParts(r);
+    const colour = r.over ? "var(--warn)" : ctx.cats.get(r.category) || "var(--other)";
+    const mine = h("div", { class: "mine" });
+    mine.style.width = `${p.mine}%`;
+    const rest = h("div", { class: "rest" });
+    rest.style.left = `${p.mine}%`;
+    rest.style.width = `${p.total - p.mine}%`;
+    mine.style.background = rest.style.background = colour;
+    const line = h("div", { class: "line" });
+    line.style.left = `${p.line}%`;
+    return h("button", {
+      class: `row target${r.over ? " over" : ""}`, type: "button",
+      onclick: () => openDetail("category", r.category, ctx.device, [ctx.since, ctx.until]),
+    }, swatch(colour), h("span", { class: "n", text: r.category }), h("div", { class: "tb" }, mine, rest, line),
+    h("span", { class: "d", text: `${r.total ? dur(r.total) : "0m"} / ${formatTarget(r.target)}` }));
+  }));
 }
 
 function categoryBlock(cats, ctx) {
@@ -819,7 +867,12 @@ async function rulesView() {
     save.disabled = false;
     msg.textContent = "";
   };
+  const starter = h("button", {
+    type: "button", text: "Starter rules",
+    onclick: () => { rules.push(...missingStarter(rules)); dirty(); draw(); },
+  });
   const draw = () => {
+    starter.disabled = !missingStarter(rules).length;
     if (!isOwner) {
       // A monitor watches: the rules are shown, not offered for changing.
       box.replaceChildren(...(rules.length ? rules.map((r) => h("div", { class: "rule ro" },
@@ -889,13 +942,88 @@ async function rulesView() {
   const apps = uncategorised("app", merge(recent.devices.map((d) => d.apps)));
   const sites = uncategorised("site", merge(recent.devices.map((d) => d.sites)));
   return [
+    await targetsCard(),
     h("section", { class: "card" }, h("div", { class: "list" }, h("h3", { text: "Rules" })), box, datalist,
-      isOwner ? h("div", { class: "actions" }, add, save, msg) : null),
+      isOwner ? h("div", { class: "actions" }, add, starter, save, msg) : null),
     apps.length || sites.length ? h("section", { class: "card" },
       h("div", { class: "cols" },
         h("div", { class: "list" }, h("h3", { text: "Apps without one · 7 days" }), apps.length ? apps : h("div", { class: "none", text: "—" })),
         h("div", { class: "list" }, h("h3", { text: "Sites without one · 7 days" }), sites.length ? sites : h("div", { class: "none", text: "—" })))) : null,
   ];
+}
+
+// The daily targets per category, below the rules: the owner sets them, a monitor sees them.
+async function targetsCard() {
+  const res = await api("api/targets");
+  let etag = res.headers.get("ETag");
+  const text = (s) => (s == null ? "" : formatTarget(s));
+  // Monday to Friday, and Saturday and Sunday: one kept before weekends had their own holds both.
+  const rows = (await res.json()).targets.map((t) => ({ category: t.category, school: text(t.seconds), weekend: text("weekend" in t ? t.weekend : t.seconds) }));
+  const head = h("div", { class: "list" }, h("h3", { text: "Targets" }));
+  const box = h("div", { class: "rules" });
+  const days = (cls) => h("div", { class: `rule target days${cls}` }, h("span"), h("span", { text: "Mon–Fri" }), h("span", { text: "Sat–Sun" }));
+  if (!isOwner) {
+    box.replaceChildren(...(rows.length ? [days(" ro"), ...rows.map((t) => h("div", { class: "rule ro target" },
+      h("span", { class: "n", text: t.category, title: t.category }), h("span", { class: "c", text: t.school || "—" }),
+      h("span", { class: "c", text: t.weekend || "—" })))] : [h("div", { class: "none", text: "—" })]));
+    return h("section", { class: "card" }, head, box);
+  }
+  const msg = h("span", { class: "msg" });
+  const save = h("button", { class: "primary", type: "button", text: "Save", disabled: true });
+  const dirty = () => {
+    save.disabled = false;
+    msg.textContent = "";
+  };
+  const time = (t, key, label) => h("input", {
+    value: t[key], placeholder: "1h 30m", "aria-label": `${t.category || "Target"} ${label}`,
+    oninput: (e) => { t[key] = e.target.value; e.target.removeAttribute("aria-invalid"); dirty(); },
+  });
+  const draw = () => box.replaceChildren(...(rows.length ? [days("")] : []), ...rows.map((t, i) => h("div", { class: "rule target" },
+    h("input", { value: t.category, placeholder: "Category", list: "cats", "aria-label": "Category", oninput: (e) => { t.category = e.target.value; dirty(); } }),
+    time(t, "school", "Mon–Fri"), time(t, "weekend", "Sat–Sun"),
+    h("button", { class: "icon-btn", type: "button", "aria-label": "Remove", text: "×", onclick: () => { rows.splice(i, 1); dirty(); draw(); } }))));
+  draw();
+  // Which field of a row is wrong: the category, a time that isn't one, or no time at all.
+  const wrong = (t) => {
+    const [a, b] = [parseDuration(t.school), parseDuration(t.weekend)];
+    if (!t.category.trim()) return 0;
+    if (Number.isNaN(a) || (a === null && b === null)) return 1;
+    return Number.isNaN(b) ? 2 : -1;
+  };
+  save.addEventListener("click", async () => {
+    const kept = rows.filter((t) => t.category.trim() || t.school.trim() || t.weekend.trim());
+    const bad = kept.find((t) => wrong(t) >= 0);
+    if (bad) {
+      box.children[rows.indexOf(bad) + 1].querySelectorAll("input")[wrong(bad)].setAttribute("aria-invalid", "true");
+      msg.textContent = "Check the times";
+      return;
+    }
+    save.disabled = true;
+    try {
+      const put = await fetch("api/targets", {
+        method: "PUT", credentials: "same-origin",
+        headers: { ...CLIENT, "Content-Type": "application/json", "If-Match": etag || "*" },
+        body: JSON.stringify({ targets: kept.map((t) => ({ category: t.category.trim(), seconds: parseDuration(t.school), weekend: parseDuration(t.weekend) })) }),
+      });
+      if (put.status === 401) return showSignIn();
+      if (put.status === 412) {
+        notice = "Changed elsewhere";
+        return render();
+      }
+      if (!put.ok) {
+        msg.textContent = (await put.text()) || `Error ${put.status}`;
+        save.disabled = false;
+        return;
+      }
+      etag = put.headers.get("ETag");
+      msg.textContent = "Saved";
+    } catch {
+      msg.textContent = "Server unreachable";
+      save.disabled = false;
+    }
+  });
+  const add = h("button", { type: "button", text: "Add", onclick: () => { rows.push({ category: "", school: "", weekend: "" }); dirty(); draw(); } });
+  return h("section", { class: "card" }, head, box, h("div", { class: "actions" }, add, save, msg));
 }
 
 // ---- devices: a token for each, made here so a new device needs no ssh ---------------------------
@@ -910,6 +1038,13 @@ async function devicesView() {
   if (!res.ok) throw new Error(String(res.status));
   const { tokens } = await res.json();
   await loadDevices().catch(() => null);
+  // The last seven days, today at the right, for each device's strip. Without it, no strips.
+  const week = Array.from({ length: 7 }, (_, i) => shiftKey(today(), i - 6));
+  const bounds = [...week.map((k) => dayBounds(k)[0]), dayBounds(today())[1]];
+  const cover = await getJSON(`api/coverage?bounds=${bounds.join(",")}`).then((doc) => doc.devices, (e) => {
+    if (e instanceof Unauthorized) throw e;
+    return [];
+  });
 
   const box = h("div", { class: "tokens" });
   // A button that asks again before it acts: [ask] on the first click, then DELETE [path].
@@ -945,7 +1080,8 @@ async function devicesView() {
         h("div", { class: "name", text: t.device, title: t.device }),
         info && (info.version || issues.length) ? h("div", { class: "meta" },
           info.version ? h("span", { text: info.version }) : null,
-          issues.map((x) => h("span", { class: "warn", text: x }))) : null),
+          issues.map((x) => h("span", { class: "warn", text: x }))) : null,
+        strip(cover.find((c) => c.device === t.device), week, bounds)),
       t.last_seen ? h("span", { class: "age", "data-seen": t.last_seen, text: ago(nowS() - t.last_seen) })
         : h("span", { class: "age", text: "—" }),
       h("code", { class: "id", text: t.id || "" }),
@@ -1014,6 +1150,28 @@ async function devicesView() {
   ];
 }
 
+// How much of each of the last seven days a device recorded, a column a day: Not recording and No
+// data in amber, so a stretch the agent was stopped or silent shows at a glance.
+function strip(cover, keys, bounds) {
+  if (!cover) return null;
+  return h("div", { class: "strip" }, cover.days.map((day, i) => {
+    const c = coverageCell(day, bounds[i + 1] - bounds[i]);
+    const col = h("div", { class: `cell${c.trouble ? " warn" : ""}`, role: "img",
+      "aria-label": [dayLabel(keys[i]), `Recorded ${dur(day.recorded)}`, day.stopped ? `${GAPS.stopped} ${dur(day.stopped)}` : null,
+        day.nodata ? `${GAPS.nodata} ${dur(day.nodata)}` : null].filter(Boolean).join(", ") });
+    for (const part of ["recorded", "stopped", "nodata"]) {
+      if (!c[part]) continue;
+      const el = h("div", { class: part });
+      el.style.height = `${c[part]}%`;
+      col.append(el);
+    }
+    col.addEventListener("pointermove", (e) => showTip(e, [[null, dayLabel(keys[i])], [dur(day.recorded), "Recorded"],
+      day.stopped ? [dur(day.stopped), GAPS.stopped] : null, day.nodata ? [dur(day.nodata), GAPS.nodata] : null]));
+    col.addEventListener("pointerleave", hideTip);
+    return col;
+  }));
+}
+
 // The People page (owner only): the people who can watch the dashboard. The owner, plus the
 // monitors the owner adds here — each sees everything a device sends, and can change nothing. A
 // name in the hub's own users file that isn't a monitor says "no access" until it's added here.
@@ -1059,7 +1217,25 @@ async function peopleView() {
   };
   box.replaceChildren(...people.map(row));
 
-  const cards = [h("section", { class: "card" }, h("div", { class: "list" }, h("h3", { text: "People" })), box)];
+  // A new session key: every browser signed in is signed out (a lost phone), this one gets a new cookie.
+  const everywhere = h("button", { type: "button", text: "Sign out everywhere" });
+  everywhere.addEventListener("click", async () => {
+    if (everywhere.textContent !== "Sign out everywhere?") {
+      everywhere.textContent = "Sign out everywhere?"; // a second click to be sure
+      return;
+    }
+    everywhere.disabled = true;
+    const del = await fetch("api/sessions", { method: "DELETE", credentials: "same-origin", headers: CLIENT }).catch(() => null);
+    if (del && del.status === 401) return showSignIn();
+    if (!del || !del.ok) {
+      everywhere.disabled = false;
+      everywhere.textContent = del ? `Error ${del.status}` : "Server unreachable";
+      return;
+    }
+    everywhere.textContent = "Signed out everywhere";
+  });
+  const cards = [h("section", { class: "card" }, h("div", { class: "list" }, h("h3", { text: "People" })), box,
+    manageable ? h("div", { class: "actions" }, everywhere) : null)];
 
   if (manageable) {
     const name = h("input", { placeholder: "Name", "aria-label": "Monitor name", maxlength: "64", autocomplete: "off", required: true });

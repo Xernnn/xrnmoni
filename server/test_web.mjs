@@ -126,6 +126,116 @@ test("People says no access for a name in the users file that isn't a monitor", 
   assert.equal(people.role({ name: "guest", owner: false, added: null, watches: false }), "no access");
 });
 
+// ---- the daily targets on the Day cards and the Rules page (web/targets.js) ----------------------
+
+const targets = await import(pathToFileURL(path.join(here, "web", "targets.js")).href);
+
+test("a target is typed as a parent would write it", () => {
+  const cases = { "1h 30m": 5400, "1h30": 5400, "1H 30M": 5400, "90m": 5400, "90": 5400, "90 min": 5400, "1:30": 5400,
+    "2h": 7200, "0": 0, "0m": 0, "24h": 86400, "": null, "  ": null };
+  for (const [text, want] of Object.entries(cases)) assert.equal(targets.parseDuration(text), want, text);
+  for (const bad of ["h", "m", "1.5h", "25h", "1h 30m 10s", "-1h", "abc", "1:75", "24:01"]) {
+    assert.ok(Number.isNaN(targets.parseDuration(bad)), bad);
+  }
+  assert.deepEqual([5400, 7200, 2700, 0].map(targets.formatTarget), ["1h 30m", "2h", "45m", "0m"]);
+  // What is shown is read back as the same target.
+  for (const s of [0, 60, 3600, 5400, 86400]) assert.equal(targets.parseDuration(targets.formatTarget(s)), s);
+});
+
+test("a device's card draws the child's whole day against each target, its own part solid", () => {
+  const set = [{ category: "Games", seconds: 3600 }, { category: "Video", seconds: 5400 }, { category: "Reading", seconds: 0 }];
+  // The laptop played 40 minutes, the phone 30: 1h 10m of games against an hour.
+  const rows = targets.targetRows(set, [["Games", 2400], ["Video", 600]], [["Games", 4200], ["Video", 600], ["", 900]], "2026-12-02");
+  assert.deepEqual(rows, [
+    { category: "Games", target: 3600, mine: 2400, total: 4200, over: true },
+    { category: "Video", target: 5400, mine: 600, total: 600, over: false },
+    { category: "Reading", target: 0, mine: 0, total: 0, over: false },
+  ]);
+  // Past the target the bar is as long as the time, and the target's line moves in.
+  const games = targets.barParts(rows[0]);
+  assert.equal(Math.round(games.line), 86);
+  assert.equal(games.total, 100);
+  assert.equal(Math.round(games.mine), 57);
+  assert.deepEqual(targets.barParts(rows[1]), { mine: (100 * 600) / 5400, total: (100 * 600) / 5400, line: 100 });
+  assert.deepEqual(targets.barParts(rows[2]), { mine: 0, total: 0, line: 0 });
+  assert.deepEqual(targets.targetRows([], [["Games", 60]], [["Games", 60]], "2026-12-02"), []);
+});
+
+test("school days and the weekend each have their own target", () => {
+  const set = [{ category: "Games", seconds: 1800, weekend: 7200 }, { category: "School", seconds: null, weekend: 0 },
+    { category: "Video", seconds: 5400, weekend: null }, { category: "Social", seconds: 600 }];
+  const day = [["Games", 3600], ["Video", 600]];
+  const on = (key) => targets.targetRows(set, day, day, key).map((r) => [r.category, r.target, r.over]);
+  // Friday 4 December 2026, Saturday the 5th, Sunday the 6th, Monday the 7th.
+  const school = [["Games", 1800, true], ["Video", 5400, false], ["Social", 600, false]];
+  const weekend = [["Games", 7200, false], ["School", 0, false], ["Social", 600, false]];
+  assert.deepEqual(on("2026-12-04"), school);
+  assert.deepEqual(on("2026-12-05"), weekend);
+  assert.deepEqual(on("2026-12-06"), weekend);
+  assert.deepEqual(on("2026-12-07"), school);
+  assert.deepEqual(["2026-12-04", "2026-12-05", "2026-12-06", "2026-12-07"].map(targets.isWeekend), [false, true, true, false]);
+});
+
+// ---- the starter rules on the Rules page (web/starter.js) ---------------------------------------
+
+const starter = await import(pathToFileURL(path.join(here, "web", "starter.js")).href);
+
+// The hub's matching (Categories.matcher): case-insensitive, * and ?, a site its subdomains too.
+function categoryOf(rules, kind, name) {
+  const low = name.toLowerCase();
+  const glob = (p) => new RegExp(`^${p.toLowerCase().replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`);
+  const hit = rules.find((r) => r.kind === kind && (glob(r.pattern).test(low) || (kind === "site" && low.endsWith(`.${r.pattern.toLowerCase()}`))));
+  return hit ? hit.category : null;
+}
+
+test("the starter rules put a child's usual games, video, social and school apps and sites where they belong", () => {
+  const all = starter.missingStarter([]);
+  const cases = [
+    ["app", "steam.exe", "Games"], ["app", "steamwebhelper", "Games"], ["app", "RobloxPlayerBeta.exe", "Games"],
+    ["app", "Roblox", "Games"], ["app", "Minecraft.Windows.exe", "Games"], ["app", "MinecraftLauncher.exe", "Games"],
+    ["app", "EpicGamesLauncher.exe", "Games"], ["app", "FortniteClient-Win64-Shipping.exe", "Games"],
+    ["site", "store.steampowered.com", "Games"], ["site", "www.roblox.com", "Games"],
+    ["app", "YouTube", "Video"], ["app", "Netflix", "Video"], ["site", "m.youtube.com", "Video"], ["site", "twitch.tv", "Video"],
+    ["app", "TikTok", "Social"], ["app", "com.discordapp.Discord", "Social"], ["app", "Discord.exe", "Social"],
+    ["site", "www.instagram.com", "Social"], ["site", "discord.com", "Social"],
+    ["app", "Classroom", "School"], ["site", "classroom.google.com", "School"], ["site", "docs.google.com", "School"],
+    ["app", "code", null], ["site", "google.com", null], ["site", "notyoutube.com", null], ["app", "chrome.exe", null],
+  ];
+  for (const [kind, name, want] of cases) assert.equal(categoryOf(all, kind, name), want, name);
+  for (const r of all) assert.match(r.category, /^(Games|Video|Social|School)$/);
+});
+
+test("the starter rules add only what isn't there, after the owner's own", () => {
+  const own = [{ kind: "app", pattern: "Steam*", category: "Play" }, { kind: "app", pattern: " *ROBLOX* ", category: "Play" }];
+  const added = starter.missingStarter(own);
+  assert.equal(added.length, starter.STARTER.length - 1); // "Steam*" isn't the starter's "*steam*"
+  assert.ok(!added.some((r) => r.kind === "app" && r.pattern === "*roblox*"));
+  const rules = [...own, ...added];
+  assert.equal(categoryOf(rules, "app", "steam.exe"), "Play"); // the owner's rule comes first and wins
+  assert.deepEqual(starter.missingStarter(rules), []);
+  added[0].category = "Changed";
+  assert.equal(starter.STARTER[0].category, "Games"); // the rules on the page are copies
+});
+
+// ---- the Devices page's 7-day strip (web/coverage.js) -------------------------------------------
+
+const coverage = await import(pathToFileURL(path.join(here, "web", "coverage.js")).href);
+
+test("a day's column is filled as far as it was recorded, and amber where it wasn't", () => {
+  const day = 86400;
+  assert.deepEqual(coverage.coverageCell({ length: day, recorded: 43200, stopped: 0, nodata: 0 }, day),
+    { recorded: 50, stopped: 0, nodata: 0, trouble: false });
+  assert.deepEqual(coverage.coverageCell({ length: day, recorded: 21600, stopped: 8640, nodata: 4320 }, day),
+    { recorded: 25, stopped: 10, nodata: 5, trouble: true });
+  // Today, half gone, is half a column at most; a day off is empty, not amber.
+  assert.deepEqual(coverage.coverageCell({ length: day / 2, recorded: day / 2, stopped: 0, nodata: 0 }, day).recorded, 50);
+  assert.deepEqual(coverage.coverageCell({ length: day, recorded: 0, stopped: 0, nodata: 0 }, day),
+    { recorded: 0, stopped: 0, nodata: 0, trouble: false });
+  // A daylight-saving day is 25 hours long, and nothing overflows its column.
+  assert.equal(coverage.coverageCell({ recorded: 90000 }, 90000).recorded, 100);
+  assert.equal(coverage.coverageCell({ recorded: 100000 }, 90000).recorded, 100);
+});
+
 // ---- the Get page (web/get.js), in a small stand-in for the browser's DOM -----------------------
 
 class FakeElement {
