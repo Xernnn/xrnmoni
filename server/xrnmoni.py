@@ -15,10 +15,13 @@ may not strip that prefix. Standard library only, plus `bcrypt` to read the user
                                            "rejected": [{"index", "id", "error"}], "device"}
     POST   /api/session               with Basic auth and X-Xrn-Client: sets the sign-in cookie
     DELETE /api/session               signs this browser out, and ends its cookie for good
+    DELETE /api/sessions              signs everyone out (the owner only): a new session key, and a
+                                      new cookie for the browser that asked
     GET    /api/devices               each device: when it was last heard from, what it's doing
     GET    /api/day?since=&until=     per device: the timeline, active time, apps, sites, categories
                                       (timeline=0: the figures without the timeline)
     GET    /api/days?bounds=t0,t1,..  per day (t0-t1, t1-t2, ...) and device: active time, categories
+    GET    /api/coverage?bounds=t0,t1,..  per device and day: how much was recorded, not recorded, no data
     GET    /api/detail?since=&until=&app=|site=|category=
                                       the window titles or pages behind one row, with time
     GET    /api/activity?since=&until=  the events themselves, newest first
@@ -26,6 +29,8 @@ may not strip that prefix. Standard library only, plus `bcrypt` to read the user
     GET    /api/summary?device=&since=&until=  totals in the shape the first dashboard read
     GET    /api/categories            the category rules; ETag: "<version>"
     PUT    /api/categories            replaces them; needs If-Match: "<version>" (or "*")
+    GET    /api/targets               the daily targets per category; ETag: "<version>"
+    PUT    /api/targets               replaces them (the owner only), as the rules are
     GET    /api/changes?seq=&wait=    {"seq"}, as soon as it isn't [seq] or [wait] seconds pass
     GET    /api/tokens                the device tokens (the owner only): id, device, made, last post
     POST   /api/tokens                {"device"}: a new device token, answered once and never again
@@ -50,7 +55,7 @@ monitor watches but manages nothing. Device tokens only post events.
     python3 xrnmoni.py user add|remove|list [NAME] --data DIR [--users FILE]
     python3 xrnmoni.py token add DEVICE|list|revoke ID --data DIR
 
-DIR holds the database, the device tokens, the category rules, the downloads/ folder the Get page
+DIR holds the database, the device tokens, the category rules and targets, the downloads/ folder the Get page
 lists (the agents' installers, put there by hand) and, by default, the users file.
 """
 import argparse
@@ -110,6 +115,7 @@ SILENT_PHONE_S = 2700  # a phone posts at least every 15 minutes, and later when
 PRIVATE = "Private"  # what agents send for a private window's title and a private tab's page
 DEVICE_NAME = re.compile(r"[^\x00-\x1f\x7f]{1,64}")
 MERGE_GAP_S = 5  # pieces of the same thing this close are one stretch on the timeline
+SITTING_BREAK_S = 300  # active time with a break shorter than this between is one sitting
 # Nothing is drawn or counted further than this past when it reached the hub: an agent posts what
 # has happened, and the hub takes events dated up to AHEAD_S ahead only so a clock a little fast
 # isn't refused. A made-up "sleep" over the next nine minutes shows only as those minutes come.
@@ -154,6 +160,7 @@ DOWNLOAD_KINDS = (("Windows", lambda n: "windows" in n and n.endswith((".zip", "
                   ("Firefox", lambda n: n.endswith(".xpi")))
 LINK_S = 3600  # how long a download link from /api/downloads works
 MAX_RULES = 500
+MAX_TARGETS = 100
 CATEGORY = re.compile(r"[^\x00-\x1f\x7f]{1,40}")
 PATTERN = re.compile(r"[^\x00-\x1f\x7f]{1,200}")
 TZ_NAME = re.compile(r"[A-Za-z0-9_+-]{1,32}(?:/[A-Za-z0-9_+-]{1,32}){0,2}")
@@ -709,6 +716,16 @@ def unerased(aways, active):
     return out
 
 
+def spanned(intervals):
+    """How long the (start, end, ...) [intervals] cover together, each moment once."""
+    total, reach = 0.0, -math.inf
+    for start, end, *_ in sorted(intervals):
+        if end > reach:
+            total += end - max(start, reach)
+            reach = end
+    return total
+
+
 def add(table, key, seconds):
     table[key] = table.get(key, 0.0) + seconds
 
@@ -733,6 +750,7 @@ class Day:
         self.apps, self.sites, self.categories = {}, {}, {}
         self.details = {}  # the titles or pages behind [want] = ("app"|"site"|"category", name)
         self.segments, self.web, self.marks = [], [], []
+        self.sittings = []  # [start, end] of each stretch of active time with no break of SITTING_BREAK_S
         self.first = self.last = None
         self.since, self.until = since, until
         self.covered = []  # (start, end, received) of every interval, whatever its kind: the device was there
@@ -879,6 +897,11 @@ class Day:
                     self.stretch(self.segments, x, y, STOPPED, stop[2], None)
                 continue
             self.active += d
+            # A few minutes away (a drink, the door) don't end a sitting; a longer break does.
+            if self.sittings and x - self.sittings[-1][1] < SITTING_BREAK_S:
+                self.sittings[-1][1] = y
+            else:
+                self.sittings.append([x, y])
             # The first and last moments someone was at it, not the night the device slept through.
             self.first = x if self.first is None else self.first
             self.last = y
@@ -933,6 +956,10 @@ class Day:
             "categories": ranked(self.categories, MAX_RULES),
             "first": self.first,
             "last": self.last,
+            # How many sittings, and the longest from its start to its end (short breaks in it too).
+            "sittings": len(self.sittings),
+            "longest": max(([round(a, 1), round(b, 1)] for a, b in self.sittings), key=lambda s: s[1] - s[0],
+                           default=None),
         }
         if timeline:
             r = lambda segs: [[round(s[0], 1), round(s[1], 1), *s[2:]] for s in segs]  # noqa: E731
@@ -944,7 +971,9 @@ class Day:
 # ---- categories ---------------------------------------------------------------------------------
 
 class Unreadable(Exception):
-    pass
+    def __init__(self, path, why):
+        super().__init__(f"{path} can't be read: {why}")
+        self.name = os.path.basename(path)
 
 
 def clean_rules(rules):
@@ -964,39 +993,71 @@ def clean_rules(rules):
     return out
 
 
-class Categories:
-    """The rules that put apps and sites into categories, in categories.json: {"version", "rules"}.
-    The first that matches wins. A pattern matches a name case-insensitively and may use * and ?;
-    a site pattern also matches its subdomains (youtube.com takes m.youtube.com)."""
+def clean_targets(targets):
+    """The daily targets as they'll be kept, or ValueError: [{"category", "seconds", "weekend"}], at
+    most one per category. A target is what was agreed with the child, drawn against the day's time
+    in that category; nothing is blocked when it is passed. "seconds" is for Monday to Friday and
+    "weekend" for Saturday and Sunday; a target without "weekend" (as the first ones were kept)
+    holds every day, and null is no target on those days."""
+    if not isinstance(targets, list) or len(targets) > MAX_TARGETS:
+        raise ValueError(f"targets must be a list of at most {MAX_TARGETS}")
+    out, seen = [], set()
+    for t in targets:
+        cat = t.get("category") if isinstance(t, dict) else None
+        if not isinstance(cat, str) or not CATEGORY.fullmatch(cat.strip()):
+            raise ValueError("each target needs a category of 1 to 40 characters")
+        if cat.strip() in seen:
+            raise ValueError("one target per category")
+        seen.add(cat.strip())
+        times = {k: t[k] for k in ("seconds", "weekend") if k in t}
+        if "seconds" not in times or set(times.values()) == {None} or any(
+                v is not None and (type(v) is not int or not 0 <= v <= 86400) for v in times.values()):
+            raise ValueError("a target is 0 to 86400 seconds, or null on the days it doesn't hold")
+        out.append({"category": cat.strip(), **times})
+    return out
 
-    def __init__(self, path):
-        self.path = path
+
+class Kept:
+    """A list the owner edits from the dashboard, in a JSON file {"version", <key>: [...]}: each
+    save names the version it replaces, so two parents editing at once don't undo each other."""
+
+    def __init__(self, path, key, clean):
+        self.path, self.key, self.clean = path, key, clean
         self.lock = threading.Lock()
         self.seen = self.doc = None
 
     def read(self):
-        """{"version", "rules"}, read again when the file changes; Unreadable for a damaged file:
-        answered as empty, the dashboard would offer to save over the owner's rules with nothing."""
+        """{"version", <key>}, read again when the file changes; Unreadable for a damaged file:
+        answered as empty, the dashboard would offer to save over the owner's list with nothing."""
         stamp = file_stamp(self.path)
         with self.lock:
             if stamp == self.seen and self.doc is not None:
                 return self.doc
             if stamp is None:
-                doc = {"version": 0, "rules": []}
+                doc = {"version": 0, self.key: []}
             else:
                 try:
                     with open(self.path, encoding="utf-8") as f:
                         doc = json.load(f)
                     if not isinstance(doc, dict) or type(doc.get("version")) is not int:
-                        raise ValueError("not a rules file")
-                    doc = {"version": doc["version"], "rules": clean_rules(doc.get("rules"))}
+                        raise ValueError(f"not a {self.key} file")
+                    doc = {"version": doc["version"], self.key: self.clean(doc.get(self.key))}
                 except (OSError, ValueError, RecursionError) as e:
-                    raise Unreadable(f"{self.path} can't be read: {e}") from e
+                    raise Unreadable(self.path, e) from e
             self.seen, self.doc = stamp, doc
             return doc
 
-    def write(self, version, rules):
-        write_private(self.path, json.dumps({"version": version, "rules": rules}, ensure_ascii=False, indent=1))
+    def write(self, version, items):
+        write_private(self.path, json.dumps({"version": version, self.key: items}, ensure_ascii=False, indent=1))
+
+
+class Categories(Kept):
+    """The rules that put apps and sites into categories, in categories.json: {"version", "rules"}.
+    The first that matches wins. A pattern matches a name case-insensitively and may use * and ?;
+    a site pattern also matches its subdomains (youtube.com takes m.youtube.com)."""
+
+    def __init__(self, path):
+        super().__init__(path, "rules", clean_rules)
 
     def matcher(self):
         """category(kind, name): the category the rules give a name, or None. With rules that
@@ -1419,7 +1480,8 @@ class Login:
     def __init__(self, users_path):
         self.users_path = users_path
         folder = os.path.dirname(os.path.abspath(users_path))
-        self.session_key = load_session_key(os.path.join(folder, "session.key"))
+        self.key_path = os.path.join(folder, "session.key")
+        self.session_key = load_session_key(self.key_path)
         self.signed_out = SignedOut(os.path.join(folder, SIGNED_OUT))
         self.cache = {}  # sha256(user:secret) -> (user, expires, users-file mtime)
         self.fail_lock = threading.Lock()
@@ -1564,6 +1626,20 @@ class Login:
         except OSError as e:
             log(f"sign-out not kept: {e}")
         return user
+
+    def rotate_key(self):
+        """Signs everyone out: a new session key, so every cookie signed with the old one is
+        refused from now on (after a lost phone, or a backup that held the key). Passwords and
+        device tokens are untouched. Written whole, as a new file that takes the old one's place."""
+        key = os.urandom(32)
+        tmp = f"{self.key_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(key)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.key_path)
+        self.session_key = key
 
     def recent_failures(self, addr, now):
         """This address's wrong logins within FAIL_WINDOW_S. Under fail_lock."""
@@ -1758,7 +1834,8 @@ class App:
             log("XRNMONI_TOKEN is short; device tokens (token add) are safer")
         self.tokens = Tokens(os.path.join(data, "tokens.json"), legacy_token)
         self.categories = Categories(os.path.join(data, "categories.json"))
-        self.categories_lock = threading.Lock()
+        self.targets = Kept(os.path.join(data, "targets.json"), "targets", clean_targets)
+        self.kept_lock = threading.Lock()
         self.downloads = Downloads(os.path.join(data, "downloads"))
         self.monitors = Monitors(os.path.join(data, "viewers.json"))
         self.changes = Changes()
@@ -1816,6 +1893,22 @@ class App:
                 and not self.store.booted(d["device"], newest[2], now + AHEAD_S):
             return None
         return {"since": d["last_seen"]}
+
+    def day_of(self, d, since, until, category, now):
+        """The Day of device [d] (from Store.devices) between [since] and [until], and its No data
+        stretches."""
+        day = Day(self.store.rows(d["device"], since, until), since, until, category)
+        if until > now:
+            # Today: the time since its last event is missing only once the device has gone
+            # silent; till then its next post is on its way.
+            end = now if self.silence(d, now) else max((c[1] for c in day.covered), default=since)
+        else:
+            end = until
+        android = (d.get("os") or "").lower() == "android"
+        blind = blind_since(self.store.statuses(d["device"])) if android else None
+        gaps = day.no_data(end, self.store.before(d["device"], since, skip=after_word(android)),
+                           android=android, blind=blind, later=self.store.arrived_after(d["device"], until))
+        return day, gaps
 
     def now_doing(self, device):
         """What [device] last said it was doing: its event that reached furthest, and the page that
@@ -2055,9 +2148,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/viewers":
             return self.get_viewers() if self.owner() else None
         reads = {"/api/devices": self.get_devices, "/api/day": self.get_day, "/api/days": self.get_days,
+                 "/api/coverage": self.get_coverage,
                  "/api/detail": self.get_detail, "/api/activity": self.get_activity,
                  "/api/export": self.get_export, "/api/summary": self.get_summary,
-                 "/api/categories": self.get_categories, "/api/changes": self.get_changes}
+                 "/api/categories": self.get_categories, "/api/targets": self.get_targets,
+                 "/api/changes": self.get_changes}
         if path not in reads:
             return self.send(404, "not found")
         if not self.viewer():
@@ -2066,7 +2161,7 @@ class Handler(BaseHTTPRequestHandler):
             return reads[path](self.query())
         except Unreadable as e:
             log(str(e))
-            return self.send(503, "the category rules can't be read")
+            return self.send(503, f"{e.name} can't be read")
         except sqlite3.Error as e:
             log(f"database: {e}")
             return self.send(503, "the database can't be read")
@@ -2141,32 +2236,32 @@ class Handler(BaseHTTPRequestHandler):
                                "rejected": rejected, "device": device})
 
     def do_PUT(self):
-        if self.route() != "/api/categories":
+        kept = {"/api/categories": self.app.categories, "/api/targets": self.app.targets}.get(self.route())
+        if kept is None:
             return self.send(404, "not found")
-        if not self.owner():  # a monitor watches; the rules are the owner's
+        if not self.owner():  # a monitor watches; the rules and targets are the owner's
             return None
         doc = self.body()
         if doc is None:
             return None
         try:
-            rules = clean_rules(doc.get("rules") if isinstance(doc, dict) else None)
+            items = kept.clean(doc.get(kept.key) if isinstance(doc, dict) else None)
         except ValueError as e:
             return self.send(400, str(e))
         want = (self.headers.get("If-Match") or "").strip()
         if not want:
             return self.send(428, "If-Match required")
-        app = self.app
-        with app.categories_lock:
+        with self.app.kept_lock:
             try:
-                cur = app.categories.read()
+                cur = kept.read()
             except Unreadable as e:
                 log(str(e))
-                return self.send(503, "the category rules can't be read")
+                return self.send(503, f"{e.name} can't be read")
             if want != "*" and want.removeprefix("W/").strip('"') != str(cur["version"]):
                 return self.send(412, "changed since you read it", headers={"ETag": f'"{cur["version"]}"'})
             version = cur["version"] + 1
-            app.categories.write(version, rules)
-        return self.send_json({"version": version, "rules": rules}, {"ETag": f'"{version}"'})
+            kept.write(version, items)
+        return self.send_json({"version": version, kept.key: items}, {"ETag": f'"{version}"'})
 
     def post_token(self):
         """Makes a device token for a new device, for the owner: answered this once, kept only as a hash."""
@@ -2242,6 +2337,28 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(404, "no such monitor")
         return self.send_json({"ok": True})
 
+    def end_sessions(self):
+        """Signs every browser out, for the owner, by a new session key; the owner's own browser
+        gets a cookie made with it, so the page that asked stays signed in. Only when this hub has
+        its own users file: a shared file's key signs the other services' cookies too, and they keep
+        it in memory."""
+        user = self.owner()
+        if not user:
+            return None
+        if not self.app.owns_users:
+            return self.send(409, "this dashboard shares its sign-in with other services; delete "
+                                  "session.key beside the users file and restart them all")
+        try:
+            self.app.login.rotate_key()
+        except OSError as e:
+            log(f"session key: {e}")
+            return self.send(503, "the session key can't be written")
+        log(f"every sign-in ended by {user}")
+        headers = {}
+        if self.headers.get("X-Xrn-Client"):
+            headers["Set-Cookie"] = session_cookie(self.app.login.make_session(user), SESSION_S, self.secure_cookie())
+        return self.send_json({"ok": True}, headers)
+
     def delete_device(self, name):
         """Removes a device for good, for the owner only: its tokens are revoked, and everything it
         sent is deleted. The parents try xrnmoni on their own devices first and remove those before
@@ -2278,6 +2395,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.delete_viewer(path[len("/api/viewers/"):])
         if path.startswith("/api/devices/"):
             return self.delete_device(unquote(path[len("/api/devices/"):]))
+        if path == "/api/sessions":
+            return self.end_sessions()
         if path != "/api/session":
             return self.send(404, "not found")
         # Emptying the browser's cookie alone left any copy of it signing in for its full 30 days.
@@ -2306,32 +2425,36 @@ class Handler(BaseHTTPRequestHandler):
         for d in self.app.store.devices():
             if q.get("device") is not None and d["device"] != q["device"]:
                 continue
-            day = Day(self.app.store.rows(d["device"], since, until), since, until, category)
+            day, gaps = self.app.day_of(d, since, until, category, now)
             doc = day.answer(timeline)
-            if until > now:
-                # Today: the time since its last event is missing only once the device has gone
-                # silent; till then its next post is on its way.
-                end = now if self.app.silence(d, now) else max((c[1] for c in day.covered), default=since)
-            else:
-                end = until
-            android = (d.get("os") or "").lower() == "android"
-            blind = blind_since(self.app.store.statuses(d["device"])) if android else None
-            gaps = day.no_data(end, self.app.store.before(d["device"], since, skip=after_word(android)),
-                               android=android, blind=blind, later=self.app.store.arrived_after(d["device"], until))
             doc["nodata"] = round(sum(b - a for a, b in gaps), 1)
             if timeline:
                 doc["gaps"] = gaps
             out.append({"device": d["device"], "os": d["os"], **doc})
         return self.send_json({"since": since, "until": until, "devices": out})
 
+    def get_coverage(self, q):
+        """How much of each day (bounds, as /api/days) each device recorded: `length` (up to now),
+        `recorded`, `stopped` (Not recording) and `nodata` (No data), in seconds. The rest of a day
+        was the device off, asleep before it said so, or before its first event: nothing missing."""
+        bounds = day_bounds(q)
+        now = time.time()
+        out = []
+        for d in self.app.store.devices():
+            if q.get("device") is not None and d["device"] != q["device"]:
+                continue
+            days = []
+            for since, until in zip(bounds, bounds[1:]):
+                day, gaps = self.app.day_of(d, since, until, lambda kind, name: None, now)
+                stopped = day.totals.get(STOPPED, 0.0)
+                days.append({"length": round(max(0.0, min(until, now) - since), 1),
+                             "recorded": round(spanned(day.covered) - stopped, 1), "stopped": round(stopped, 1),
+                             "nodata": round(sum(b - a for a, b in gaps), 1)})
+            out.append({"device": d["device"], "os": d["os"], "days": days})
+        return self.send_json({"bounds": bounds, "devices": out})
+
     def get_days(self, q):
-        try:
-            bounds = [float(b) for b in q.get("bounds", "").split(",")]
-        except ValueError:
-            raise BadQuery("bounds must be numbers") from None
-        if not 2 <= len(bounds) <= MAX_DAYS + 1 or any(not math.isfinite(b) for b in bounds) \
-                or any(b >= c for b, c in zip(bounds, bounds[1:])) or bounds[-1] - bounds[0] > MAX_RANGE_S:
-            raise BadQuery(f"bounds must be 2 to {MAX_DAYS + 1} rising times, at most 62 days apart")
+        bounds = day_bounds(q)
         category = self.app.categories.matcher()
         days = [{"since": b, "until": c, "devices": {}} for b, c in zip(bounds, bounds[1:])]
         for name in self.app.device_names(q.get("device")):
@@ -2481,7 +2604,13 @@ class Handler(BaseHTTPRequestHandler):
         return None
 
     def get_categories(self, q):
-        doc = self.app.categories.read()
+        return self.send_kept(self.app.categories)
+
+    def get_targets(self, q):
+        return self.send_kept(self.app.targets)
+
+    def send_kept(self, kept):
+        doc = kept.read()
         etag = f'"{doc["version"]}"'
         if (self.headers.get("If-None-Match") or "").strip().removeprefix("W/") == etag:
             return self.send(304, headers={"ETag": etag})
@@ -2534,6 +2663,18 @@ class Handler(BaseHTTPRequestHandler):
 
 class BadQuery(ValueError):
     pass
+
+
+def day_bounds(q):
+    """bounds=t0,t1,...: the days [t0, t1), [t1, t2), ..., at most MAX_DAYS of them."""
+    try:
+        bounds = [float(b) for b in q.get("bounds", "").split(",")]
+    except ValueError:
+        raise BadQuery("bounds must be numbers") from None
+    if not 2 <= len(bounds) <= MAX_DAYS + 1 or any(not math.isfinite(b) for b in bounds) \
+            or any(b >= c for b, c in zip(bounds, bounds[1:])) or bounds[-1] - bounds[0] > MAX_RANGE_S:
+        raise BadQuery(f"bounds must be 2 to {MAX_DAYS + 1} rising times, at most 62 days apart")
+    return bounds
 
 
 def time_range(q, limit):

@@ -776,6 +776,45 @@ class SessionTest(HubTest):
         made_there = other.make_session("alex")
         self.assertEqual(200, self.read_with(f"xrnmoni_session={made_there}")[0])
 
+    def test_signing_everyone_out_ends_every_cookie_but_the_owners_new_one(self):
+        # After a lost phone, or a backup that held session.key: every sign-in, the owner's and the
+        # monitors', ends at once, from People.
+        import bcrypt
+
+        with open(self.users, "a") as f:
+            f.write("gran:" + bcrypt.hashpw(b"grandma-pass-1", bcrypt.gensalt(4)).decode() + "\n")
+        self.app.monitors.add("gran")
+        _, mine, _ = self.sign_in()
+        _, lost_phone, _ = self.sign_in()
+        _, grans, _ = self.sign_in("gran", "grandma-pass-1")
+        with open(os.path.join(self.data, "session.key"), "rb") as f:
+            old_key = f.read()
+        for cookie in (mine, lost_phone, grans):
+            self.assertEqual(200, self.read_with(cookie)[0])
+        # A monitor can't; nor can a page on another site.
+        status, _, _ = self.call("DELETE", "/api/sessions", auth=None, headers={"Cookie": grans, "X-Xrn-Client": "xrnmoni"})
+        self.assertEqual(403, status)
+        status, _, _ = self.call("DELETE", "/api/sessions", auth=None,
+                                 headers={"Cookie": mine, "X-Xrn-Client": "xrnmoni", "Origin": "https://elsewhere.example"})
+        self.assertEqual(403, status)
+        self.assertEqual(200, self.read_with(lost_phone)[0])
+        status, body, h = self.call("DELETE", "/api/sessions", auth=None, headers={"Cookie": mine, "X-Xrn-Client": "xrnmoni"})
+        self.assertEqual((200, {"ok": True}), (status, json.loads(body)))
+        for cookie in (mine, lost_phone, grans):
+            self.assertEqual(401, self.read_with(cookie)[0])
+        fresh = h["Set-Cookie"].split(";")[0]
+        self.assertEqual(200, self.read_with(fresh)[0])  # the page that asked stays signed in
+        with open(os.path.join(self.data, "session.key"), "rb") as f:
+            new_key = f.read()
+        self.assertEqual(32, len(new_key))
+        self.assertNotEqual(old_key, new_key)
+        if os.name == "posix":
+            self.assertEqual(0o600, os.stat(os.path.join(self.data, "session.key")).st_mode & 0o777)
+        # The new key is the one a restart reads; passwords still sign in.
+        self.assertEqual("alex", srv.Login(self.users).check_session(fresh))
+        self.assertEqual(200, self.sign_in("gran", "grandma-pass-1")[0])
+        self.assertEqual(200, self.call("GET", "/api/devices")[0])
+
     def test_its_cookie_has_a_name_of_its_own(self):
         # The other xrn services on the same address keep their sign-in in xrn_session at Path=/.
         # Signed with xrnmoni's own key under that name, signing in here signed the browser out of
@@ -962,6 +1001,14 @@ class SharedUsersMonitorsTest(HubTest):
         self.assertFalse(self.get("/api/viewers")["manageable"])
         self.assertEqual(409, self.call("POST", "/api/viewers", {"name": "gran", "password": "longenough"})[0])
         self.assertEqual(409, self.call("DELETE", "/api/viewers/gran")[0])
+
+    def test_the_web_cant_sign_out_the_other_services(self):
+        # Their key is shared and kept in their memory: a new one here would sign this hub out of step.
+        with open(os.path.join(os.path.dirname(self.users), "session.key"), "rb") as f:
+            key = f.read()
+        self.assertEqual(409, self.call("DELETE", "/api/sessions")[0])
+        with open(os.path.join(os.path.dirname(self.users), "session.key"), "rb") as f:
+            self.assertEqual(key, f.read())
 
     def test_people_lists_only_who_watches_from_a_shared_file(self):
         # The other services' accounts in a shared file were each listed as a monitor of this
@@ -1325,6 +1372,28 @@ class DayTest(HubTest):
         self.assertEqual((T0 + 8 * 3600, T0 + 9 * 3600), (laptop["first"], laptop["last"]))
         self.assertEqual(8 * 3600, laptop["totals"]["sleep"])
 
+    def test_sittings_are_counted_and_the_longest_is_named(self):
+        # A game from 10:00 to 11:30 with a three-minute break in it is one sitting; the hour
+        # locked after it ends that one, and twenty minutes of pages at noon are a second.
+        ten = T0 + 10 * 3600
+        self.post([*(ev("app", ten + i * 60, ten + (i + 1) * 60, app="game.exe") for i in range(50)),
+                   ev("idle", ten + 3000, ten + 3180),
+                   *(ev("app", ten + 3180 + i * 60, ten + 3180 + (i + 1) * 60, app="game.exe") for i in range(37)),
+                   ev("locked", ten + 5400, ten + 7200),
+                   ev("web", ten + 7200, ten + 8400, domain="video.example")])
+        laptop = self.day()["laptop"]
+        self.assertEqual(2, laptop["sittings"])
+        self.assertEqual([ten, ten + 5400], laptop["longest"])
+        # A break of five minutes or more ends a sitting, and the figures come without the timeline too.
+        self.post([ev("app", ten + 8700, ten + 9000, app="game.exe")])
+        laptop = self.day(extra="&timeline=0")["laptop"]
+        self.assertEqual((3, [ten, ten + 5400]), (laptop["sittings"], laptop["longest"]))
+
+    def test_a_day_with_no_one_at_it_has_no_sitting(self):
+        self.post([ev("idle", T0, T0 + 600)])
+        laptop = self.day()["laptop"]
+        self.assertEqual((0, None), (laptop["sittings"], laptop["longest"]))
+
     def test_a_day_is_the_range_the_viewer_sends(self):
         # The viewer's own midnights: an evening running past one is split between the two days.
         self.post([ev("app", T0 - 1800, T0 + 1800, app="code")])
@@ -1436,6 +1505,38 @@ class GapTest(HubTest):
 
     def device(self, name="laptop"):
         return {d["device"]: d for d in self.get("/api/devices")["devices"]}[name]
+
+    def coverage(self, days=2, start=T0):
+        bounds = ",".join(str(start + i * 86400) for i in range(days + 1))
+        return {d["device"]: d["days"] for d in self.get(f"/api/coverage?bounds={bounds}")["devices"]}
+
+    def test_coverage_says_how_much_of_each_day_was_recorded(self):
+        # Day one: an hour of the game, then the agent stopped for half an hour, then a gap of 20
+        # minutes nobody explains, then an hour locked and shut down. Day two: off all day.
+        self.post([ev("app", T0, T0 + 3600, app="game.exe"), ev("idle", T0 + 3000, T0 + 3600),
+                   ev("stopped", T0 + 3600, T0 + 5400, app="agent", title="paused"),
+                   ev("app", T0 + 6600, T0 + 7200, app="game.exe"), ev("locked", T0 + 7200, T0 + 10800),
+                   ev("shutdown", T0 + 10800)])
+        self.post([ev("app", T0, T0 + 600, app="chrome.exe")], token=self.pc_token, os_name="windows")
+        laptop = self.coverage()["laptop"]
+        self.assertEqual([{"length": 86400, "recorded": 3600 + 600 + 3600, "stopped": 1800, "nodata": 1200},
+                          {"length": 86400, "recorded": 0, "stopped": 0, "nodata": 0}], laptop)
+        self.assertEqual(600, self.coverage()["pc"][0]["recorded"])
+        self.assertEqual(["pc"], [d["device"] for d in self.get(f"/api/coverage?bounds={T0},{T0 + 86400}&device=pc")["devices"]])
+        # A day still going counts only up to now.
+        now = time.time()
+        today = self.coverage(1, now - 3600)["laptop"][0]
+        self.assertAlmostEqual(3600, today["length"], delta=5)
+        for bad in ("", "1", f"{T0},{T0}", ",".join(str(T0 + i) for i in range(srv.MAX_DAYS + 2))):
+            self.assertEqual(400, self.call("GET", f"/api/coverage?bounds={bad}")[0], bad)
+        self.assertEqual(401, self.call("GET", f"/api/coverage?bounds={T0},{T0 + 1}", auth=None)[0])
+
+    def test_coverage_matches_the_day_view(self):
+        self.post([ev("app", T0, T0 + 600, app="code"), ev("app", T0 + 1800, T0 + 2400, app="code"),
+                   ev("web", T0 + 1800, T0 + 2000, domain="docs.example"), ev("shutdown", T0 + 2400)])
+        day = self.day()
+        cover = self.coverage(1)["laptop"][0]
+        self.assertEqual((day["nodata"], 1200), (cover["nodata"], cover["recorded"]))
 
     def test_a_stopped_stretch_is_not_recording_and_never_erases_activity(self):
         self.post([ev("app", T0, T0 + 600, app="code"), ev("stopped", T0 + 300, T0 + 1800, app="agent", title="ended"),
@@ -1789,6 +1890,76 @@ class CategoryTest(HubTest):
         self.assertIn("can't be read", log.getvalue())
         with open(path) as f:
             self.assertEqual('{"version": 1, "rules": [{"ki', f.read())
+
+
+class TargetTest(HubTest):
+    """The daily targets per category the owner agrees with the child: kept as the rules are."""
+    viewers = ("guest",)
+
+    def put_targets(self, targets, match="*", auth=("alex", RIGHT)):
+        headers = {"If-Match": match} if match else {}
+        return self.call("PUT", "/api/targets", {"targets": targets}, headers, auth=auth)
+
+    def test_targets_need_the_version_they_replace(self):
+        status, body, headers = self.call("GET", "/api/targets")
+        self.assertEqual((200, {"version": 0, "targets": []}, '"0"'), (status, json.loads(body), headers["ETag"]))
+        games = [{"category": " Games ", "seconds": 3600}, {"category": "Video", "seconds": 5400}]
+        self.assertEqual(428, self.put_targets(games, None)[0])
+        status, body, headers = self.put_targets(games, '"0"')
+        self.assertEqual((200, '"1"'), (status, headers["ETag"]))
+        kept = [{"category": "Games", "seconds": 3600}, {"category": "Video", "seconds": 5400}]
+        self.assertEqual({"version": 1, "targets": kept}, json.loads(body))
+        self.assertEqual((412, '"1"'), (lambda r: (r[0], r[2]["ETag"]))(self.put_targets([], '"0"')))
+        self.assertEqual({"version": 1, "targets": kept}, self.get("/api/targets"))
+        self.assertEqual(304, self.call("GET", "/api/targets", headers={"If-None-Match": '"1"'})[0])
+        # The rules keep their own version.
+        self.assertEqual(0, self.get("/api/categories")["version"])
+
+    def test_a_monitor_sees_the_targets_but_only_the_owner_sets_them(self):
+        self.put_targets([{"category": "Games", "seconds": 3600}])
+        self.assertEqual(200, self.call("GET", "/api/targets", auth=("guest", GUEST))[0])
+        self.assertEqual(403, self.put_targets([], auth=("guest", GUEST))[0])
+        self.assertEqual(1, len(self.get("/api/targets")["targets"]))
+        self.assertEqual(401, self.call("GET", "/api/targets", auth=None)[0])
+
+    def test_bad_targets_are_refused(self):
+        for targets in ("x", [{"seconds": 60}], [{"category": "", "seconds": 60}], [{"category": "x" * 41, "seconds": 60}],
+                        [{"category": "Games"}], [{"category": "Games", "seconds": -1}],
+                        [{"category": "Games", "seconds": 86401}], [{"category": "Games", "seconds": 60.5}],
+                        [{"category": "Games", "seconds": True}], [{"category": "Games", "seconds": "60"}],
+                        [{"category": "Games", "seconds": 60}, {"category": "Games ", "seconds": 120}],
+                        [{"category": f"c{i}", "seconds": 60} for i in range(srv.MAX_TARGETS + 1)]):
+            self.assertEqual(400, self.put_targets(targets)[0], str(targets)[:60])
+        self.assertEqual({"version": 0, "targets": []}, self.get("/api/targets"))
+        # Nothing at all is a target too: no games on a school day.
+        self.assertEqual(200, self.put_targets([{"category": "Games", "seconds": 0}])[0])
+
+    def test_school_days_and_the_weekend_have_targets_of_their_own(self):
+        week = [{"category": "Games", "seconds": 1800, "weekend": 7200},
+                {"category": "School", "seconds": None, "weekend": 0},
+                {"category": "Video", "seconds": 5400, "weekend": None},
+                {"category": "Social", "seconds": 600}]  # as the first targets were kept: every day
+        self.assertEqual(200, self.put_targets(week)[0])
+        self.assertEqual(week, self.get("/api/targets")["targets"])
+        for bad in ({"category": "Games", "weekend": 60}, {"category": "Games", "seconds": None},
+                    {"category": "Games", "seconds": None, "weekend": None}, {"category": "Games", "seconds": 60, "weekend": 86401},
+                    {"category": "Games", "seconds": 60, "weekend": "1h"}):
+            self.assertEqual(400, self.put_targets([bad])[0], bad)
+        self.assertEqual(week, self.get("/api/targets")["targets"])
+
+    def test_damaged_targets_are_never_answered_as_none(self):
+        self.put_targets([{"category": "Games", "seconds": 3600}])
+        path = os.path.join(self.data, "targets.json")
+        with open(path, "w") as f:
+            f.write('{"version": 1, "targets": [{"ca')
+        with unittest.mock.patch("sys.stderr", new_callable=io.StringIO) as log:
+            status, body, _ = self.call("GET", "/api/targets")
+            self.assertEqual((503, b"targets.json can't be read"), (status, body))
+            self.assertEqual(503, self.put_targets([])[0])
+            self.assertEqual(200, self.call("GET", "/api/categories")[0])
+        self.assertIn("can't be read", log.getvalue())
+        with open(path) as f:
+            self.assertEqual('{"version": 1, "targets": [{"ca', f.read())
 
 
 class ExportTest(HubTest):

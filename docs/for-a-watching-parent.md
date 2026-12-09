@@ -35,6 +35,11 @@ Next time, just tap that button and sign in.
 - **Day** — the child's day so far: which apps and websites, and how long on each.
 - **Week** — the same, for the whole week.
 - A green dot means a device is being used right now.
+- **Targets** (if they were set): the time agreed with the child for, say, games, with a line
+  where the target is. The bar turns amber once the child is past it. Nothing is blocked; it's
+  there to talk about.
+- **Sittings** and **Longest**: how many times the child sat down at a device that day, and the
+  longest of those, start to end.
 - Watching videos and playing games count as screen time, even when nobody touches the
   keyboard, for up to two hours at a stretch: a video left playing all night counts for its
   first two hours, then stops.
