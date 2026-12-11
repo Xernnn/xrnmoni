@@ -2700,6 +2700,9 @@ class Server(ThreadingHTTPServer):
     """Quiet about callers that hang up: one line, not socketserver's traceback."""
 
     daemon_threads = True
+    # Five, the default, is fewer than the files a page asks for together: the rest waited a second
+    # for their next try, or were cut off.
+    request_queue_size = 128
     # On Windows SO_REUSEADDR lets a second copy bind the same port and take half the requests.
     allow_reuse_address = sys.platform != "win32"
 

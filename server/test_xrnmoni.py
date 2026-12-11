@@ -51,6 +51,21 @@ def basic(user, password):
     return "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
 
 
+class Listening(unittest.TestCase):
+    def test_requests_that_come_together_all_wait_their_turn(self):
+        """As many as come at once are let in, also while the server is busy with another."""
+        httpd = srv.Server(("127.0.0.1", 0), srv.Handler)  # listening, and not answering yet
+        callers = []
+        try:
+            for _ in range(60):
+                callers.append(socket.create_connection(httpd.server_address, timeout=0.5))
+        finally:
+            for c in callers:
+                c.close()
+            httpd.server_close()
+        self.assertEqual(60, len(callers))
+
+
 class HubTest(unittest.TestCase):
     legacy = ""
     viewers = ()
@@ -662,7 +677,6 @@ class LoginTest(HubTest):
             time.sleep(0.3)
             return real(header)
 
-        self.httpd.request_queue_size = 64
         with unittest.mock.patch.object(srv, "FAIL_LIMIT", 3), \
                 unittest.mock.patch.object(self.app.login, "check_basic", slow):
             burst = [threading.Thread(target=lambda n=n: answers.append(
