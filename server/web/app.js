@@ -470,9 +470,8 @@ async function dayView() {
     targets,
     allCats: merge(every.map((d) => d.categories)),
   };
-  const total = shown.reduce((a, d) => a + d.active, 0);
   const hero = h("section", { class: "hero" },
-    h("div", { class: "v", text: dur(total) }),
+    h("div", { class: "v", text: dur(day.active) }),
     h("div", { class: "k", text: "Active" }),
     shown.length > 1 ? h("div", { class: "per" }, shown.map((d) => h("span", {}, `${d.device} `, h("b", { text: dur(d.active) })))) : null);
   return [hero, ...shown.map((d) => deviceCard(d, ctx)), ...quiet];
@@ -768,7 +767,9 @@ async function weekView() {
   const colourOf = (n) => palette.get(n) || "var(--other)";
   const labelOf = (n) => (byCat ? n || "Other" : n);
   const order = new Map(names.map((n, i) => [n, i]));
-  const dayTotal = parts.map((p) => p.reduce((a, [, s]) => a + s, 0));
+  // The child's time each day, an hour on two devices at once counted once: the column is that high,
+  // and its parts share it out.
+  const dayTotal = days.days.map((day) => day.active);
   const max = Math.max(3600, ...dayTotal);
   const step = niceStep(max);
   const top = Math.ceil(max / step) * step;
@@ -827,7 +828,7 @@ async function weekView() {
     apps: colours("app", topNames(all.map((d) => d.apps))),
     cats: colours("cat", topNames(all.map((d) => d.categories))),
   };
-  const weekTotal = all.reduce((a, d) => a + d.active, 0);
+  const weekTotal = week.active;
   const hero = h("section", { class: "hero" },
     h("div", { class: "v", text: dur(weekTotal) }),
     h("div", { class: "k", text: `${dayLabel(keys[0], { day: "numeric", month: "short" })} – ${dayLabel(keys[6], { day: "numeric", month: "short" })}` }),
