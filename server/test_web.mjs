@@ -373,3 +373,20 @@ test("the week's figure, its columns and its table count that hour once too", ()
   assert.deepEqual(out.cap, ["1h"]);
   assert.equal(out.height, "100%"); // of an axis an hour high
 });
+
+test("saving the rules says Saved on the page drawn again after it, until the next change", () => {
+  const out = onPage("#v=rules", {
+    "api/devices": HUB, "api/targets": { targets: [] }, "api/day": { active: 0, devices: [] },
+    "api/categories": { rules: [{ kind: "app", pattern: "code", category: "School" }] },
+  }, `const said = () => byClass("msg").map(text); // the targets' first, then the rules'
+    const button = (label) => all().filter((el) => el.tag === "button" && text(el) === label).at(-1);
+    const before = said();
+    const old = button("Save");
+    button("Add").listeners.click();
+    await old.listeners.click();
+    await settle();
+    const saved = [said(), button("Save") !== old];
+    button("Add").listeners.click();
+    return { before, saved, changed: said() };`);
+  assert.deepEqual(out, { before: ["", ""], saved: [["", "Saved"], true], changed: ["", ""] });
+});

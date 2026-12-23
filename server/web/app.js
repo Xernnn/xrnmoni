@@ -916,6 +916,8 @@ async function rulesView() {
         return;
       }
       etag = put.headers.get("ETag");
+      // Drawn again for what the rules now leave without a category; that page says it, if it's still this one.
+      if (state.view === "rules") notice = "Saved";
       render();
     } catch {
       msg.textContent = "Server unreachable";
