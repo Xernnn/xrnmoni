@@ -18,9 +18,11 @@ may not strip that prefix. Standard library only, plus `bcrypt` to read the user
     DELETE /api/sessions              signs everyone out (the owner only): a new session key, and a
                                       new cookie for the browser that asked
     GET    /api/devices               each device: when it was last heard from, what it's doing
-    GET    /api/day?since=&until=     per device: the timeline, active time, apps, sites, categories
+    GET    /api/day?since=&until=     per device: the timeline, active time, apps, sites, categories; and
+                                      the active time of them together, an hour on two counted once
                                       (timeline=0: the figures without the timeline)
-    GET    /api/days?bounds=t0,t1,..  per day (t0-t1, t1-t2, ...) and device: active time, categories
+    GET    /api/days?bounds=t0,t1,..  per day (t0-t1, t1-t2, ...) and device: active time, categories; and
+                                      per day the active time of them together
     GET    /api/coverage?bounds=t0,t1,..  per device and day: how much was recorded, not recorded, no data
     GET    /api/detail?since=&until=&app=|site=|category=
                                       the window titles or pages behind one row, with time
@@ -726,6 +728,11 @@ def spanned(intervals):
     return total
 
 
+def active_together(days):
+    """The active time of several devices' [days] (Day), an hour on two of them at once counted once."""
+    return round(spanned(span for day in days for span in day.spans), 1)
+
+
 def add(table, key, seconds):
     table[key] = table.get(key, 0.0) + seconds
 
@@ -746,6 +753,7 @@ class Day:
     def __init__(self, rows, since, until, category, want=None):
         self.category = category
         self.active = 0.0
+        self.spans = []  # [start, end] of each stretch of active time, exactly: what several devices' days share
         self.totals = {}
         self.apps, self.sites, self.categories = {}, {}, {}
         self.details = {}  # the titles or pages behind [want] = ("app"|"site"|"category", name)
@@ -897,6 +905,10 @@ class Day:
                     self.stretch(self.segments, x, y, STOPPED, stop[2], None)
                 continue
             self.active += d
+            if self.spans and self.spans[-1][1] == x:
+                self.spans[-1][1] = y
+            else:
+                self.spans.append([x, y])
             # A few minutes away (a drink, the door) don't end a sitting; a longer break does.
             if self.sittings and x - self.sittings[-1][1] < SITTING_BREAK_S:
                 self.sittings[-1][1] = y
@@ -2421,17 +2433,18 @@ class Handler(BaseHTTPRequestHandler):
         now = time.time()
         category = self.app.categories.matcher()
         timeline = q.get("timeline") != "0"
-        out = []
+        out, shown = [], []
         for d in self.app.store.devices():
             if q.get("device") is not None and d["device"] != q["device"]:
                 continue
             day, gaps = self.app.day_of(d, since, until, category, now)
+            shown.append(day)
             doc = day.answer(timeline)
             doc["nodata"] = round(sum(b - a for a, b in gaps), 1)
             if timeline:
                 doc["gaps"] = gaps
             out.append({"device": d["device"], "os": d["os"], **doc})
-        return self.send_json({"since": since, "until": until, "devices": out})
+        return self.send_json({"since": since, "until": until, "active": active_together(shown), "devices": out})
 
     def get_coverage(self, q):
         """How much of each day (bounds, as /api/days) each device recorded: `length` (up to now),
@@ -2457,15 +2470,19 @@ class Handler(BaseHTTPRequestHandler):
         bounds = day_bounds(q)
         category = self.app.categories.matcher()
         days = [{"since": b, "until": c, "devices": {}} for b, c in zip(bounds, bounds[1:])]
+        shown = [[] for _ in days]
         for name in self.app.device_names(q.get("device")):
             rows = self.app.store.rows(name, bounds[0], bounds[-1])
-            for day in days:
+            for day, of_day in zip(days, shown):
                 part = [r for r in rows if r[5] < day["until"] and r[6] >= day["since"]]
                 if part:
-                    doc = Day(part, day["since"], day["until"], category).answer(timeline=False)
+                    of_day.append(Day(part, day["since"], day["until"], category))
+                    doc = of_day[-1].answer(timeline=False)
                     day["devices"][name] = {"active": doc["active"], "totals": doc["totals"],
                                             "categories": doc["categories"], "apps": doc["apps"][:5],
                                             "sites": doc["sites"][:5]}
+        for day, of_day in zip(days, shown):
+            day["active"] = active_together(of_day)
         return self.send_json({"days": days})
 
     def get_detail(self, q):

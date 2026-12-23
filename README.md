@@ -245,7 +245,8 @@ that). The screenshots in this README come from it. Delete the folder afterwards
 ## The dashboard
 
 - **Day**: every device with a timeline of the day (apps, idle, locked, asleep, and
-  the browser's pages below), active time, how many **sittings** and the **longest** (active
+  the browser's pages below), active time (at the top, all of them together: an hour on two
+  at once counts once), how many **sittings** and the **longest** (active
   time with no break of five minutes or more), first and last active moment, the day's
   **targets**, top apps and sites, the split by category, and what it's doing now with how
   long ago it was last heard from. It follows new events as agents post them, and moves to the new day at
@@ -260,7 +261,8 @@ that). The screenshots in this README come from it. Delete the folder afterwards
 - **People** (the owner): the monitors' sign-ins, and as **no access** any other account in the
   hub's own users file; **Sign out everywhere**.
 - **Week**: a column per day stacked by device (or by category), the same figures as a
-  table, and the week's apps, sites and categories.
+  table, and the week's apps, sites and categories. A day's total counts an hour on two devices
+  at once once; each device's, app's and category's own figure has all of its time.
 - Any app, site or category opens to the window titles or pages behind it.
 - **Rules**: the daily **targets** per category, one time for Monday to Friday and one for
   the weekend; category rules (an app's name or a site, first match wins, `*` and `?`
@@ -642,8 +644,8 @@ cookie. Times are epoch seconds; each read takes `device=` for one device.
 |---|---|
 | `GET /api/devices` | each device, when it was last heard from, its `version`, `now`: what it's doing, `statuses`: each part's newest, and `silent`: `{"since"}` when it is not heard from |
 | `DELETE /api/devices/<name>` | the owner only: revokes the device's tokens and deletes everything it sent |
-| `GET /api/day?since=&until=` | per device: `active`, `totals` by type, `apps`, `sites`, `categories`, `first`, `last`, `sittings` (stretches of active time with no break of 5 minutes), `longest` (`[start, end]` of the longest, or null), `nodata` (seconds), and the timeline (`segments`, `web`, `marks`, `gaps`; `timeline=0` leaves it out) |
-| `GET /api/days?bounds=t0,t1,…` | per day (`t0`–`t1`, `t1`–`t2`, …) and device: active time, totals, categories, top apps and sites |
+| `GET /api/day?since=&until=` | per device: `active`, `totals` by type, `apps`, `sites`, `categories`, `first`, `last`, `sittings` (stretches of active time with no break of 5 minutes), `longest` (`[start, end]` of the longest, or null), `nodata` (seconds), and the timeline (`segments`, `web`, `marks`, `gaps`; `timeline=0` leaves it out); beside `devices`, `active`: their active time together, an hour on two at once counted once |
+| `GET /api/days?bounds=t0,t1,…` | per day (`t0`–`t1`, `t1`–`t2`, …) and device: active time, totals, categories, top apps and sites; and per day `active`, the devices' active time together |
 | `GET /api/coverage?bounds=t0,t1,…` | per device and day: `length` (up to now), `recorded` (any event, each moment once), `stopped` and `nodata`, in seconds |
 | `GET /api/detail?since=&until=&app=` | an app's window titles with time; `site=` a site's pages; `category=` a category's apps and sites |
 | `GET /api/activity?since=&until=` | the events themselves, newest first (`limit=`, up to 20,000) |

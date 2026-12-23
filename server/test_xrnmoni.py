@@ -1440,6 +1440,27 @@ class DayTest(HubTest):
                     ",".join(str(T0 + i) for i in range(srv.MAX_DAYS + 2))):
             self.assertEqual(400, self.call("GET", f"/api/days?bounds={bad}")[0], bad)
 
+    def test_an_hour_on_two_devices_at_once_is_one_hour(self):
+        self.post([ev("app", T0 + 3600, T0 + 7200, app="code"), ev("idle", T0 + 7200, T0 + 9000), ev("app", T0 + 9000, T0 + 9600, app="code")])
+        self.post([ev("app", T0 + 5400, T0 + 8100, app="game.exe")], token=self.pc_token)  # half of it beside the laptop, and past it
+        doc = self.get(f"/api/day?since={T0}&until={T0 + 86400}")
+        self.assertEqual({"laptop": 4200, "pc": 2700}, {d["device"]: d["active"] for d in doc["devices"]})
+        self.assertEqual(4500 + 600, doc["active"])
+        self.assertEqual(2700, self.get(f"/api/day?since={T0}&until={T0 + 86400}&device=pc&timeline=0")["active"])
+        self.assertEqual(0, self.get(f"/api/day?since={T0 - 86400}&until={T0}")["active"])
+
+    def test_the_weeks_days_count_shared_time_once_on_either_side_of_midnight(self):
+        # The viewer's days: the second here is the 25 hours of one on which the clocks go back.
+        bounds = [T0, T0 + 86400, T0 + 86400 + 25 * 3600, T0 + 3 * 86400 + 3600]
+        midnight = bounds[1]
+        self.post([ev("app", midnight - 1200, midnight + 1800, app="code"), ev("app", bounds[2] - 3600, bounds[2] - 1800, app="code")])
+        self.post([ev("app", midnight - 600, midnight + 2400, app="game.exe"), ev("app", bounds[2] - 2700, bounds[2] + 300, app="game.exe")],
+                  token=self.pc_token)
+        days = self.get("/api/days?bounds=" + ",".join(map(str, bounds)))["days"]
+        self.assertEqual([1200, 2400 + 3600, 300], [d["active"] for d in days])
+        self.assertEqual([1200 + 600, 3600 + 2400 + 2700, 300], [sum(d["active"] for d in day["devices"].values()) for day in days])
+        self.assertEqual(sum(d["active"] for d in days), self.get(f"/api/day?since={bounds[0]}&until={bounds[-1]}&timeline=0")["active"])
+
     def test_a_row_opens_to_its_titles_or_pages(self):
         self.post([ev("app", T0, T0 + 600, app="code", title="a.py"), ev("app", T0 + 600, T0 + 700, app="code", title="b.py"),
                    ev("app", T0 + 700, T0 + 800, app="code", title="a.py"),

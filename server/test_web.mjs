@@ -307,3 +307,86 @@ test("a locked-out token says the minutes the hub gives, as the sign-in does", (
   const out = execFileSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8" });
   assert.equal(JSON.parse(out), "Too many tries · 3 min");
 });
+
+// ---- the dashboard (web/app.js), in the same stand-in, in a node of its own ------------------------
+
+// Opens the dashboard at [hash] with [answers] by path and runs [code]; what that returns. [code] has
+// text(el), byClass(name) and settle(). Each PUT is answered as saved.
+function onPage(hash, answers, code) {
+  const script = `const FakeElement = ${FakeElement};
+    class El extends FakeElement {
+      constructor(tag) { super(tag); this.dataset = {}; this.hidden = false; this.classList = { remove() {}, toggle() {} }; }
+      append(...kids) { super.append(...kids.flat()); }
+      remove() {}
+    }
+    const root = new El("div");
+    globalThis.document = { getElementById: () => root, createElement: (tag) => new El(tag), createElementNS: (_, tag) => new El(tag),
+      documentElement: { dataset: {} }, querySelectorAll: () => [], addEventListener() {}, hidden: false };
+    globalThis.localStorage = { getItem: () => null, setItem() {} };
+    globalThis.location = { hash: ${JSON.stringify(hash)} };
+    globalThis.window = { addEventListener() {} };
+    globalThis.setInterval = () => 0;
+    const answers = ${JSON.stringify(answers)};
+    globalThis.fetch = async (url, opts = {}) => {
+      const path = url.split("?")[0];
+      if (path === "api/changes") return new Promise(() => {});
+      return { ok: true, status: 200, headers: { get: () => '"1"' }, text: async () => "", json: async () => answers[path] };
+    };
+    const settle = () => new Promise((r) => setTimeout(r, 20));
+    const text = (el) => (el.textContent || "") + el.children.map((kid) => (typeof kid === "string" ? kid : text(kid))).join("");
+    const all = () => [...root.walk()];
+    const byClass = (name) => all().filter((el) => el.className === name);
+    await import(${JSON.stringify(pathToFileURL(path.join(here, "web", "app.js")).href)});
+    await settle();
+    const out = await (async () => { ${code} })();
+    console.log(JSON.stringify(out));
+    process.exit(0);`;
+  return JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8" }));
+}
+
+const device = (name, active) => ({
+  device: name, os: "linux", active, totals: { app: active }, apps: [["code", active, null]], sites: [], categories: [["", active]],
+  first: 0, last: active, sittings: 1, longest: [0, active], nodata: 0, segments: [], web: [], marks: [], gaps: [],
+});
+const HUB = { devices: [], now: 1794000000, seq: 1, owner: true };
+
+test("an hour on two devices at once is an hour in the day's figure, and each device keeps its own", () => {
+  const out = onPage("#d=2026-11-04", {
+    "api/devices": HUB, "api/targets": { targets: [] },
+    "api/day": { active: 3600, devices: [device("laptop", 3600), device("phone", 3600)] },
+  }, `return [text(byClass("hero")[0].children[0]), text(byClass("per")[0])];`);
+  assert.deepEqual(out, ["1h 0m", "laptop 1h 0mphone 1h 0m"]);
+});
+
+test("the week's figure, its columns and its table count that hour once too", () => {
+  const both = { laptop: device("laptop", 3600), phone: device("phone", 3600) };
+  const out = onPage("#v=week&d=2026-11-04", {
+    "api/devices": HUB,
+    "api/day": { active: 3600, devices: Object.values(both) },
+    "api/days": { days: Array.from({ length: 7 }, (_, i) => (i === 2 ? { active: 3600, devices: both } : { active: 0, devices: {} })) },
+  }, `const rows = all().filter((el) => el.tag === "tr").map((row) => row.children.map(text));
+    return { hero: text(byClass("hero")[0].children[0]), wednesday: rows[3].slice(1), week: rows.at(-1).slice(1),
+      cap: byClass("cap").map(text), height: byClass("stack")[2].style.height };`);
+  assert.equal(out.hero, "1h 0m");
+  assert.deepEqual(out.wednesday, ["1h 0m", "1h 0m", "1h 0m"]);
+  assert.deepEqual(out.week, ["1h 0m", "1h 0m", "1h 0m"]);
+  assert.deepEqual(out.cap, ["1h"]);
+  assert.equal(out.height, "100%"); // of an axis an hour high
+});
+
+test("saving the rules says Saved on the page drawn again after it, until the next change", () => {
+  const out = onPage("#v=rules", {
+    "api/devices": HUB, "api/targets": { targets: [] }, "api/day": { active: 0, devices: [] },
+    "api/categories": { rules: [{ kind: "app", pattern: "code", category: "School" }] },
+  }, `const said = () => byClass("msg").map(text); // the targets' first, then the rules'
+    const button = (label) => all().filter((el) => el.tag === "button" && text(el) === label).at(-1);
+    const before = said();
+    const old = button("Save");
+    button("Add").listeners.click();
+    await old.listeners.click();
+    await settle();
+    const saved = [said(), button("Save") !== old];
+    button("Add").listeners.click();
+    return { before, saved, changed: said() };`);
+  assert.deepEqual(out, { before: ["", ""], saved: [["", "Saved"], true], changed: ["", ""] });
+});
