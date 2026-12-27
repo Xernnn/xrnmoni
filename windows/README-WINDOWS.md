@@ -13,13 +13,16 @@ main [README](../README.md)).
 
 ## 1. Before you start
 
-- **A device token for this PC.** On the dashboard: **Devices**, type a name (`den-pc`),
-  **Add**, **Copy** (or on the hub: `python3 server/xrnmoni.py token add den-pc --data
-  <hub data folder>`). The PC takes that name on the dashboard.
-- **The hub's address**, with its path if it has one: `https://hub.example.net/xrnmoni`.
+- **A setup code for this PC.** On your own device, on the dashboard: **Devices**, type a
+  name (`den-pc`), **Add**. It shows a code such as `ABCD-2345`, good for an hour. The PC
+  takes that name on the dashboard.
+- **The hub's address and the device token.** On this PC open `<hub>/get`, type the code,
+  **Show**: the page has **Hub** and **Token**, each with **Copy**, for the installer. Leave
+  it open. (Or on the hub: `python3 server/xrnmoni.py token add den-pc --data <hub data
+  folder>`.)
 - **The files**, any of:
-  - the **Windows** download on the hub's Get page (`<hub>/get`, opened with the device
-    token), or the `xrnmoni-windows-<version>.zip` of a release: the package below;
+  - **Download** on that same page, or the `xrnmoni-windows-<version>.zip` of a release: the
+    package below;
   - this repository's folder (the installer finds Python 3.10+, or installs it for the
     user with winget), or
   - the **`xrnmoni-windows`** package, from the Artifacts of a CI run (Actions, the latest
@@ -28,7 +31,9 @@ main [README](../README.md)).
     `powershell -ExecutionPolicy Bypass -File windows\build-exe.ps1`
     (it ends up in `windows\dist\xrnmoni-windows`).
 
-Copy the folder anywhere on the PC (Downloads is fine): the installer copies what it needs.
+Extract a zip first (right-click it, **Extract All**): opened from inside it, `install.bat`
+only says so. The folder can be anywhere (Downloads is fine): the installer copies what it
+needs, and it can be deleted afterwards.
 
 ## 2. Install
 
@@ -41,10 +46,9 @@ powershell -ExecutionPolicy Bypass -File windows\install.ps1
 
 Double-click it in the account it should record; never **Run as administrator** (it
 refuses, as the agent would then run for the administrator). It asks for the hub's address,
-then the device token, and checks the token with the hub before it changes anything: a
-refused token or an address that isn't the hub stops it with nothing installed (or, on an
-update, nothing changed), so running it again asks again. The PC takes the name the token
-was made for. Then it:
+then the device token, and checks both with the hub before it changes anything. If the hub
+doesn't answer or refuses the token, it asks again on the spot, on an update too. The PC
+takes the name the token was made for. Then it:
 
 1. finds Python, or installs Python 3.13 for this user with winget (not with `-UseExe`);
 2. copies the agent to `%LOCALAPPDATA%\xrnmoni\app` with a venv beside it (or the exe to
@@ -56,7 +60,11 @@ was made for. Then it:
    only while they are signed in, not elevated, `pythonw.exe` (or the exe) so there is no
    window, no time limit, kept running on battery, and started again within 5 minutes if
    it stops;
-5. starts it, and prints the secret to give the extension.
+5. starts it, waits up to a minute for the hub to take its first report, and prints the
+   secret to give the extension.
+
+It ends with **Done. The hub has this PC's first report.** If it says **Installed, but not
+recording yet** instead, it says why and shows the end of the log.
 
 Every question can be answered on the command line instead, for example:
 
@@ -68,7 +76,7 @@ Every question can be answered on the command line instead, for example:
 |---|---|
 | `-HubUrl`, `-DeviceToken` | the answers to the two questions |
 | `-DeviceName` | the PC's name, only for a hub older than 1.2.2 (newer ones name it from the token) |
-| `-Reconfigure` | ask again (otherwise a second run keeps the settings) |
+| `-Reconfigure` | ask both questions again though the hub takes the old answers, to move to another hub or name (otherwise a second run keeps the settings) |
 | `-BridgeOrigin <origin>` | let one more browser's extension post (see 3) |
 | `-UseExe`, `-ExePath <exe>` | install `xrnmoni-agent.exe` instead of Python and a venv |
 | `-Python <python.exe>` | use this Python |
@@ -76,12 +84,22 @@ Every question can be answered on the command line instead, for example:
 | `-WithHub`, `-HubBind`, `-HubPort`, `-HubArgs` | also run a hub on this PC (see 8) |
 
 Several people use the PC? Run the installer once while signed in as each of them; each
-gets their own task, config and device token.
+gets their own task, config and device token. Two of them signed in at the same time
+(**Switch user**) can't share the extension's port: the second one's pages aren't recorded and
+the dashboard shows **Browser bridge · port busy** for it, until the first signs out. To avoid that, give one
+of them another port (see 9).
 
-The exe isn't signed, so SmartScreen may say "Windows protected your PC" when you first
-run a script from a downloaded folder: **More info**, **Run anyway**. If antivirus
-quarantines `xrnmoni-agent.exe`, restore it and allow
-`%LOCALAPPDATA%\xrnmoni\bin`, or use the Python install instead.
+**If Windows stops it**
+
+- *SmartScreen, "Windows protected your PC"*: the files aren't signed. **More info**, **Run
+  anyway**.
+- *Smart App Control* (Windows 11 only: Windows Security, **App & browser control**, **Smart App
+  Control settings**): when it is **On**, unsigned programs don't run and there is no "Run
+  anyway". xrnmoni needs it **Off**. That lowers the PC's protection for everything, not only for
+  xrnmoni. An up-to-date Windows 11 25H2 or later can turn it on again; an older one may have to
+  be reset for that.
+- *Antivirus*: if it takes `xrnmoni-agent.exe` away, restore it, allow
+  `%LOCALAPPDATA%\xrnmoni`, and double-click `install.bat` again; or use the Python install.
 
 ## 3. Browser extension (website time)
 
@@ -99,14 +117,18 @@ extension origins listed there (`bridge_origins`).
    origin.
 3. **Details**: turn on **Allow in Incognito** (Edge: **Allow in InPrivate**), then open
    **Extension options**.
-4. Paste the secret the installer printed into **Secret** (it is also `bridge_secret` in
-   `%APPDATA%\xrnmoni\config.toml`), leave **Port** at 8129 unless you changed
-   `bridge_port`, and **Save**.
-5. Browse for a minute. **Last post** on the options page should say `200`.
+4. Paste the secret the installer printed into **Secret**, leave **Port** at 8129 unless you
+   changed `bridge_port`, and **Save**. (Window closed already? Double-click `install.bat`
+   again: it keeps the settings and prints the secret. In `config.toml` it is sealed.)
+5. Browse for a minute. **Last post** on the options page should say `200 · hub ok`.
 
 **Origin** on the options page is `chrome-extension://jiogollbnlahboaadnimlllpohpmgnaa`;
-it is in `bridge_origins` already. Chrome may ask at startup about developer-mode
-extensions; keep it.
+it is in `bridge_origins` already. Leave **Developer mode** on: with it off, Chrome turns the
+extension off. The browser may ask at startup about developer-mode extensions; keep it.
+
+**A child's Google account.** Chrome signed in with an account supervised by Family Link
+doesn't take an unpacked extension. Use Edge on that PC, or a Chrome profile without that
+account.
 
 **Firefox**
 
@@ -146,21 +168,40 @@ at the dashboard's apps for a browser you didn't expect.
 
 ## 4. Every day
 
-Nothing to do. `windows\status.bat` shows whether it runs and reaches the hub.
-`windows\stop-xrnmoni.bat` stops it until `windows\start-xrnmoni.bat` (also across
-logons); the scripts are in `%LOCALAPPDATA%\xrnmoni\app\windows` too.
+Nothing to do. These are in `%LOCALAPPDATA%\xrnmoni\app\windows`; double-click:
+
+| File | What it does |
+|---|---|
+| `status.bat` | shows whether it runs and reaches the hub |
+| `update.bat` | installs the hub's newer version, if there is one |
+| `stop-xrnmoni.bat`, `start-xrnmoni.bat` | stops it, also across logons, until it is started |
+| `install.bat` | asks again for what the hub doesn't take, and prints the extension's secret |
+| `uninstall.bat` | removes it (see 6) |
 
 While the hub can't be reached, events wait in `%LOCALAPPDATA%\xrnmoni\spool.sqlite`
 (up to 30 days) and are sent when it can. Locking the PC, being idle and sleep are
 recorded as such, not as time in the last app. Store apps (Calculator, Settings) are named
-after their own program, not `ApplicationFrameHost.exe`; a window running as
+after their own program, not `ApplicationFrameHost.exe`; Minecraft Java and the Store's
+Roblox after the game, not `javaw.exe` and `Windows10Universal.exe`; a window running as
 administrator is named after its program too, or `elevated` if Windows won't say.
+
+A browser's window title is kept only where it says whether the window is private: Edge and
+Firefox. Chrome, Chromium, Brave, Vivaldi and Opera don't say, so only their time is kept, and
+their pages come from the extension, which knows.
 
 ## 5. Update
 
-Copy the newer folder (or package) to the PC and run `windows\install.bat` again. It stops the agent politely, replaces the program, keeps the settings and
-unsent events, and starts it again. Then reload the extension: `chrome://extensions`,
-xrnmoni, the reload arrow (Firefox: reload it in `about:debugging`).
+Double-click `%LOCALAPPDATA%\xrnmoni\app\windows\update.bat`. It asks this PC's own hub for
+its **Windows** file and, if that is newer, downloads it, checks its SHA-256 and installs it.
+Otherwise it says **Up to date**. The settings and unsent events stay. Under **Devices** the
+dashboard shows **Update** and the version when a newer one waits.
+
+Without `update.bat` (1.2.3 and older), or with a newer copy of the folder: run its
+`windows\install.bat`.
+
+In Chrome, Edge and Brave the extension then loads its new version by itself within a minute of
+browsing. Coming from 1.2.3 or older, press its reload arrow once in `chrome://extensions`. In
+Firefox reload it in `about:debugging`, or install the new `.xpi`.
 
 ## 6. Uninstall
 
@@ -214,17 +255,20 @@ posts**), whether the extension's port is open, and the end of the log.
   stopped with an error, which is at the end of `agent.log`.
 - *`agent.log` says "another xrnmoni agent is already running in this session"*: it is
   running; see the processes in status.
-- *The log ends with an error about `config.toml`*: run the installer with `-Reconfigure`.
+- *The log ends with an error about `config.toml`*: fix the line it names, or delete the file
+  and double-click `install.bat`, which asks for the address and a token again and prints a new
+  secret for the extension.
 - *With `-UseExe` it never starts*: antivirus may have quarantined the exe (see 2).
 
 **The hub isn't reached**
 
 - *status's **token** line says "hub not reachable"*: open `<hub address>/healthz` in a browser on this PC;
   it should show `{"ok":true}`. If not, the address (with its path) is wrong, or the PC
-  can't reach the hub (VPN, firewall, the hub is down). Fix the address with
-  `install.bat -Reconfigure`.
+  can't reach the hub (VPN, firewall, the hub is down). Double-click `install.bat`: it
+  asks for the address again.
 - *status's **token** line says "token refused", or `agent.log` shows 401 or 403*: the token is wrong or
-  revoked. Make a new one on the dashboard (**Devices**) and run `install.bat -Reconfigure`.
+  revoked. Make a new one on the dashboard (**Devices**, the same name) and double-click
+  `install.bat`: it asks for the token again.
 - *`agent.log` shows certificate (SSL) errors while the browser opens the hub fine*: an
   antivirus that inspects HTTPS is in the way; turn its HTTPS scanning off for
   `pythonw.exe` / `xrnmoni-agent.exe`.
@@ -233,16 +277,18 @@ posts**), whether the extension's port is open, and the end of the log.
 **Websites aren't recorded**
 
 - The options page's **Last post** says what happened to the last report:
-  - *no secret set*: paste the secret (`bridge_secret` in `config.toml`) and Save;
+  - *no secret set*: double-click `install.bat`, paste the secret it prints, and Save;
   - *agent offline*: the agent isn't running, or **Port** isn't its `bridge_port`;
   - *403*: this browser's origin isn't in `bridge_origins`, or the secret is wrong;
     `agent.log` says which ("refused ..." or "sent no or the wrong X-Xrnmoni-Secret").
     Add the origin with `install.bat -BridgeOrigin <origin>`.
-- status says *nothing listens on 127.0.0.1:8129*: the agent isn't running, or another
-  program has that port; set another `bridge_port` in `config.toml`, the same port on the
-  options page, and run `start-xrnmoni.bat` after `stop-xrnmoni.bat`.
-- Private windows are recorded only with **Allow in Incognito / InPrivate / Private
-  Windows** turned on.
+- status says *nothing listens on 127.0.0.1:8129*: the agent isn't running.
+- The dashboard shows **Browser bridge · port busy**: another program, or another account's agent, has it.
+  Add `bridge_port = 8130` to `config.toml`, put the same port on the options page, and run
+  `stop-xrnmoni.bat`, then `start-xrnmoni.bat`.
+- The extension is gone or off after a restart: turn **Developer mode** on again (see 3).
+- Private windows' time under the site **Private** needs **Allow in Incognito / InPrivate /
+  Private Windows** turned on. Without it only the browser's own time is there.
 
 **Moving from the first installer** (the one that needed "Run as administrator"): run the
 new one as the user to record. It removes the old elevated task if Windows lets it, and

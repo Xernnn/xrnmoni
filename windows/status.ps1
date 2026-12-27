@@ -42,11 +42,11 @@ Show 'hub' $hub
 if ($check -and $check.Device) { Show 'device' $check.Device }
 else { Show 'device' (Read-XrnConfigValue 'device') }
 if ($hub -and -not $token) {
-    Show 'token' 'missing, or sealed for another Windows account: run install.bat -Reconfigure' 'Red'
+    Show 'token' 'missing, or sealed for another Windows account: double-click install.bat' 'Red'
 } elseif ($check) {
     switch ($check.Result) {
         'accepted'      { Show 'token' 'token accepted' 'Green' }
-        'refused'       { Show 'token' 'token refused: make a new one on the dashboard (Devices)' 'Red' }
+        'refused'       { Show 'token' 'token refused: make a new one on the dashboard (Devices), then double-click install.bat' 'Red' }
         'locked out'    { Show 'token' 'refused for 15 minutes after too many wrong tokens' 'Red' }
         'wrong address' { Show 'token' 'not checked: the hub address answers, but not as an xrnmoni hub' 'Red' }
         default         { Show 'token' 'hub not reachable' 'Yellow' }
