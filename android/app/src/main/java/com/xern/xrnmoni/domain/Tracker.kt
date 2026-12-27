@@ -47,8 +47,9 @@ data class Act(val pkg: String, val cls: String? = null)
  * boot (SystemClock.elapsedRealtime) at the last run, for [Tracker.clock]. [offset]: how far the
  * phone's clock is ahead of the time (ms), from the changes seen; every time sent has it taken off.
  * [anchored]: the boot in which this state was last checked against the hub's clock
- * ([Tracker.rebase]); the history is read only in that boot. [wokeAt]: the last `wake` point's
- * time, in the phone's clock.
+ * ([Tracker.rebase]); the history is read only in that boot. [began]: when that boot began, in the
+ * phone's clock, until the history is read past it. [wokeAt]: the last `wake` point's time, in the
+ * phone's clock.
  */
 @Serializable
 data class TrackState(
@@ -65,6 +66,7 @@ data class TrackState(
     val elapsed: Long? = null,
     val offset: Long = 0,
     val anchored: String? = null,
+    val began: Long? = null,
     val wokeAt: Long? = null,
 ) {
     /**
@@ -88,14 +90,12 @@ data class Step(val state: TrackState, val events: List<Event>)
  * still open at the end of a run sends its whole pieces; the last, partial one waits for the next.
  *
  * [install]: this install's own random id, so two phones never make the same event id (the hub's
- * ids are unique across devices). [currentBoot]: when this boot began; a DEVICE_STARTUP of this
- * boot is left to [bootEvent], which reports it once per boot.
+ * ids are unique across devices).
  */
 class Tracker(
     private val install: String,
     private val zone: ZoneId,
     private val label: (String) -> String = { it },
-    private val currentBoot: Long? = null,
 ) {
     /** Reads [usage] from [begin] up to [end] (ms, end excluded) on from [state]. */
     fun run(state: TrackState, usage: List<Usage>, begin: Long, end: Long): Step {
@@ -105,15 +105,42 @@ class Tracker(
             // History was skipped (more than the phone keeps): what was open ends where the phone was
             // last seen, and nothing is known about what came between. The clock is as it was.
             s = close(s, maxOf(s.alive, s.open?.sent ?: 0), out)
-            s = TrackState(cursor = begin, offset = s.offset, boot = s.boot, wall = s.wall, elapsed = s.elapsed, anchored = s.anchored)
+            s = TrackState(cursor = begin, offset = s.offset, boot = s.boot, wall = s.wall, elapsed = s.elapsed, anchored = s.anchored, began = s.began)
         }
-        for (u in usage.sortedBy { it.time }) {
-            if (u.time < s.cursor || u.time >= end) continue
+        val records = usage.filter { it.time >= s.cursor && it.time < end }.sortedBy { it.time }
+        unseenStart(s, records)?.let { s = started(s, it, out) }
+        for (u in records) {
+            if (s.began.let { it != null && it <= u.time }) s = thisBoot(s, out)
             s = apply(s, u, out)
             s = settle(s, u.time, out)
         }
+        if (s.began.let { it != null && it < end }) s = thisBoot(s, out)
         s = s.copy(cursor = maxOf(s.cursor, end), alive = maxOf(s.alive, end))
         return Step(flushWhole(s, end, out), out)
+    }
+
+    /**
+     * When a boot no run saw began, if the power was lost before it: Android then writes a shutdown at
+     * its last save, which was read long before, so a startup comes with no shutdown first, and the
+     * records before it (the lock screen's, kept until the first unlock) are that boot's already. Only
+     * where this boot is a later one ([TrackState.began]); a startup of its own is no such thing.
+     */
+    private fun unseenStart(s: TrackState, records: List<Usage>): Long? {
+        val began = s.began ?: return null
+        val first = records.firstOrNull { it.type == UsageType.DEVICE_SHUTDOWN || it.type == UsageType.DEVICE_STARTUP }
+        return records.firstOrNull()?.time?.takeIf { first?.type == UsageType.DEVICE_STARTUP && it < began }
+    }
+
+    private fun thisBoot(s: TrackState, out: MutableList<Event>) = started(s, maxOf(s.began ?: 0, s.cursor), out).copy(began = null)
+
+    /**
+     * The phone started at [t]. With no shutdown before it (the power lost, a crash, Android 9, which
+     * records none) it was off from when it was last seen, not in the app that was in front then. What
+     * shows after it, the lock screen too, the history says: a phone may have none.
+     */
+    private fun started(s: TrackState, t: Long, out: MutableList<Event>): TrackState {
+        val off = if (s.screenOn) settle(s.copy(screenOn = false), maxOf(s.alive, s.open?.sent ?: 0), out) else s
+        return settle(off.copy(screenOn = true, locked = false, resumed = emptyList(), paused = emptyList()), t, out)
     }
 
     /**
@@ -163,8 +190,12 @@ class Tracker(
      * A cursor still ahead of the clock, which no change explains, would read nothing until the clock
      * caught up: reading starts again from now, and the offset moves by that much where the hub
      * couldn't say.
+     *
+     * It runs once a boot, so this is also where the boot is noted: [began], when it began in the
+     * phone's clock as it is now, for [run] to end what came before it there, once. (The clock less the
+     * time since boot, it comes out a little different each time.)
      */
-    fun rebase(state: TrackState, skew: Long?, wall: Long, boot: String): Step {
+    fun rebase(state: TrackState, skew: Long?, wall: Long, boot: String, began: Long? = null): Step {
         val out = mutableListOf<Event>()
         var s = state
         if (skew != null) {
@@ -182,7 +213,7 @@ class Tracker(
             out += clockPoint(back, wall - offset, boot, "reset")
             s = TrackState(cursor = wall, offset = offset, boot = s.boot, wall = s.wall, elapsed = s.elapsed)
         }
-        return Step(s.copy(anchored = boot), out)
+        return Step(s.copy(anchored = boot, began = began), out)
     }
 
     /** [s] with its times in the phone's clock moved by [by] ms, as Android moves the history. */
@@ -190,6 +221,7 @@ class Tracker(
         cursor = s.cursor + by,
         alive = s.alive + by,
         open = s.open?.let { it.copy(start = it.start + by, sent = it.sent + by) },
+        began = s.began?.plus(by),
         wokeAt = s.wokeAt?.plus(by),
     )
 
@@ -242,14 +274,13 @@ class Tracker(
         }
         UsageType.DEVICE_SHUTDOWN -> {
             out += point("shutdown", u.time, u.time, s.offset)
-            s.copy(screenOn = false, resumed = emptyList(), paused = emptyList())
+            s.copy(screenOn = false, locked = false, resumed = emptyList(), paused = emptyList())
         }
         UsageType.DEVICE_STARTUP -> {
-            // No shutdown before it (the battery ran out, a crash): the phone was off from when it
-            // was last seen, not in the app that was in front then.
-            val off = if (s.screenOn) settle(s.copy(screenOn = false), maxOf(s.alive, s.open?.sent ?: 0), out) else s
-            if (currentBoot == null || u.time < currentBoot - BOOT_SLACK_MS) out += point("boot", u.time, u.time, s.offset)
-            off.copy(screenOn = true, locked = true, resumed = emptyList(), paused = emptyList())
+            // Written at the first unlock, somewhere among the records of it. An earlier boot's says that
+            // it was; this boot's is left to [bootEvent], which reports it once.
+            if (s.began != null) out += point("boot", u.time, u.time, s.offset)
+            s.copy(screenOn = true)
         }
         else -> s
     }
@@ -350,9 +381,6 @@ class Tracker(
     companion object {
         /** The most activities kept each way: no phone shows more at once, and a record can go missing. */
         const val ACTS = 8
-
-        /** A DEVICE_STARTUP this close to the boot time is this boot's. */
-        const val BOOT_SLACK_MS = 5 * 60_000L
 
         /**
          * When to run after the screen goes off (ms after it): the first reads the screen going off,

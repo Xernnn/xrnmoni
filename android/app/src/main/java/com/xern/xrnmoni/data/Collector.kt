@@ -68,7 +68,7 @@ class Collector(
     fun collect(r: Round) {
         val now = r.now
         val bootMs = now - r.elapsed
-        val tracker = Tracker(memo.installId, zone(), label, currentBoot = bootMs)
+        val tracker = Tracker(memo.installId, zone(), label)
         // The clock first, with or without usage access: a change moves the state with the history.
         val clock = tracker.clock(track.read() ?: TrackState(cursor = now - FIRST_MS), now, r.elapsed, r.boot)
         var state = clock.state
@@ -88,7 +88,7 @@ class Collector(
                 HubAnswer.Refused -> return
                 HubAnswer.None -> if (r.elapsed < WAIT_MS) return else null
             }
-            val step = tracker.rebase(state, skew, now, r.boot)
+            val step = tracker.rebase(state, skew, now, r.boot, began = bootMs)
             state = step.state
             outbox.add(step.events, now - state.offset)
             track.write(state)

@@ -270,14 +270,14 @@ class TrackerTest {
     }
 
     @Test fun aShutdownIsAPointAndThePhoneSleepsUntilItStartsAgain() {
-        val tracker = Tracker("install-a", zone, { labels[it] ?: it }, currentBoot = at(12, 0))
         val usage = listOf(
             Usage(at(10, 0), ACTIVITY_RESUMED, "com.example.chat"),
             Usage(at(10, 0, 20), DEVICE_SHUTDOWN, "android"),
             Usage(at(10, 1, 50), DEVICE_STARTUP, "android"),
+            Usage(at(10, 2, 10), KEYGUARD_SHOWN, "android"),
             Usage(at(10, 2, 30), KEYGUARD_HIDDEN, "android"),
         )
-        val step = tracker.run(state(at(9, 59)), usage, at(9, 59), at(10, 3))
+        val step = tracker.run(state(at(9, 59)).copy(began = at(12, 0)), usage, at(9, 59), at(10, 3))
         assertEquals(
             listOf(
                 listOf("app", "Chat", secs(at(10, 0)), secs(at(10, 0, 20))),
@@ -286,7 +286,8 @@ class TrackerTest {
                 listOf("sleep", null, secs(at(10, 1, 20)), secs(at(10, 1, 50))),
                 // an earlier boot than this one, so the history reports it
                 listOf("boot", null, secs(at(10, 1, 50)), secs(at(10, 1, 50))),
-                listOf("locked", null, secs(at(10, 1, 50)), secs(at(10, 2, 30))),
+                // locked from when the history says so: a phone with no lock screen never does
+                listOf("locked", null, secs(at(10, 2, 10)), secs(at(10, 2, 30))),
             ),
             shape(step.events).sortedWith(compareBy({ it[2] as Double }, { it[0] as String })),
         )
@@ -295,8 +296,8 @@ class TrackerTest {
     @Test fun aStartupWithNoShutdownEndsTheAppWhereThePhoneWasLastSeen() {
         val one = tracker.run(state(at(9, 59)), listOf(Usage(at(10, 0), ACTIVITY_RESUMED, "com.example.chat")), at(9, 59), at(10, 1, 30))
         assertEquals(at(10, 1, 30), one.state.alive)
-        // The battery ran out; nothing until the phone starts again at noon.
-        val two = tracker.run(one.state, listOf(Usage(at(12, 0), DEVICE_STARTUP, "android")), at(10, 1, 30), at(12, 0, 10))
+        // The power was lost; nothing until the phone starts again at noon, and this boot is a later one.
+        val two = tracker.run(one.state.copy(began = at(13, 0)), listOf(Usage(at(12, 0), DEVICE_STARTUP, "android")), at(10, 1, 30), at(12, 0, 10))
         val kinds = shape(two.events)
         assertEquals(listOf("app", "Chat", secs(at(10, 1)), secs(at(10, 1, 30))), kinds.first())
         val sleep = two.events.filter { it.type == "sleep" }
@@ -304,12 +305,11 @@ class TrackerTest {
         assertEquals(listOf("boot", null, secs(at(12, 0)), secs(at(12, 0))), shape(two.events.filter { it.type == "boot" }).single())
         assertEquals(secs(at(12, 0)), sleep.last().end, 0.0)
         assertEquals(secs(at(12, 0) - at(10, 1, 30)), sleep.sumOf { it.duration }, 1e-6)
-        assertEquals("locked", two.state.open?.type)
+        assertNull(two.state.open) // on, and nothing yet says what shows
     }
 
     @Test fun aStartupOfThisBootIsLeftToTheBootEvent() {
-        val tracker = Tracker("install-a", zone, currentBoot = at(10, 0))
-        val step = tracker.run(state(at(9, 59)), listOf(Usage(at(10, 0, 30), DEVICE_STARTUP, "android")), at(9, 59), at(10, 1))
+        val step = tracker.run(state(at(9, 59)).copy(began = at(10, 0)), listOf(Usage(at(10, 0, 30), DEVICE_STARTUP, "android")), at(9, 59), at(10, 1))
         assertTrue(step.events.none { it.type == "boot" })
         val boot = tracker.bootEvent(at(10, 0), 57)
         assertEquals(boot.id, tracker.bootEvent(at(10, 0) + 400, 57).id) // the boot time moves a little between starts

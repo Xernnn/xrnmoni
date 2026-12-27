@@ -8,6 +8,7 @@ import com.xern.xrnmoni.data.Round
 import com.xern.xrnmoni.data.TrackFile
 import com.xern.xrnmoni.domain.Event
 import com.xern.xrnmoni.domain.Usage
+import com.xern.xrnmoni.domain.UsageType.ACTIVITY_PAUSED
 import com.xern.xrnmoni.domain.UsageType.ACTIVITY_RESUMED
 import com.xern.xrnmoni.domain.UsageType.ACTIVITY_STOPPED
 import com.xern.xrnmoni.domain.UsageType.DEVICE_SHUTDOWN
@@ -56,7 +57,7 @@ class CollectorTest {
         override fun noteRead(at: Long) {}
     }
 
-    private inner class Phone(private val history: List<Usage>) {
+    private inner class Phone(var history: List<Usage>) {
         var shift = 0L
         var online = true
         var canAsk = true
@@ -66,11 +67,13 @@ class CollectorTest {
         var allowed = true
         var dated = true // the hub's answers carry a Date
         var refused = false // the hub refuses the token
+        var sway = 0L // how much the clock less the time since boot moves from one round to the next
+        private var rounds = 0
 
         fun round(now: Long, wake: Boolean = false) = collector.collect(
             Round(
                 now = now + shift,
-                elapsed = now - bootAt,
+                elapsed = now - bootAt + if (rounds++ % 2 == 0) sway else -sway,
                 boot = boot,
                 allowed = allowed,
                 health = { mapOf("usage access" to if (allowed) "ok" else "off") },
@@ -168,6 +171,125 @@ class CollectorTest {
         aDayWithAReboot(0)
         assertTheDay(queued(), at(11, 0))
         assertTrue(queued().none { it.type == "clock" })
+    }
+
+    /** Minutes in each app, and "locked", in what was queued. */
+    private fun minutes(): Map<String, Double> = intervals(queued()).filter { it.type != "sleep" }
+        .groupBy { it.title ?: it.type }.mapValues { (_, e) -> Math.round(e.sumOf { it.duration } / 6) / 10.0 }
+
+    @Test fun thePowerLostInAnAppIsTimeOffNotTimeInTheApp() {
+        // A game from 10:00; the power goes at 10:30:30, the history last saved at 10:20. On again at
+        // 18:00, the PIN at 18:05: the lock screen's record waited for it, with its own time, and the
+        // startup is written only then, after it.
+        val game = listOf(Usage(at(10, 0), ACTIVITY_RESUMED, "com.example.game", "Play"))
+        val phone = Phone(game)
+        phone.sway = 300
+        phone.rounds(at(10, 1), at(10, 30))
+        phone.history = game + listOf(
+            Usage(at(10, 20), DEVICE_SHUTDOWN, "android"),
+            Usage(at(18, 0, 20), KEYGUARD_SHOWN, "android"),
+            Usage(at(18, 5), DEVICE_STARTUP, "android"),
+            Usage(at(18, 5) + 400, KEYGUARD_HIDDEN, "android"),
+            Usage(at(18, 5) + 600, ACTIVITY_RESUMED, "com.example.maps", "Map"),
+            Usage(at(18, 15), ACTIVITY_PAUSED, "com.example.maps", "Map"),
+            Usage(at(18, 15), SCREEN_NON_INTERACTIVE, "android"),
+        )
+        phone.reboot(at(18, 0), "count 6")
+        phone.rounds(at(18, 5, 20), at(18, 20, 20))
+        // Up to the last round before the power went; the rest of that minute nobody saw.
+        assertEquals(mapOf("com.example.game" to 30.0, "locked" to 4.7, "com.example.maps" to 10.0), minutes())
+        val sleep = intervals(queued()).filter { it.type == "sleep" }
+        assertEquals(secs(at(18, 0) - phoneLastSeen()), sleep.filter { it.end <= secs(at(18, 0)) + 1 }.sumOf { it.duration }, 1.0)
+        assertEquals(1, queued().count { it.type == "boot" && it.start > secs(at(17, 0)) })
+    }
+
+    private fun phoneLastSeen() = at(10, 30) - Collector.LAG_MS
+
+    @Test fun aPhoneWithNoLockScreenIsNotLockedAfterARestart() {
+        // Android writes the lock screen's records only when it changes, and here it never shows.
+        val phone = Phone(
+            listOf(
+                Usage(at(10, 0), ACTIVITY_RESUMED, "com.example.game", "Play"),
+                Usage(at(10, 30), DEVICE_SHUTDOWN, "android"),
+                Usage(at(10, 31, 15), DEVICE_STARTUP, "android"),
+                Usage(at(10, 32), ACTIVITY_RESUMED, "com.example.game", "Play"),
+                Usage(at(11, 0), ACTIVITY_PAUSED, "com.example.game", "Play"),
+                Usage(at(11, 0), SCREEN_NON_INTERACTIVE, "android"),
+                Usage(at(11, 0, 1), ACTIVITY_STOPPED, "com.example.game", "Play"),
+                Usage(at(11, 10), SCREEN_INTERACTIVE, "android"),
+                Usage(at(11, 10, 1), ACTIVITY_RESUMED, "com.example.game", "Play"),
+                Usage(at(11, 20), SCREEN_NON_INTERACTIVE, "android"),
+            ),
+        )
+        phone.rounds(at(10, 1), at(10, 29))
+        phone.reboot(at(10, 31), "count 6")
+        phone.rounds(at(10, 32), at(11, 25))
+        assertEquals(mapOf("com.example.game" to 68.0), minutes())
+    }
+
+    @Test fun anUnlockWrittenJustBeforeTheStartupIsStillAnUnlock() {
+        // Both are written at the first unlock, by two parts of Android, in either order.
+        val phone = Phone(
+            listOf(
+                Usage(at(10, 0), ACTIVITY_RESUMED, "com.example.game", "Play"),
+                Usage(at(10, 30), DEVICE_SHUTDOWN, "android"),
+                Usage(at(10, 31, 20), KEYGUARD_SHOWN, "android"),
+                Usage(at(10, 33), KEYGUARD_HIDDEN, "android"),
+                Usage(at(10, 33) + 100, ACTIVITY_RESUMED, "com.example.game", "Play"),
+                Usage(at(10, 33) + 300, DEVICE_STARTUP, "android"),
+                Usage(at(11, 3), SCREEN_NON_INTERACTIVE, "android"),
+            ),
+        )
+        phone.rounds(at(10, 1), at(10, 29))
+        phone.reboot(at(10, 31), "count 6")
+        phone.sway = 300
+        phone.rounds(at(10, 33, 1), at(11, 10, 1)) // a round reads each in turn
+        phone.rounds(at(11, 11), at(11, 12))
+        assertEquals(mapOf("com.example.game" to 60.0, "locked" to 1.7), minutes())
+    }
+
+    @Test fun android9WhichRecordsNoShutdownOrStartupIsOffInBetweenToo() {
+        val phone = Phone(
+            listOf(
+                Usage(at(10, 0), ACTIVITY_RESUMED, "com.example.game", "Play"),
+                Usage(at(18, 0, 20), KEYGUARD_SHOWN, "android"),
+                Usage(at(18, 1, 20), KEYGUARD_HIDDEN, "android"),
+                Usage(at(18, 1, 21), ACTIVITY_RESUMED, "com.example.maps", "Map"),
+                Usage(at(18, 11, 21), SCREEN_NON_INTERACTIVE, "android"),
+            ),
+        )
+        phone.rounds(at(10, 1), at(10, 30))
+        phone.reboot(at(18, 0), "count 6")
+        phone.rounds(at(18, 2), at(18, 15))
+        assertEquals(mapOf("com.example.game" to 30.0, "locked" to 1.0, "com.example.maps" to 10.0), minutes())
+    }
+
+    @Test fun bootsXrnmoniDidNotRunInAreReadFromTheHistoryAfterwards() {
+        // The power goes at 10:30:30 in a game. Then xrnmoni isn't started (Autostart off): in that boot
+        // the child is in Maps for 20 minutes and shuts the phone down. It runs again in the next.
+        val game = listOf(Usage(at(10, 0), ACTIVITY_RESUMED, "com.example.game", "Play"))
+        val phone = Phone(game)
+        phone.rounds(at(10, 1), at(10, 30))
+        phone.history = game + listOf(
+            Usage(at(10, 20), DEVICE_SHUTDOWN, "android"),
+            Usage(at(14, 0, 20), KEYGUARD_SHOWN, "android"),
+            Usage(at(14, 5), DEVICE_STARTUP, "android"),
+            Usage(at(14, 5) + 400, KEYGUARD_HIDDEN, "android"),
+            Usage(at(14, 5) + 600, ACTIVITY_RESUMED, "com.example.maps", "Map"),
+            Usage(at(14, 25), DEVICE_SHUTDOWN, "android"),
+            Usage(at(18, 0, 20), KEYGUARD_SHOWN, "android"),
+            Usage(at(18, 5), DEVICE_STARTUP, "android"),
+            Usage(at(18, 5) + 400, KEYGUARD_HIDDEN, "android"),
+            Usage(at(18, 5) + 600, ACTIVITY_RESUMED, "com.example.chat", "Main"),
+            Usage(at(18, 15), SCREEN_NON_INTERACTIVE, "android"),
+        )
+        phone.reboot(at(18, 0), "count 7")
+        phone.rounds(at(18, 6), at(18, 20))
+        assertEquals(
+            mapOf("com.example.game" to 30.0, "locked" to 9.3, "com.example.maps" to 20.0, "com.example.chat" to 10.0),
+            minutes(),
+        )
+        assertEquals(listOf(at(8, 0), at(14, 5), at(18, 0)).map(::secs), queued().filter { it.type == "boot" }.map { it.start }.sorted())
     }
 
     @Test fun offlineAfterABootTheHistoryWaitsForTheHubsClock() {
