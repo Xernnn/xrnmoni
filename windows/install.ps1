@@ -5,8 +5,9 @@
 #   powershell -ExecutionPolicy Bypass -File install.ps1
 #
 # It asks for the hub's address and this PC's device token, in that order (the Get page on the
-# hub shows both), and checks the token with the hub before changing anything: the hub's answer
-# also names the PC. Then:
+# hub shows both), and checks them with the hub before changing anything, asking again on the
+# spot for an address that doesn't answer or a token the hub refuses, also on an update: the
+# hub's answer also names the PC. Then:
 #   1. finds Python 3.10+ (or installs it for this user with winget),
 #   2. copies the agent to %LOCALAPPDATA%\xrnmoni\app and makes a venv beside it,
 #   3. writes %APPDATA%\xrnmoni\config.toml (the token and the extension's secret sealed with
@@ -58,12 +59,12 @@ function Fail([string]$Text) { Write-Host $Text -ForegroundColor Red; exit 1 }
 if (Test-XrnElevated) { Fail "Double-click install.bat in the child's account; don't use Run as administrator." }
 
 # --- 0. Settings -----------------------------------------------------------------------------
-# The hub's address, then the token, as the Get page gives them, and the token checked with
-# the hub before anything is changed: a token the hub refuses, or an address that isn't the
-# hub, ends the install with this PC as it was. On an update the running copy goes on with its
-# settings; on a first install nothing is written, so the next double-click asks again.
-# Ask only for what isn't known yet, or for everything with -Reconfigure; what the command
-# line gives wins. Settings added to config.toml by hand are kept.
+# The hub's address, then the token, as the Get page gives them, and both checked with the hub
+# before anything is changed. What the hub doesn't take is asked for again here, on a first
+# install and an update alike: a double-click has no way to say -Reconfigure. What the command
+# line gives wins, and isn't asked again: then a refusal ends the install with this PC as it
+# was. Ask only for what isn't known yet, or for everything with -Reconfigure. Settings added
+# to config.toml by hand are kept.
 Step 'Settings'
 function Read-Plain([string]$Prompt, [string]$Default) {
     $shown = $Prompt
@@ -90,6 +91,17 @@ function Read-HubUrl([string]$Default) {
     Fail 'No hub address given: the Get page on the hub shows it.'
 }
 
+function Read-DeviceToken([string]$Prompt) {
+    # Pasted from the Get page on this same PC, so it is shown as it is typed.
+    $v = "$(Read-Host $Prompt)".Trim()
+    if ($v -match '^[A-Za-z0-9]{4}[\s-]?[A-Za-z0-9]{4}$') {
+        # the short code the dashboard shows for a new device: the Get page trades it for the token
+        Write-Host 'That is the setup code: type it on the Get page, which then shows the token.' -ForegroundColor Yellow
+        $v = "$(Read-Host $Prompt)".Trim()
+    }
+    return $v
+}
+
 $hadTasks = @(Get-XrnTasks).Count -gt 0
 $ask = $Reconfigure -or -not (Test-Path -LiteralPath $XrnConfig)
 $url = Read-XrnConfigValue 'server_url'
@@ -102,15 +114,14 @@ $uri = ConvertTo-HubUri $url
 if (-not $uri) { Fail "'$url' is not an http:// or https:// address." }
 $url = $url.TrimEnd('/')
 
-# The token is pasted from the Get page on this same PC, so it is shown as it is typed.
 $makeToken = $false
 if ($DeviceToken) { $token = $DeviceToken.Trim() }
 elseif ($WithHub -and ($ask -or -not $token)) { $makeToken = $true }   # by this PC's hub, below
 elseif ($ask -or -not $token) {
     $prompt = 'Device token (paste it from the Get page)'
     if ($token) { $prompt += ' [Enter keeps the current one]' }
-    $typed = Read-Host $prompt
-    if ($typed -and $typed.Trim()) { $token = $typed.Trim() }
+    $typed = Read-DeviceToken $prompt
+    if ($typed) { $token = $typed }
 }
 if (-not $token -and -not $makeToken) {
     Fail 'A device token is needed: Devices on the dashboard makes one, and the Get page shows it.'
@@ -126,32 +137,40 @@ elseif ($makeToken -and ($ask -or -not $device)) {
 if (-not $device) { $device = $env:COMPUTERNAME }
 
 # Does the hub take this token? A typo used to install "fine" and record into a spool the hub
-# refused for ever, which only agent.log showed. A hub on this PC isn't running yet: it is
-# asked once it has started, below.
+# refused for ever, which only agent.log showed; no answer at all still ended in "Done.", and
+# the wrong address stayed, as the next double-click no longer asked. A hub on this PC isn't
+# running yet: it is asked once it has started, below.
 $checkAfterStart = $WithHub -and $uri.IsLoopback
 if (-not $checkAfterStart) {
-    $tries = 0
-    while ($true) {
-        $tries++
+    $nothing = 'Nothing was installed'
+    if ($hadTasks) { $nothing = 'Nothing was changed: xrnmoni goes on as before' }
+    $again = 'double-click install.bat again'
+    for ($tries = 1; ; $tries++) {
         $check = Test-XrnToken $url $token $device
         Show-XrnToken $check.Result
-        if ($check.Result -ne 'wrong address') { break }
-        if ($HubUrl -or $tries -ge 5) {
-            Fail "Nothing was changed: $url answers, but not as an xrnmoni hub. The Get page on the hub shows its address."
+        if ($check.Result -eq 'accepted') { break }
+        if ($check.Result -eq 'locked out') { Fail "$nothing. Wait 15 minutes, then $again." }
+        if ($check.Result -eq 'refused') {
+            $typed = ''
+            if (-not $DeviceToken -and $tries -lt 6) {
+                $typed = Read-DeviceToken 'Another device token (Devices on the dashboard makes one, the Get page shows it)'
+            }
+            if (-not $typed) {
+                Fail "$nothing. Copy the token again from the Get page (Devices on the dashboard makes a new one), then $again."
+            }
+            $token = $typed
+        } else {   # a wrong address, or no answer
+            if ($HubUrl -or $tries -ge 6) {
+                if ($check.Result -eq 'wrong address') {
+                    Fail "${nothing}. $url answers, but not as an xrnmoni hub. The Get page on the hub shows its address."
+                }
+                Fail "${nothing}. $url does not answer: check the address, this PC's internet and the hub, then $again."
+            }
+            Write-Host '  (Enter tries the same address again)'
+            $url = Read-HubUrl $url
+            $uri = ConvertTo-HubUri $url
         }
-        $url = Read-HubUrl $url
-        $uri = ConvertTo-HubUri $url
     }
-    $nothing = 'Nothing was installed'
-    $again = 'double-click install.bat again'
-    if ($hadTasks) {
-        $nothing = 'Nothing was changed: xrnmoni goes on as before'
-        $again = 'run install.bat -Reconfigure'
-    }
-    if ($check.Result -eq 'refused') {
-        Fail "$nothing. Copy the token again from the Get page (Devices on the dashboard makes a new one), then $again."
-    }
-    if ($check.Result -eq 'locked out') { Fail "$nothing. Wait 15 minutes, then $again." }
     if ($check.Device) { $device = $check.Device }   # the name the hub files its posts under
 }
 if ($uri.Scheme -eq 'http' -and -not $uri.IsLoopback) {
