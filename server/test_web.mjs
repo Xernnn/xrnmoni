@@ -371,6 +371,7 @@ function onPage(hash, answers, code) {
     globalThis.location = { hash: ${JSON.stringify(hash)} };
     const listening = {};
     globalThis.window = { addEventListener: (type, fn) => (listening[type] = fn) };
+    globalThis.history = { replaceState: (_state, _title, to) => (location.hash = to) };
     const every = [];
     globalThis.setInterval = (fn) => every.push(fn);
     const later = setTimeout;
@@ -636,4 +637,20 @@ test("a device whose quiet is explained says since when it is off or asleep, not
     "api/targets": { targets: [] }, "api/day": { active: 60, devices: [quiet("laptop"), quiet("phone"), { ...device("pc", 60), segments: [[at, at + 60, "app", "code", null]] }] },
   }, `return byClass("now").map(text);`);
   assert.deepEqual(out, ["Idle", "Off since 00:05", "Asleep since 00:05"]);
+});
+
+test("a device removed since is no longer the one shown, and one that joined can be picked", () => {
+  // After Remove, the Day it had been picked on said No data under "All devices": the address still
+  // named it. And a device's first post drew its card but not its name in the picker.
+  const named = (...names) => ({ ...DEVICES["api/devices"], devices: names.map((d) => ({ device: d, os: "linux", last_seen: 1793999000, statuses: [] })) });
+  const out = onPage("#dev=old-pc&d=2026-11-04", { ...DEVICES, "api/targets": { targets: [] }, "api/day": { active: 0, devices: [] }, "api/devices": named("sam-phone") }, `
+    const asked = [];
+    const real = fetch;
+    globalThis.fetch = (url, opts) => { if (url.startsWith("api/day")) asked.push(new URLSearchParams(url.split("?")[1]).get("device")); return real(url, opts); };
+    const picked = () => all().filter((el) => el.tag === "option").map(text);
+    const first = [location.hash, picked()];
+    say["GET api/devices"] = [200, ${JSON.stringify(named("sam-laptop", "sam-phone"))}];
+    await blip();
+    return { first, asked, then: picked() };`);
+  assert.deepEqual(out, { first: ["#d=2026-11-04", ["All devices", "sam-phone"]], asked: [null], then: ["All devices", "sam-laptop", "sam-phone"] });
 });

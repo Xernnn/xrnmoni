@@ -34,6 +34,7 @@ let signedIn = false;
 let watching = false;
 let renderCount = 0;
 let refreshTimer = 0;
+let $header = null;
 let $main = null;
 let $sheet = null;
 let failed = false; // the view on screen is only an error
@@ -245,16 +246,26 @@ function readHash() {
   return { view, date, device: p.get("dev") || "", colour: p.get("c") === "cat" ? "cat" : "app" };
 }
 
-function go(change) {
-  const next = { ...state, ...change };
+function hashOf(next) {
   const p = new URLSearchParams();
   if (next.view !== "day") p.set("v", next.view);
   if (next.date !== today()) p.set("d", next.date); // without one it follows today past midnight
   if (next.device) p.set("dev", next.device);
   if (next.colour === "cat") p.set("c", "cat");
-  const hash = p.toString();
+  return p.toString();
+}
+
+function go(change) {
+  const hash = hashOf({ ...state, ...change });
   if (hash !== location.hash.slice(1)) location.hash = hash;
   else if (failed || !KEPT.has(state.view)) render();
+}
+
+// The address may still name a device that was removed since: it's every device's again.
+function leaveRemoved() {
+  if (!state.device || devices.some((d) => d.device === state.device)) return;
+  state.device = "";
+  history.replaceState(null, "", `#${hashOf(state)}`);
 }
 
 window.addEventListener("hashchange", () => {
@@ -360,7 +371,7 @@ function header() {
   const picker = h("select", { "aria-label": "Device", onchange: (e) => go({ device: e.target.value }) },
     h("option", { value: "", text: "All devices" }),
     devices.map((d) => h("option", { value: d.device, text: d.device, selected: d.device === state.device })));
-  return h("header", { class: "bar" },
+  const el = h("header", { class: "bar" },
     h("div", { class: "left" },
       h("img", { class: "tile", src: "icon.svg", alt: "xrnmoni" }),
       segmented([["day", "Day"], ["week", "Week"], ["rules", "Rules"],
@@ -379,15 +390,19 @@ function header() {
       }, icon(["M8 2.5a5.5 5.5 0 1 0 0 11a5.5 5.5 0 1 0 0-11z"], ["M8 2.5a5.5 5.5 0 0 0 0 11z", true])),
       h("button", { class: "icon-btn", type: "button", "aria-label": "Sign out", title: "Sign out", onclick: signOut },
         icon(["M6.5 2.5H3.5v11h3"], ["M10 5l3 3-3 3"], ["M13 8H6.5"]))));
+  el.dataset.devices = devices.map((d) => d.device).join("\n");
+  return el;
 }
 
 // [live]: new data for the same view, drawn over the old without a flash.
 async function render(live = false) {
   if (!signedIn || (live && KEPT.has(state.view) && !failed)) return;
   const mine = ++renderCount;
+  leaveRemoved();
   if (!live || !$main) {
     $main = h("main", { class: "loading" });
-    $app.replaceChildren(header(), $banner, $main);
+    $header = header();
+    $app.replaceChildren($header, $banner, $main);
     if ($sheet) $app.append($sheet);
   }
   let error = false;
@@ -402,6 +417,11 @@ async function render(live = false) {
   }
   if (mine !== renderCount) return;
   failed = error;
+  if (devices.map((d) => d.device).join("\n") !== $header.dataset.devices) { // its picker names them
+    const now = header();
+    $header.replaceWith(now);
+    $header = now;
+  }
   $main.classList.remove("loading");
   // A view leaves out a part with null, which replaceChildren would write on the page as "null".
   $main.replaceChildren(...[body].flat().filter((el) => el != null && el !== false));
@@ -1141,6 +1161,7 @@ async function devicesView() {
     // the child's are set up.
     const remove = info ? twice("Remove", "Remove?", () => end(`api/devices/${encodeURIComponent(t.device)}`), () => {
       devices = devices.filter((d) => d.device !== t.device);
+      leaveRemoved();
       setups.get(t.device)?.remove();
       gone(t.device);
     }) : null;
