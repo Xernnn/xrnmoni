@@ -156,7 +156,8 @@ async function heartbeat(changed = false) {
 // ---- events ----------------------------------------------------------------
 chrome.tabs.onActivated.addListener(reeval);
 chrome.tabs.onUpdated.addListener((id, info, tab) => {
-  if ((info.url || info.status === "complete" || info.audible !== undefined) && tab.active) reeval();
+  // a site that changes page without a load sets its title after its address
+  if ((info.url || info.title || info.status === "complete" || info.audible !== undefined) && tab.active) reeval();
 });
 chrome.windows.onFocusChanged.addListener(reeval);
 chrome.idle.setDetectionInterval(IDLE_SECONDS);
