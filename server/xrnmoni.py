@@ -164,6 +164,7 @@ DOWNLOAD_KINDS = (("Windows", lambda n: "windows" in n and n.endswith((".zip", "
                   ("Android", lambda n: n.endswith(".apk")),
                   ("Chrome, Edge", lambda n: "extension" in n and n.endswith(".zip")),
                   ("Firefox", lambda n: n.endswith(".xpi")))
+DOWNLOAD_VERSION = re.compile(r"-(\d+(?:\.\d+){1,3})\.")  # xrnmoni-windows-1.2.3.zip
 LINK_S = 3600  # how long a download link from /api/downloads works
 MAX_RULES = 500
 MAX_TARGETS = 100
@@ -1312,8 +1313,9 @@ class Downloads:
         return digest.hexdigest()
 
     def listing(self, now=None):
-        """[{"name", "kind", "size", "sha256", "modified", "href"}]: the newest file of each kind, in
-        DOWNLOAD_KINDS order. An older version left in the folder isn't offered."""
+        """[{"name", "kind", "version", "size", "sha256", "modified", "href"}]: the newest file of each
+        kind, in DOWNLOAD_KINDS order. An older version left in the folder isn't offered. The version
+        is the name's, or null: a device compares its own with it."""
         expires = int((now or time.time()) + LINK_S)
         try:
             names = os.listdir(self.folder)
@@ -1334,7 +1336,8 @@ class Downloads:
                 continue
             (mtime, name), path = newest[label]
             stamp = file_stamp(path)
-            out.append({"name": name, "kind": label, "size": stamp[2], "sha256": self.sha256(name, path, stamp),
+            version = DOWNLOAD_VERSION.search(name)
+            out.append({"name": name, "kind": label, "version": version and version[1], "size": stamp[2], "sha256": self.sha256(name, path, stamp),
                         "modified": int(mtime), "href": f"downloads/{name}?k={expires}.{self.mac(name, expires)}"})
         return out
 
