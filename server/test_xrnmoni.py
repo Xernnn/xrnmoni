@@ -1124,6 +1124,66 @@ class DeviceTokenTest(HubTest):
         self.assertEqual(set(made), {t["id"] for t in self.app.tokens.read()} - {self.token[8:16], self.pc_token[8:16]})
 
 
+class DamagedListsTest(HubTest):
+    """tokens.json and viewers.json, damaged by a bad disk or a bad restore."""
+
+    def damage(self, name, text):
+        path = os.path.join(self.data, name)
+        with open(path, encoding="utf-8") as f:
+            whole = f.read()
+        with open(path, "w") as f:
+            f.write(whole[:len(whole) // 2] if text is None else text)
+        return path, whole
+
+    def test_damaged_tokens_at_the_start_turn_no_device_away_and_arent_written_over(self):
+        # After a restart every agent was told 401, which stops a phone posting until a token is
+        # saved on it again, and the next Add left its own token as the only one in the file.
+        made = json.loads(self.call("POST", "/api/tokens", {"device": "sam"})[1])
+        for text in (None, "", "[]", '{"tokens": null}'):
+            path, whole = self.damage("tokens.json", text)
+            with open(path) as f:
+                left = f.read()
+            self.app.tokens = srv.Tokens(path)
+            with unittest.mock.patch.object(srv, "log"):
+                for _ in range(srv.FAIL_LIMIT + 1):  # no wrong login, so no lockout either
+                    self.assertEqual(503, self.post([])[0], text)
+                    self.assertEqual((503, b"tokens.json can't be read"), self.call("POST", "/api/setup", auth="Code " + made["code"])[:2])
+                for method, where, body in (("GET", "/api/tokens", None), ("POST", "/api/tokens", {"device": "new"}),
+                                            ("POST", "/api/tokens", {"device": "laptop", "again": True}),
+                                            ("DELETE", "/api/tokens/" + self.token[8:16], None), ("DELETE", "/api/devices/laptop", None)):
+                    self.assertEqual((503, b"tokens.json can't be read"), self.call(method, where, body)[:2], (method, where))
+            with open(path) as f:
+                self.assertEqual(left, f.read())
+            with open(path, "w") as f:
+                f.write(whole)
+            self.assertEqual(200, self.post([])[0])  # put right, without a restart
+
+    def test_tokens_read_before_the_damage_hold(self):
+        self.assertEqual(200, self.post([])[0])
+        self.damage("tokens.json", None)
+        with unittest.mock.patch.object(srv, "log"):
+            self.assertEqual(200, self.post([])[0])
+            self.assertEqual(401, self.post([], token="xrnmoni_00000000_" + "A" * 43)[0])
+            self.assertEqual(200, self.call("POST", "/api/tokens", {"device": "new"})[0])
+        self.assertEqual({"laptop", "pc", "new"}, {t["device"] for t in srv.Tokens(os.path.join(self.data, "tokens.json")).read()})
+
+    def test_a_damaged_monitors_list_isnt_written_over_and_the_owner_still_sees_the_day(self):
+        self.app.monitors.add("guest")
+        path, _ = self.damage("viewers.json", None)
+        with open(path) as f:
+            left = f.read()
+        self.app.monitors = srv.Monitors(path)
+        with unittest.mock.patch.object(srv, "log"):
+            self.assertEqual(200, self.call("GET", "/api/devices")[0])
+            self.assertEqual((503, b"viewers.json can't be read"), self.call("GET", "/api/devices", auth=("guest", GUEST))[:2])
+            self.assertEqual(503, self.call("POST", "/api/viewers", {"name": "gran", "password": "a-long-password"})[0])
+            self.assertEqual(503, self.call("DELETE", "/api/viewers/guest")[0])
+        with open(path) as f:
+            self.assertEqual(left, f.read())
+        with open(self.users) as f:
+            self.assertEqual(["alex", "guest"], [line.split(":")[0] for line in f])  # nor half done
+
+
 class NewCodeTest(HubTest):
     """One device, one name, one token: Add refuses a name in use, and New code gives the device there
     another token, its old one going on until the new one works."""

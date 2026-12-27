@@ -68,6 +68,7 @@ import base64
 import bisect
 import csv
 import fnmatch
+import functools
 import hashlib
 import hmac
 import io
@@ -1158,18 +1159,20 @@ class Tokens:
         self.found = []
 
     def read(self):
+        """The tokens kept. A damaged file leaves those read before it, or is Unreadable: taken for
+        none, it turned every device away, and the next one added was written over the rest."""
         stamp = file_stamp(self.path)
         with self.lock:
             if stamp == self.seen:
                 return self.found
         try:
             with open(self.path, encoding="utf-8") as f:
-                doc = json.load(f)
-            found = doc.get("tokens") if isinstance(doc, dict) else None
-            found = [t for t in found if isinstance(t, dict)] if isinstance(found, list) else []
+                found = [t for t in json.load(f)["tokens"] if isinstance(t, dict)]
         except FileNotFoundError:
             found = []
-        except (OSError, ValueError) as e:
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            if self.seen is None:
+                raise Unreadable(self.path, e) from e
             log(f"{self.path} can't be read, so the tokens read before it hold: {e}")
             return self.found
         with self.lock:
@@ -1279,22 +1282,19 @@ class Monitors:
         self.found = []
 
     def read(self):
-        try:
-            stamp = os.stat(self.path).st_mtime_ns, os.path.getsize(self.path)
-        except OSError:
-            stamp = None
+        """The monitors added; a damaged file as for Tokens."""
+        stamp = file_stamp(self.path)
         with self.lock:
             if stamp == self.seen:
                 return self.found
         try:
             with open(self.path, encoding="utf-8") as f:
-                doc = json.load(f)
-            found = doc.get("viewers") if isinstance(doc, dict) else None
-            found = ([v for v in found if isinstance(v, dict) and USER_NAME.fullmatch(str(v.get("name", "")))]
-                     if isinstance(found, list) else [])
+                found = [v for v in json.load(f)["viewers"] if isinstance(v, dict) and USER_NAME.fullmatch(str(v.get("name", "")))]
         except FileNotFoundError:
             found = []
-        except (OSError, ValueError) as e:
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            if self.seen is None:
+                raise Unreadable(self.path, e) from e
             log(f"{self.path} can't be read, so the monitors read before it hold: {e}")
             return self.found
         with self.lock:
@@ -1968,7 +1968,7 @@ class App:
         self.store.db.close()
 
     def is_viewer(self, user):
-        return user in self.viewers or user in self.monitors.names() or self.is_owner(user)
+        return user in self.viewers or self.is_owner(user) or user in self.monitors.names()
 
     def is_owner(self, user):
         """The users file's first user: the only one who makes and revokes device tokens."""
@@ -2063,6 +2063,18 @@ class App:
         elif top[0] == "web":
             doc.update(domain=top[4], page=top[2])
         return doc
+
+
+def answered(method):
+    """[method] of the Handler, answering 503 when a file it needs can't be read."""
+    @functools.wraps(method)
+    def run(self):
+        try:
+            return method(self)
+        except Unreadable as e:
+            log(str(e))
+            return self.send(503, f"{e.name} can't be read")
+    return run
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2266,6 +2278,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.do_GET()
 
+    @answered
     def do_GET(self):
         path = self.route()
         if path == "/health":
@@ -2294,15 +2307,13 @@ class Handler(BaseHTTPRequestHandler):
             return None
         try:
             return reads[path](self.query())
-        except Unreadable as e:
-            log(str(e))
-            return self.send(503, f"{e.name} can't be read")
         except sqlite3.Error as e:
             log(f"database: {e}")
             return self.send(503, "the database can't be read")
         except BadQuery as e:
             return self.send(400, str(e))
 
+    @answered
     def do_POST(self):
         path = self.route()
         if path == "/api/session":
@@ -2377,6 +2388,7 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_json({"ok": True, "inserted": inserted, "duplicates": len(rows) - inserted,
                                "rejected": rejected, "device": device})
 
+    @answered
     def do_PUT(self):
         kept = {"/api/categories": self.app.categories, "/api/targets": self.app.targets}.get(self.route())
         if kept is None:
@@ -2394,11 +2406,7 @@ class Handler(BaseHTTPRequestHandler):
         if not want:
             return self.send(428, "If-Match required")
         with self.app.kept_lock:
-            try:
-                cur = kept.read()
-            except Unreadable as e:
-                log(str(e))
-                return self.send(503, f"{e.name} can't be read")
+            cur = kept.read()
             if want != "*" and want.removeprefix("W/").strip('"') != str(cur["version"]):
                 return self.send(412, "changed since you read it", headers={"ETag": f'"{cur["version"]}"'})
             version = cur["version"] + 1
@@ -2445,6 +2453,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             token = self.app.codes.token(header[5:])
             if token:
+                ok = None  # while tokens.json can't be read, a right code is no wrong one
                 ok, device = self.app.tokens.device_for("Bearer " + token)
         finally:
             login.settle_guess(addr, header, ok)
@@ -2483,6 +2492,7 @@ class Handler(BaseHTTPRequestHandler):
         password = doc.get("password") if isinstance(doc, dict) else None
         if isinstance(name, str) and name == next(iter(read_names(self.app.users)), None):
             return self.send(400, "that is the owner's own account")
+        self.app.monitors.read()  # Unreadable before the account is made, not after
         try:
             add_user(self.app.users, name, password)
         except ValueError as e:
@@ -2504,9 +2514,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(404, "no such monitor")
         if name == next(iter(read_names(self.app.users)), None):
             return self.send(400, "the owner's own account stays")
-        gone = remove_user(self.app.users, name)
-        self.app.monitors.remove(name)
-        if not gone:
+        self.app.monitors.remove(name)  # first: what is left if the account can't go sees nothing
+        if not remove_user(self.app.users, name):
             return self.send(404, "no such monitor")
         return self.send_json({"ok": True})
 
@@ -2555,6 +2564,7 @@ class Handler(BaseHTTPRequestHandler):
         self.app.changes.bump()
         return self.send_json({"ok": True})
 
+    @answered
     def do_DELETE(self):
         path = self.route()
         if path.startswith("/api/tokens/"):
@@ -2929,10 +2939,9 @@ def user_cli(argv):
     if not args.name or not USER_NAME.fullmatch(args.name):
         sys.exit("give a name of letters, digits, . _ or -, starting with a letter or digit")
     if args.action == "remove":
-        gone = remove_user(path, args.name)
         # Off the monitors' list too, or the next account made with this name would watch.
         Monitors(os.path.join(args.data, "viewers.json")).remove(args.name)
-        if not gone:
+        if not remove_user(path, args.name):
             sys.exit(f"{args.name} isn't in {path}")
         print(f"Removed {args.name}.", file=sys.stderr)
         return
@@ -2997,10 +3006,11 @@ def token_cli(argv):
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     os.umask(0o077)
-    if argv[:1] == ["user"]:
-        return user_cli(argv[1:])
-    if argv[:1] == ["token"]:
-        return token_cli(argv[1:])
+    if argv[:1] in (["user"], ["token"]):
+        try:
+            return (user_cli if argv[0] == "user" else token_cli)(argv[1:])
+        except Unreadable as e:
+            sys.exit(str(e))
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--host", default="127.0.0.1", help="the address to listen on (0.0.0.0: every one)")
     p.add_argument("--port", type=int, default=DEFAULT_PORT)
