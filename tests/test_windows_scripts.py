@@ -22,6 +22,7 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WINDOWS = os.path.join(ROOT, "windows")
+PWSH = shutil.which("pwsh")   # on GitHub's runners; the scripts themselves run in Windows PowerShell 5.1
 SCOPES = {"env", "script", "global", "local", "private", "using", "function", "variable", "alias"}
 
 
@@ -223,18 +224,56 @@ class TokenCheckTest(unittest.TestCase):
         self.assertIn("elseif ($code -ge 300 -and $code -lt 500) { $result = 'wrong address' }", body)
         self.assertIn("'wrong address' {", common[common.index("function Show-XrnToken"):])
 
-    def test_done_only_when_it_runs(self):
+    def test_done_only_when_the_hub_has_a_post_from_the_agent(self):
+        # "Done." meant that a process had appeared: one an antivirus ended a second later counted
         text = read("install.ps1")
-        start = text.index("& (Join-Path $PSScriptRoot 'start.ps1')\n$started = $LASTEXITCODE -eq 0")
+        start = text.index("$since = Get-XrnNow\n& (Join-Path $PSScriptRoot 'start.ps1')")
         self.assertEqual(text.count("start.ps1')"), 1)
-        self.assertIn('if ($done) { Write-Host "`nDone." -ForegroundColor Green }', text[start:])
-        self.assertIn("if (-not $done) { exit 1 }", text[start:])
+        wait = text.index("$posted = Wait-XrnPost $since", start)
+        done = text.index("$done = $posted -eq 'ok'", wait)
+        self.assertLess(done, text.index('if ($done) { Write-Host "`nDone.'))
+        self.assertIn("if (-not $done) { exit 1 }", text[done:])
+
+    @unittest.skipUnless(PWSH, "pwsh is not installed")
+    def test_waiting_for_the_first_post(self):
+        common = read("common.ps1")
+        body = common[common.index("function Get-XrnNow"):common.index("function Test-XrnElevated")]
+        with tempfile.TemporaryDirectory() as folder:
+            script = os.path.join(folder, "wait.ps1")
+            with open(script, "w", encoding="utf-8") as f:
+                f.write("$XrnHome = $env:CASE_HOME\n"
+                        "function Get-XrnProcesses($Role) { if ($env:CASE_RUNS) { 'agent' } }\n"
+                        "function Start-Sleep($Seconds) {}\n" + body +
+                        "Write-Host (Wait-XrnPost 1800000000.5 1)\n")
+
+            def waited(runs, state):
+                path = os.path.join(folder, "hub-state.json")
+                if os.path.exists(path):
+                    os.remove(path)
+                if state:
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write(state)
+                r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", script], text=True, timeout=60,
+                                   env=dict(os.environ, CASE_HOME=folder, CASE_RUNS=runs), capture_output=True)
+                self.assertEqual("", r.stderr)
+                return r.stdout.strip()
+
+            def state(hub, at):
+                return json.dumps({"hub": hub, "code": 200, "at": at})
+
+            self.assertEqual("ok", waited("1", state("ok", 1800000003.25)))
+            self.assertEqual("silent", waited("1", state("ok", 1799999000.0)))   # the last run's
+            self.assertEqual("silent", waited("1", None))
+            self.assertEqual("silent", waited("1", '{"hub": "o'))
+            self.assertEqual("refused", waited("1", state("refused", 1800000003.25)))
+            self.assertEqual("unreachable", waited("1", state("unreachable", 1800000003.25)))
+            self.assertEqual("stopped", waited("", state("unreachable", 1800000003.25)))
 
     def test_a_hub_on_this_pc_is_asked_after_it_starts(self):
         text = read("install.ps1")
         self.assertIn("$checkAfterStart = $WithHub -and $uri.IsLoopback", text)
         after = text.index("if ($checkAfterStart) {")
-        self.assertLess(text.index("& (Join-Path $PSScriptRoot 'start.ps1')\n$started"), after)
+        self.assertLess(text.index("& (Join-Path $PSScriptRoot 'start.ps1')"), after)
         self.assertIn("Test-XrnToken $url $token $device", text[after:after + 400])
         self.assertIn("Show-XrnToken $check.Result", text[after:after + 600])
 
@@ -250,8 +289,6 @@ class TokenCheckTest(unittest.TestCase):
         self.assertIn("$token = Read-XrnConfigSecret 'token'", text)
         self.assertNotIn("/healthz", "".join(line for _, line in code_lines(os.path.join(WINDOWS, "status.ps1"))))
 
-
-PWSH = shutil.which("pwsh")
 
 SETTINGS = r"""
 $ErrorActionPreference = 'Stop'

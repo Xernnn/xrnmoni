@@ -169,6 +169,22 @@ class HubStateFileTest(unittest.TestCase):
             self.assertEqual(json.load(f)["hub"], "ok")
         self.assertFalse(os.path.exists(path + ".tmp"))
 
+    def test_a_state_that_could_not_be_written_is_written_at_the_next_answer(self):
+        # Windows refuses to replace a file another program is reading: install.ps1 and status.bat
+        # read this one, and the next try came 5 minutes later.
+        import contextlib, io, json, os, shutil, tempfile, unittest.mock
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        spool = agent.Spool(os.path.join(d, "spool.sqlite"))
+        self.addCleanup(spool.close)
+        s = agent.Sender(config(), spool)
+        with contextlib.redirect_stdout(io.StringIO()), \
+                unittest.mock.patch.object(agent.os, "replace", side_effect=PermissionError("in use")):
+            s._set_hub("ok", 200)
+        s._set_hub("ok", 200)
+        with open(os.path.join(d, agent.HUB_STATE_FILE), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["hub"], "ok")
+
     def test_no_file_for_an_in_memory_spool(self):
         s = agent.Sender(config(), agent.Spool(":memory:"))
         self.assertIsNone(s.state_path)
