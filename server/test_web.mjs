@@ -624,3 +624,16 @@ test("New code gives the device there another code, and Connected waits for the 
     labels: ["New code", "Revoke", "Remove"], refused: "sam-phone is in use",
   });
 });
+
+test("a device whose quiet is explained says since when it is off or asleep, not nothing", () => {
+  const now = new Date();
+  const at = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 5).getTime() / 1000;
+  const info = (name, more) => ({ device: name, os: "windows", last_seen: at, now: null, silent: null, rest: null, statuses: [], ...more });
+  const quiet = (name) => ({ ...device(name, 0), totals: {}, apps: [], categories: [] });
+  const out = onPage("", {
+    "api/devices": { devices: [info("laptop", { rest: { type: "off", since: at } }), info("phone", { rest: { type: "asleep", since: at } }),
+      info("pc", { rest: { type: "asleep", since: at }, last_seen: now.getTime() / 1000, now: { type: "idle", since: at, until: now.getTime() / 1000 } })], now: now.getTime() / 1000, seq: 1, owner: true },
+    "api/targets": { targets: [] }, "api/day": { active: 60, devices: [quiet("laptop"), quiet("phone"), { ...device("pc", 60), segments: [[at, at + 60, "app", "code", null]] }] },
+  }, `return byClass("now").map(text);`);
+  assert.deepEqual(out, ["Idle", "Off since 00:05", "Asleep since 00:05"]);
+});

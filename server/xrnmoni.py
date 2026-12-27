@@ -17,7 +17,8 @@ may not strip that prefix. Standard library only, plus `bcrypt` to read the user
     DELETE /api/session               signs this browser out, and ends its cookie for good
     DELETE /api/sessions              signs everyone out (the owner only): a new session key, and a
                                       new cookie for the browser that asked
-    GET    /api/devices               each device: when it was last heard from, what it's doing
+    GET    /api/devices               each device: when it was last heard from, what it's doing, or since
+                                      when it is silent, or at rest (off, asleep)
     GET    /api/day?since=&until=     per device: the timeline, active time, apps, sites, categories; and
                                       the active time of them together, an hour on two counted once
                                       (timeline=0: the figures without the timeline)
@@ -520,6 +521,16 @@ class Store:
             return self.db.execute(
                 """SELECT 1 FROM events WHERE device=? AND ts_start > ? AND ts_start <= ? AND type='boot'
                    LIMIT 1""", (device, after, at)).fetchone() is not None
+
+    def put_down(self, device, at):
+        """When [device], a phone asleep or locked at [at], was last anything else; None if never.
+        Its sleep comes in minutes, with the lock screen and wakes for notices among them."""
+        left_out = (*QUIET_POINTS, WAKE, "sleep", "locked")
+        with self.lock:
+            row = self.db.execute(
+                f"""SELECT ts_end FROM events WHERE device=? AND ts_start < ? AND type NOT IN ({",".join("?" * len(left_out))})
+                   ORDER BY ts_start DESC LIMIT 1""", (device, at, *left_out)).fetchone()
+        return row and row[0]
 
     def latest(self, device):
         """The device's newest events, newest first, with when each reached the hub."""
@@ -1981,15 +1992,29 @@ class App:
         now = time.time() if now is None else now
         android = (d.get("os") or "").lower() == "android"
         limit = SILENT_PHONE_S if android else SILENT_S
-        if d.get("last_seen") is None or now - d["last_seen"] <= limit:
-            return None
-        newest = self.store.before(d["device"], now + AHEAD_S, skip=after_word(android))
-        blind = android and blind_since(self.store.statuses(d["device"])) is not None
-        # A boot after the word: the device is on again, and has said nothing since it started.
-        if newest and excuses(newest[0], newest[1], newest[2] <= newest[3], android and not blind, now - d["last_seen"]) \
-                and not self.store.booted(d["device"], newest[2], now + AHEAD_S):
+        if d.get("last_seen") is None or now - d["last_seen"] <= limit or self.last_word(d, now):
             return None
         return {"since": d["last_seen"]}
+
+    def last_word(self, d, now):
+        """Store.before's event of device [d] that explains its being quiet at [now], or None."""
+        android = (d.get("os") or "").lower() == "android"
+        newest = self.store.before(d["device"], now + AHEAD_S, skip=after_word(android))
+        blind = android and blind_since(self.store.statuses(d["device"])) is not None
+        if not newest or not excuses(newest[0], newest[1], newest[2] <= newest[3], android and not blind, now - (d["last_seen"] or 0)):
+            return None
+        # A boot after the word: the device is on again, and has said nothing since it started.
+        return None if self.store.booted(d["device"], newest[2], now + AHEAD_S) else newest
+
+    def rest(self, d, now=None):
+        """{"type": "off" or "asleep", "since"} for a device whose last word was that, None otherwise."""
+        word = self.last_word(d, time.time() if now is None else now)
+        if not word:
+            return None
+        kind, _, end, start, _ = word
+        if kind == "shutdown":
+            return {"type": "off", "since": end}
+        return {"type": "asleep", "since": end if end <= start else self.store.put_down(d["device"], end) or start}
 
     def day_of(self, d, since, until, category, now):
         """The Day of device [d] (from Store.devices) between [since] and [until], and its No data
@@ -2547,7 +2572,7 @@ class Handler(BaseHTTPRequestHandler):
             if q.get("device") is not None and d["device"] != q["device"]:
                 continue
             out.append({**d, "now": self.app.now_doing(d["device"]), "statuses": store.statuses(d["device"]),
-                        "silent": self.app.silence(d)})
+                        "silent": self.app.silence(d), "rest": self.app.rest(d)})
         return self.send_json({"devices": out, "now": time.time(), "seq": self.app.changes.seq,
                                "owner": self.app.is_owner(self.viewer())})
 

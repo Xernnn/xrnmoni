@@ -446,7 +446,7 @@ function when(ts) {
 function nowText(info) {
   if (info && info.silent) return `Not heard from since ${when(info.silent.since)}`;
   const n = nowState(info, nowS());
-  if (!n) return "";
+  if (!n) return info && info.rest ? `${info.rest.type === "off" ? "Off" : "Asleep"} since ${when(info.rest.since)}` : "";
   if (n.type in AWAY) return AWAY[n.type];
   if (n.type in GAPS) return GAPS[n.type];
   const what = n.type === "app" ? n.app : n.domain;

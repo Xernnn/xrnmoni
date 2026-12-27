@@ -1969,6 +1969,30 @@ class GapTest(HubTest):
                     device="tablet", os_name="android")
         self.assertIsNone(self.device("tablet")["silent"])
 
+    def test_a_device_whose_quiet_is_explained_says_since_when_it_is_off_or_asleep(self):
+        now = time.time()
+        on = [ev("app", now - 9000, now - 7200, app="game.exe")]
+        cases = {"off": (on + [ev("shutdown", now - 7200, title="system")], "windows", ("off", now - 7200)),
+                 "lid shut": (on + [ev("sleep", now - 7000, now - 7000), ev("idle", now - 7000, now - 6940)], "windows", ("asleep", now - 7000)),
+                 # A phone's sleep comes in minutes, the lock screen among them: since it was put down.
+                 "phone": ([ev("app", now - 9000, now - 7200, app="com.example.game"),
+                            *(ev("locked" if i % 7 == 3 else "sleep", now - 7200 + i * 60, now - 7140 + i * 60) for i in range(20))],
+                           "android", ("asleep", now - 7200)),
+                 "in use": (on, "windows", None), "signed out": (on + [ev("shutdown", now - 7200, title="logoff")], "windows", None),
+                 "started again": (on + [ev("shutdown", now - 7200, title="system"), ev("boot", now - 7000)], "windows", None)}
+        for name, (events, os_name, rest) in cases.items():
+            self.stored(events, now - 5900, device=name, os_name=os_name)
+            got = self.device(name)["rest"]
+            if rest is None:
+                self.assertIsNone(got, name)
+            else:
+                self.assertEqual(rest[0], got["type"], name)
+                self.assertAlmostEqual(rest[1], got["since"], delta=0.2, msg=name)
+        # Past the time a sleep explains, it is silent instead.
+        self.stored([ev("sleep", now - 50000, now - 49940)], now - 49940, device="gone", os_name="android")
+        self.assertIsNone(self.device("gone")["rest"])
+        self.assertIsNotNone(self.device("gone")["silent"])
+
     def test_a_phones_sleep_explains_half_a_day_and_no_more(self):
         # xrnmoni was uninstalled with the screen off: the phone's last word was a stretch asleep, and
         # nearly 59 hours later the card was still quiet and its days showed no No data.
