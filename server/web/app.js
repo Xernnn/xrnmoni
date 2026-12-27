@@ -6,6 +6,7 @@ import { coverageCell } from "./coverage.js";
 import { dayBounds, hourMarks, parseKey, shiftKey, spanKeys, today, weekBounds, weekDays } from "./dates.js";
 import { ONLINE_S, clockJump, nowState, online as heard, problems } from "./live.js";
 import { role } from "./people.js";
+import { qr } from "./qr.js";
 import { missingStarter } from "./starter.js";
 import { barParts, formatTarget, parseDuration, targetRows } from "./targets.js";
 
@@ -1119,23 +1120,10 @@ async function devicesView() {
           msg.textContent = (await post.text()) || `Error ${post.status}`;
           return;
         }
-        const t = await post.json();
+        const t = { ...(await post.json()), since: nowS() };
         box.querySelector(".none")?.remove();
         box.append(row({ id: t.id, device: t.device, last_seen: null }));
-        // Shown this once: the hub keeps only its hash.
-        const code = h("code", { class: "secret", text: t.token });
-        const copy = h("button", {
-          type: "button", text: "Copy",
-          onclick: async () => {
-            try {
-              await navigator.clipboard.writeText(t.token);
-              copy.textContent = "Copied";
-            } catch {
-              getSelection().selectAllChildren(code);
-            }
-          },
-        });
-        made.replaceChildren(h("div", { class: "k", text: t.device }), code, h("div", { class: "actions" }, copy));
+        made.replaceChildren(...setupCard(t));
         made.hidden = false;
         name.value = "";
       } catch {
@@ -1151,6 +1139,65 @@ async function devicesView() {
     h("section", { class: "card" }, h("div", { class: "list" }, h("h3", { text: "Downloads" })),
       h("a", { class: "button", href: "get", text: "Get" })),
   ];
+}
+
+// What a new device needs: the Get page's address and the code to type there, which gives that page
+// the token, or for a phone the two as a QR code. Shown this once; the same name added again makes
+// another. It says Connected once the device has posted.
+function setupCard(t) {
+  const code = `${t.code.slice(0, 4)}-${t.code.slice(4)}`;
+  const address = new URL("get", document.baseURI).href;
+  const link = `${address}#${code}`;
+  const at = h("code", { class: "address", text: address });
+  const copy = h("button", {
+    type: "button", text: "Copy link",
+    onclick: async () => {
+      try {
+        await navigator.clipboard.writeText(link);
+        copy.textContent = "Copied";
+      } catch {
+        getSelection().selectAllChildren(at);
+      }
+    },
+  });
+  const state = h("span", { class: "msg", text: `Waiting · ${Math.round(t.code_s / 60)} min` });
+  const until = Date.now() + t.code_s * 1000;
+  const look = async () => {
+    if (!state.isConnected || !signedIn) return;
+    const found = await loadDevices().then((all) => all.find((d) => d.device === t.device), () => null);
+    if (found && found.last_seen >= t.since) {
+      state.textContent = "Connected";
+      state.classList.add("ok");
+      return;
+    }
+    const left = Math.ceil((until - Date.now()) / 60000);
+    state.textContent = left > 0 ? `Waiting · ${left} min` : "Code expired";
+    setTimeout(look, 5000);
+  };
+  setTimeout(look, 5000);
+  return [
+    h("div", { class: "how" },
+      h("div", { class: "k", text: t.device }),
+      at,
+      h("code", { class: "code", text: code }),
+      h("div", { class: "actions" }, copy, state)),
+    qrImage(link),
+  ];
+}
+
+function qrImage(text) {
+  const grid = qr(text);
+  if (!grid) return null;
+  const size = grid.length + 8; // four light modules around it, which readers need
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", `0 0 ${size} ${size}`);
+  svg.setAttribute("class", "qr");
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", "QR code");
+  const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  path.setAttribute("d", grid.flatMap((row, y) => row.map((on, x) => (on ? `M${x + 4} ${y + 4}h1v1h-1z` : ""))).join(""));
+  svg.append(path);
+  return svg;
 }
 
 // How much of each of the last seven days a device recorded, a column a day: Not recording and No

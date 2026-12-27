@@ -1153,6 +1153,67 @@ class RemoveDeviceTest(HubTest):
         self.assertEqual(["laptop"], [d["device"] for d in self.get("/api/devices")["devices"]])
 
 
+class SetupCodeTest(HubTest):
+    """A short code typed on the device being set up, traded there for its token."""
+
+    def make(self, device="kid-phone"):
+        status, raw, _ = self.call("POST", "/api/tokens", {"device": device}, auth=("alex", RIGHT))
+        self.assertEqual(200, status, raw)
+        return json.loads(raw)
+
+    def trade(self, code):
+        status, raw, headers = self.call("POST", "/api/setup", auth="Code " + code)
+        return status, (json.loads(raw) if status == 200 else raw), headers
+
+    def test_a_new_device_gets_a_code_that_is_traded_for_its_token(self):
+        made = self.make()
+        self.assertRegex(made["code"], srv.CODE)
+        self.assertEqual(srv.CODE_S, made["code_s"])
+        # As it is shown, as it may be typed, and again after the page was closed by mistake.
+        dashed = made["code"][:4] + "-" + made["code"][4:]
+        for typed in (made["code"], dashed, dashed.lower(), " " + dashed.replace("-", " ") + " "):
+            status, got, _ = self.trade(typed)
+            self.assertEqual((200, {"device": "kid-phone", "token": made["token"]}), (status, got))
+        self.assertEqual(200, self.post([ev("app", T0, T0 + 60, app="YouTube")], token=got["token"])[0])
+
+    def test_a_code_runs_out_and_dies_with_its_token(self):
+        made = self.make()
+        now = time.time()
+        self.assertEqual(made["token"], self.app.codes.token(made["code"], now + srv.CODE_S - 5))
+        self.assertIsNone(self.app.codes.token(made["code"], now + srv.CODE_S + 5))
+        self.assertEqual(200, self.call("DELETE", "/api/tokens/" + made["id"], auth=("alex", RIGHT))[0])
+        with unittest.mock.patch.object(srv, "FAIL_DELAY_S", 0):
+            self.assertEqual(401, self.trade(made["code"])[0])
+
+    def test_wrong_codes_lock_out_codes_only(self):
+        made = self.make()
+        with unittest.mock.patch.object(srv, "FAIL_DELAY_S", 0):
+            for i in range(srv.FAIL_LIMIT):
+                self.assertEqual(401, self.trade("2222222" + srv.CODE_LETTERS[i])[0])
+            status, _, headers = self.trade(made["code"])
+        self.assertEqual(429, status)
+        self.assertGreater(int(headers["Retry-After"]), 0)
+        # A child guessing codes at home stops neither the parents' sign-in nor a device's posts.
+        self.assertEqual(200, self.call("GET", "/api/devices", auth=("alex", RIGHT))[0])
+        self.assertEqual(200, self.post([ev("app", T0, T0 + 60, app="code")], token=made["token"])[0])
+
+    def test_no_file_keeps_a_code_or_its_token(self):
+        made = self.make()
+        for folder, _, names in os.walk(self.data):
+            for name in names:
+                with open(os.path.join(folder, name), "rb") as f:
+                    held = f.read()
+                self.assertNotIn(made["code"].encode(), held, name)
+                self.assertNotIn(made["token"][17:].encode(), held, name)
+
+    def test_nothing_but_a_code_is_traded(self):
+        self.assertEqual(401, self.call("POST", "/api/setup")[0])
+        self.assertEqual(401, self.call("POST", "/api/setup", auth=("alex", RIGHT))[0])
+        status, _, _ = self.call("POST", "/api/setup", auth="Code 22222222",
+                                 headers={"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"})
+        self.assertEqual(403, status)
+
+
 class DownloadsTest(HubTest):
     """The Get page: the agents' installers, the extension and the phone app, from DIR/downloads."""
 
