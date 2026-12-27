@@ -356,7 +356,7 @@ class Sender(threading.Thread):
         self.url = f"{cfg.server_url.rstrip('/')}/api/events"
         self.headers = {"Authorization": f"Bearer {cfg.token}"}
         self.session = requests.Session()
-        self.timeout = 10
+        self.timeout = 30   # the hub may be an old phone; it takes the batch however late it answers
         self.wake = threading.Event()
         self.stopping = False
         self._send_lock = threading.Lock()   # one batch in flight: the thread's, or flush()'s

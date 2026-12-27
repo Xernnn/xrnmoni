@@ -8,6 +8,7 @@ import time
 import unittest
 import unittest.mock
 
+import requests
 from agent_helpers import FakeServer, config
 
 import agent
@@ -105,6 +106,16 @@ class SenderTest(unittest.TestCase):
     def sender(self, server, **kw):
         return agent.Sender(config(server_url=kw.pop("url", server.url if server else
                                                       "http://127.0.0.1:9"), **kw), self.spool)
+
+    def test_a_hub_that_takes_its_time_is_waited_for(self):
+        # An old phone answering in 12 seconds took the batch each time, and the agent, gone after
+        # 10, sent the same 250 events again for ever.
+        sender = self.sender(None)
+        with unittest.mock.patch.object(sender.session, "post", side_effect=requests.ConnectTimeout) as post, \
+                contextlib.redirect_stdout(io.StringIO()):
+            sender.put(ev("one"))
+            self.assertEqual("retry", sender.send_once())
+        self.assertEqual(30, post.call_args.kwargs["timeout"])
 
     def test_events_are_deleted_only_after_the_server_took_them(self):
         status = [503]
