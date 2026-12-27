@@ -391,7 +391,8 @@ async function render(live = false) {
   }
   if (mine !== renderCount) return;
   $main.classList.remove("loading");
-  $main.replaceChildren(...[body].flat());
+  // A view leaves out a part with null, which replaceChildren would write on the page as "null".
+  $main.replaceChildren(...[body].flat().filter((el) => el != null && el !== false));
 }
 
 function refreshSoon() {
@@ -462,7 +463,11 @@ async function dayView() {
   const shown = day.devices.filter((d) => d.active || d.segments.length || (d.gaps && d.gaps.length));
   const isToday = state.date === today();
   const quiet = isToday ? day.devices.filter((d) => !shown.includes(d)).map((d) => quietCard(d)) : [];
-  if (!shown.length) return [h("div", { class: "empty", text: "No data" }), ...quiet];
+  if (!shown.length) {
+    // Nothing has ever posted: the owner's next step is a device, not another day.
+    const start = isOwner && !devices.length ? h("div", { class: "start" }, h("a", { class: "button", href: "#v=devices", text: "Add a device" })) : null;
+    return [h("div", { class: "empty", text: "No data" }), start, ...quiet];
+  }
   const ctx = {
     since, until,
     isToday,

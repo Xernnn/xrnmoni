@@ -448,3 +448,11 @@ test("a setup code is taken however it is typed, and a token isn't one", async (
   assert.equal(appLink("https://hub.example.net/xrnmoni", "xrnmoni_1_a-b"),
     "intent://setup?hub=https%3A%2F%2Fhub.example.net%2Fxrnmoni&token=xrnmoni_1_a-b#Intent;scheme=xrnmoni;package=com.xern.xrnmoni;end");
 });
+
+test("an empty hub shows no null on Rules, and its Day leads to the first device", () => {
+  const empty = { "api/devices": { devices: [], user: "alex", owner: true }, "api/day": { devices: [], active: 0 },
+    "api/categories": { rules: [] }, "api/targets": { targets: [] } };
+  // replaceChildren(null) writes "null" on a real page; the stand-in keeps it as a child.
+  assert.equal(onPage("#v=rules", empty, "return all().some((el) => el.children.includes(null));"), false);
+  assert.deepEqual(onPage("#v=day", empty, "return byClass('button').map(text);"), ["Add a device"]);
+});

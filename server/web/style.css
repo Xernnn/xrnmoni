@@ -245,6 +245,7 @@ tr.total td { font-weight: 600; border-bottom: 0; }
 .made .code { display: block; margin: 10px 0 4px; font: 600 28px/1.3 ui-monospace, "SF Mono", Menlo, Consolas, monospace; letter-spacing: 0.04em; user-select: all; }
 .made .msg.ok { color: var(--good); }
 .qr { width: 168px; height: 168px; border-radius: 8px; background: #fff; fill: #000; }
+.start { text-align: center; }
 a.button {
   display: inline-flex; align-items: center; height: 32px; padding: 0 14px; border-radius: 8px; text-decoration: none;
   color: #fff; background: var(--c1); font-weight: 500;
