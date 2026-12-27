@@ -141,6 +141,25 @@ class Deploy(unittest.TestCase):
         self.assertEqual("apk bytes", read(os.path.join(folder, "xrnmoni-1.1.0.apk")))
         self.assertEqual(0o600, stat.S_IMODE(os.stat(os.path.join(folder, "xrnmoni-1.1.0.apk")).st_mode))
 
+    def test_a_file_cut_short_on_its_way_never_takes_a_name_the_get_page_lists(self):
+        # The connection dropped with 5,000 of 100,000 bytes sent: the server's side read that as the
+        # end of the file and renamed what it had, so the Get page offered an .apk that won't install.
+        local = HOME_SERVER.format(users="'~/.config/xrn-sync/users'", guard="'~/.local/bin/sv-guard'")
+        apk = os.path.join(self.root, "dist", "xrnmoni-1.1.0.apk")
+        write(apk, "a" * 100000)
+        ssh = os.path.join(self.bin, "ssh")
+        write(ssh, '#!/bin/sh\nshift\nhead -c 5000 | HOME=$SERVER_HOME sh -c "$*"\nexit 255\n', stat.S_IRWXU)
+        folder = os.path.join(self.server, "xrnmoni", "data", "downloads")
+        self.assertNotEqual(0, self.run_script("put-downloads.sh", apk, local=local).returncode)
+        self.assertEqual([], os.listdir(folder))
+        # One sent whole before stays whole.
+        write(os.path.join(folder, "xrnmoni-1.1.0.apk"), "whole")
+        self.assertNotEqual(0, self.run_script("put-downloads.sh", apk, local=local).returncode)
+        self.assertEqual("whole", read(os.path.join(folder, "xrnmoni-1.1.0.apk")))
+        write(ssh, FAKES["ssh"], stat.S_IRWXU)
+        self.assertEqual(0, self.run_script("put-downloads.sh", apk, local=local).returncode)
+        self.assertEqual(100000, os.path.getsize(os.path.join(folder, "xrnmoni-1.1.0.apk")))
+
     def test_a_name_the_hub_wouldnt_serve_sends_nothing(self):
         local = HOME_SERVER.format(users="'~/.config/xrn-sync/users'", guard="'~/.local/bin/sv-guard'")
         good = os.path.join(self.root, "dist", "xrnmoni-1.1.0.apk")

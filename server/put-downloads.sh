@@ -5,9 +5,9 @@
 #
 #     server/put-downloads.sh [-H ssh-host] FILE...
 #
-# Each file goes in whole or not at all (sent beside it under a dot name, then renamed), so the Get
-# page never offers half of one. The page shows the newest file of each kind; older ones stay in
-# the folder until removed by hand.
+# Each file goes in whole or not at all (sent beside it under a dot name, then renamed if all of it
+# came), so the Get page never offers half of one. The page shows the newest file of each kind; older
+# ones stay in the folder until removed by hand.
 set -eu
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -60,10 +60,17 @@ for f; do
         case $D in /*) ;; *) D=$HOME/$D ;; esac
         mkdir -p "$D/data/downloads"
         chmod 700 "$D/data/downloads"
-        cat > "$D/data/downloads/.$2.part"
-        chmod 600 "$D/data/downloads/.$2.part"
-        mv "$D/data/downloads/.$2.part" "$D/data/downloads/$2"
-    ') sh $(q "$DIR") $(q "$name")" < "$f"
+        part=$D/data/downloads/.$2.part
+        cat > "$part"
+        # A connection that drops ends the file here too, wherever it was.
+        if [ "$(($(wc -c < "$part")))" != "$3" ]; then
+            rm -f "$part"
+            echo "$2 came in short" >&2
+            exit 1
+        fi
+        chmod 600 "$part"
+        mv "$part" "$D/data/downloads/$2"
+    ') sh $(q "$DIR") $(q "$name") $(($(wc -c < "$f")))" < "$f"
 done
 echo "The downloads folder now holds:"
 ssh "$HOST" "sh -c $(q 'D=$1; case $D in /*) ;; *) D=$HOME/$D ;; esac; ls -l "$D/data/downloads"') sh $(q "$DIR")"
