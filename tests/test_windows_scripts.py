@@ -206,7 +206,7 @@ class TokenCheckTest(unittest.TestCase):
         text = read("install.ps1")
         check = text.index("$check = Test-XrnToken $url $token $device")
         for later in ("$python = Find-Python", "winget.exe", "Disable-ScheduledTask", "Stop-XrnProcesses",
-                      "Remove-Item -Recurse -Force $XrnApp", "Copy-Item", "-m venv", "Write-XrnConfig $values",
+                      "Copy-XrnFolder $extSource $XrnExtension", "-m venv", "Write-XrnConfig $values",
                       "Register-XrnTask $XrnAgentTask"):
             with self.subTest(later=later):
                 self.assertLess(check, text.index(later))
@@ -356,6 +356,68 @@ class AsksAgainTest(unittest.TestCase):
         self.assertIn("Nothing was changed: xrnmoni goes on as before", out)
 
 
+class UpdateThatFailsTest(unittest.TestCase):
+    """An update turns the logon tasks off while it replaces the program. Whatever ends it halfway
+    must turn them on again: they stayed off, and the PC recorded nothing until somebody saw it."""
+
+    STUBS = r"""
+$ErrorActionPreference = 'Stop'
+$did = New-Object System.Collections.ArrayList
+$hadTasks = $true
+function Get-XrnTasks { [pscustomobject]@{ TaskName = 'xrnmoni agent' } }
+function Enable-ScheduledTask($TaskName) { Write-Host "enabled $TaskName" }
+function Start-ScheduledTask($TaskName) { Write-Host "started $TaskName" }
+"""
+
+    def stopped_by(self, line):
+        text = read("install.ps1")
+        head = text[text.index("function Step("):text.index('# "Run as administrator" in the child')]
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "stopped.ps1")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(self.STUBS + head + "\n" + line + "\nWrite-Host 'went on'\n")
+            r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", path],
+                               capture_output=True, text=True, timeout=60)
+        self.assertEqual("", r.stderr)
+        self.assertNotIn("went on", r.stdout)
+        return r.returncode, r.stdout
+
+    @unittest.skipUnless(PWSH, "pwsh is not installed")
+    def test_the_tasks_are_turned_on_again(self):
+        for line in ("$script:tasksOff = $true; throw 'a file is in use'",
+                     "$script:tasksOff = $true; Get-Item -LiteralPath 'no such file'",
+                     "$script:tasksOff = $true; Fail 'Installing the Python packages failed'"):
+            with self.subTest(line=line):
+                code, out = self.stopped_by(line)
+                self.assertEqual(1, code)
+                self.assertEqual(1, out.count("enabled xrnmoni agent"))
+                self.assertEqual(1, out.count("started xrnmoni agent"))
+        code, out = self.stopped_by("throw 'before anything was changed'")
+        self.assertEqual(1, code)
+        self.assertNotIn("enabled", out)
+        self.assertNotIn("on again", out)
+
+    def test_every_way_out_goes_through_it(self):
+        text = read("install.ps1")
+        off = text.index("$script:tasksOff = $true")
+        self.assertLess(off, text.index("Disable-ScheduledTask"))
+        # registered again, they are on
+        self.assertLess(text.index("Register-XrnTask $XrnAgentTask"), text.index("$script:tasksOff = $false   #"))
+        middle = text[off:text.index("$script:tasksOff = $false   #")]
+        self.assertNotRegex(middle, r"\bexit\b")
+
+    def test_folders_are_replaced_file_by_file(self):
+        # Remove-Item stopped at the first file in use, with the rest of the program already gone
+        text = read("install.ps1")
+        for folder in ("$XrnApp", "$XrnExtension", "$XrnBin"):
+            self.assertNotIn(f"if (Test-Path {folder}) {{ Remove-Item -Recurse -Force {folder} }}", text)
+        body = read("common.ps1")
+        body = body[body.index("function Copy-XrnFolder"):]
+        body = body[:body.index("\n}\n")]
+        for part in ("'robocopy.exe'", "'/MIR'", "'/R:5', '/W:2'", "$r.Code -ge 8", "throw ", "| Unblock-File"):
+            self.assertIn(part, body)
+
+
 class TokenAtRestTest(unittest.TestCase):
     """The device token and the bridge secret are written sealed with DPAPI for the child's
     Windows account, "dpapi:" and base64, so opening config.toml in Notepad shows neither. They
@@ -413,7 +475,7 @@ class BrowserBridgeTest(unittest.TestCase):
     def test_extension_is_loaded_from_a_folder_that_stays_put(self):
         self.assertIn("$XrnExtension = Join-Path $XrnHome 'extension'", read("common.ps1"))
         text = read("install.ps1")
-        self.assertIn("Copy-Item -Recurse -Path $extSource -Destination $XrnExtension", text)
+        self.assertIn("Copy-XrnFolder $extSource $XrnExtension", text)
 
     def test_installer_lists_the_id_the_manifest_key_gives(self):
         # The manifest has a "key", so Chrome, Edge and Brave name the extension after that
@@ -591,7 +653,7 @@ class ExeTest(unittest.TestCase):
         self.assertIn("private-windows.bat", ps1)
         text = read("install.ps1")
         self.assertIn("$adminSrc = Join-Path $src 'windows\\admin'", text)
-        self.assertIn("Copy-Item -Recurse -Path $adminSrc -Destination (Join-Path $XrnApp 'windows\\admin')", text)
+        self.assertIn("Copy-XrnFolder $adminSrc (Join-Path $XrnApp 'windows\\admin')", text)
 
     def test_installer_can_use_the_exe_instead_of_python(self):
         text = read("install.ps1")

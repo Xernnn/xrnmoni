@@ -93,6 +93,22 @@ function Stop-XrnProcesses {
     return $procs.Count
 }
 
+function Copy-XrnFolder([string]$From, [string]$To, [string[]]$Options = @()) {
+    # Make $To hold what $From holds, file by file (robocopy, part of Windows), trying again for
+    # 10 seconds where a file is in use. Deleting $To first and copying anew stopped halfway, with
+    # part of the program gone, when an antivirus or another window had something in it open.
+    # The copies then lose the "downloaded from the internet" mark that a browser's zip gives
+    # every file in it, or Windows would ask about status.bat every time.
+    New-Item -ItemType Directory -Force -Path $To | Out-Null
+    $r = Invoke-Native 'robocopy.exe' (@($From.TrimEnd('\'), $To.TrimEnd('\'), '/MIR', '/R:5', '/W:2',
+        '/NFL', '/NDL', '/NJH', '/NJS', '/NP') + $Options)
+    if ($r.Code -lt 0 -or $r.Code -ge 8) {   # below 8 is robocopy's "copied", "nothing to copy" and so on
+        $said = @(($r.Output -split "`n") | Where-Object { $_.Trim() } | Select-Object -First 2) -join ' '
+        throw "a file in $To could not be replaced. $said"
+    }
+    Get-ChildItem -LiteralPath $To -Recurse -File -Force | Unblock-File
+}
+
 function Get-XrnTasks {
     foreach ($name in @($XrnAgentTask, $XrnHubTask)) {
         Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
