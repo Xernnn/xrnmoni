@@ -98,16 +98,48 @@ def boot_event(device, boot_time, boot_id=None):
 DEVICE_NAME = re.compile(r"[^\x00-\x1f\x7f]{1,64}")
 
 PRIVATE = "Private"
-# What browsers put in a private window's title: Firefox and Zen "... Private Browsing", Chromium
-# "(Incognito)", Edge "InPrivate", Brave "(Private)". Such a window is recorded as its app and its
-# time with PRIVATE for the title, never the page it shows. A page that merely mentions one of these
-# loses its title too, which errs the right way.
+# A private browser window is recorded as its app and its time with PRIVATE for the title, never the
+# page it shows. Edge puts "[InPrivate]" in its title, in every language, and Firefox "Private
+# Browsing". A page that merely mentions one of these loses its title too, which errs the right way.
+# A small window of Edge's (developer tools, a web app) says neither its name nor this.
 PRIVATE_TITLE = re.compile(r"private browsing|incognito|inprivate|\(private\)", re.IGNORECASE)
+# Chrome and the browsers made from it give a private window the title of an ordinary one, so none of
+# their titles is kept: the page and its title come from the extension, which knows. By process
+# (Windows; browser.exe is Coc Coc's and Yandex's) or window class (Linux, where an installed web
+# app's is "chrome-<site>-<profile>").
+CHROMIUM = re.compile(r"(?:(?:com\.google\.|google-)?chrome|(?:org\.chromium\.)?chromium"
+                      r"|(?:com\.)?brave(?:\.browser)?|(?:com\.)?vivaldi(?:\.vivaldi)?"
+                      r"|(?:com\.)?opera(?:\.opera)?|arc|thorium|whale|browser)(?:-.*)?")
+# Firefox and the browsers made from it end an ordinary window's title with their name alone, and a
+# private one's with more, in the browser's language ("Mozilla Firefox duyet web rieng tu").
+FIREFOX = {"firefox", "firefox-esr", "org.mozilla.firefox", "zen", "zen-alpha", "zen-browser",
+           "app.zen_browser.zen", "librewolf", "floorp", "waterfox"}
+FIREFOX_NAMES = {"mozilla firefox", "firefox", "mozilla firefox esr", "firefox esr",
+                 "firefox developer edition", "firefox nightly", "nightly", "zen browser", "zen",
+                 "librewolf", "floorp", "ablaze floorp", "waterfox"}
+EDGE = {"msedge", "microsoft-edge", "microsoft-edge-stable", "com.microsoft.edge"}
+EDGE_END = re.compile(r"microsoft\u200b? edge(?: \w+)?$")
 
 
-def private_title(title):
-    """The title to keep for a window: PRIVATE for a private browser window, else the title."""
-    return PRIVATE if title and PRIVATE_TITLE.search(title) else title
+def browser_name(app):
+    """An app as the lists of browsers have it: no folder, no .exe, small letters."""
+    name = (app or "").lower().rsplit("\\", 1)[-1].rsplit("/", 1)[-1]
+    return name[:-4] if name.endswith(".exe") else name
+
+
+def kept_title(app, title):
+    """The title to keep for a window: PRIVATE for a private browser window, "" where the browser
+    doesn't say whether it is one, else the title."""
+    name = browser_name(app)
+    if CHROMIUM.fullmatch(name):
+        return ""
+    if title and PRIVATE_TITLE.search(title):
+        return PRIVATE
+    if title and name in EDGE and not EDGE_END.search(title.lower()):
+        return ""
+    if title and name in FIREFOX and title.lower().rsplit(" \u2014 ", 1)[-1] not in FIREFOX_NAMES:
+        return PRIVATE if any(n in title.lower() for n in ("mozilla firefox", "zen browser")) else ""
+    return title
 
 
 def default_spool_path(platform=sys.platform, env=os.environ, home=os.path.expanduser("~")):
@@ -477,15 +509,10 @@ class Status:
         self.put_many(events)
 
 
-# The browsers the extension runs in, by process (Windows) or window class (Linux).
-BROWSERS = {"chrome", "msedge", "brave", "vivaldi", "opera", "chromium", "chromium-browser",
-            "google-chrome", "brave-browser", "microsoft-edge", "firefox", "firefox-esr", "zen",
-            "zen-alpha", "zen-browser", "librewolf", "floorp", "waterfox"}
-
-
 def is_browser(app):
-    name = (app or "").lower().rsplit("\\", 1)[-1].rsplit("/", 1)[-1]
-    return (name[:-4] if name.endswith(".exe") else name) in BROWSERS
+    """Whether the extension runs in this app."""
+    name = browser_name(app)
+    return name in FIREFOX or name in EDGE or bool(CHROMIUM.fullmatch(name))
 
 
 class ExtensionWatch:
@@ -1069,7 +1096,7 @@ class Tracker:
         except Exception as e:
             app, title = None, None
             log(f"[tracker] active-window error: {e}")
-        return ("app", now, app, private_title(title)) if app is not None else None
+        return ("app", now, app, kept_title(app, title)) if app is not None else None
 
     def tick(self):
         now = self.now()

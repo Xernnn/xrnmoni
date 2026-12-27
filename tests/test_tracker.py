@@ -83,33 +83,50 @@ class TrackerTest(unittest.TestCase):
 
 
 class PrivateWindowTest(TrackerTest):
+    # As the browsers write them: Edge 158's on Windows 11, Firefox's from its browser.ftl, whose
+    # words after the name are in the browser's language.
     TITLES = [
         ("firefox", "Bank login \u2014 Mozilla Firefox Private Browsing"),
-        ("zen", "Chat \u2014 Zen Private Browsing"),
-        ("chromium", "Search results - Chromium (Incognito)"),
-        ("msedge", "Video and 2 more pages - [InPrivate] - Microsoft Edge"),
-        ("brave-browser", "Shop - Brave (Private)"),
+        ("firefox.exe", "Bank login \u2014 Mozilla Firefox duy\u1ec7t web ri\u00eang t\u01b0"),
+        ("firefox.exe", "Bank login \u2014 Navigation priv\u00e9e de Mozilla Firefox"),
+        ("firefox.exe", "Bank login \u2014 Mozilla Firefox \u2014 tryb prywatny"),
+        ("zen", "Chat \u2014 Zen Browser Private Browsing"),
+        ("msedge.exe", "Video and 2 more pages - [InPrivate] - Microsoft\u200b Edge"),
     ]
 
-    def test_a_private_window_keeps_its_app_and_time_but_not_its_title(self):
-        for app, title in self.TITLES:
-            self.backend.window = (app, title)
+    def titles_of(self, *windows):
+        for window in windows:
+            self.backend.window = window
             self.run_for(10)
-        self.backend.window = ("editor", "notes")
-        self.run_for(4)
         self.tracker.close()
-        got = [(e["app"], e["title"], e["ts_end"] - e["ts_start"]) for e in self.events]
-        self.assertEqual(got[:5], [(app, "Private", 10) for app, _ in self.TITLES])
-        self.assertEqual(got[5][:2], ("editor", "notes"))
-        for e in self.events:
-            for _, title in self.TITLES:
-                self.assertNotIn(title.split(" ")[0], e["title"])
+        return [(e["app"], e["title"], e["ts_end"] - e["ts_start"]) for e in self.events]
 
-    def test_an_ordinary_browser_window_keeps_its_title(self):
-        self.backend.window = ("firefox", "Recipes \u2014 Mozilla Firefox")
-        self.run_for(4)
-        self.tracker.close()
-        self.assertEqual(self.events[0]["title"], "Recipes \u2014 Mozilla Firefox")
+    def test_a_private_window_keeps_its_app_and_time_but_not_its_title(self):
+        for window in self.TITLES:
+            self.titles_of(window)
+        self.assertEqual([(e["app"], e["title"]) for e in self.events],
+                         [(app, "Private") for app, _ in self.TITLES])
+
+    def test_a_browser_that_does_not_say_a_window_is_private_has_no_titles(self):
+        # Chrome 158 gives an Incognito window the title of an ordinary one: "Sample Page - Google
+        # Chrome". The page and its title come from the extension, which knows the two apart.
+        apps = ["chrome.exe", "chromium", "google-chrome", "com.google.Chrome", "brave.exe",
+                "brave-browser", "Vivaldi-stable", "opera.exe", "chrome-www.example.com__-Default"]
+        got = self.titles_of(*[(app, "Bank login - A browser") for app in apps])
+        self.assertEqual(got, [(app, "", 10) for app in apps])
+
+    def test_a_title_without_the_browser_s_name_at_its_end_is_not_kept(self):
+        # a private window's own small windows (developer tools, a floating video) don't say so
+        got = self.titles_of(("firefox.exe", "Developer Tools \u2014 Bank login"),
+                             ("msedge.exe", "DevTools - bank.example.com/login"))
+        self.assertEqual([title for _, title, _ in got], ["", ""])
+
+    def test_an_ordinary_window_keeps_its_title(self):
+        windows = [("firefox", "Recipes \u2014 Mozilla Firefox"), ("firefox.exe", "Mozilla Firefox"),
+                   ("zen", "Recipes \u2014 Zen Browser"),
+                   ("msedge.exe", "Recipes - Profile 1 - Microsoft\u200b Edge"),
+                   ("code.exe", "chrome notes - Visual Studio Code")]
+        self.assertEqual([(a, t) for a, t, _ in self.titles_of(*windows)], windows)
 
 
 class GapTest(TrackerTest):
