@@ -507,6 +507,6 @@ $privateBat = Join-Path $XrnApp 'windows\admin\private-windows.bat'
 if (Test-Path -LiteralPath $privateBat) {
     Write-Host "  To close private windows (it asks for an administrator's password): $privateBat"
 }
-Write-Host '  Check on it any time with windows\status.bat.'
+Write-Host "  Check on it: status.bat; a newer version: update.bat; both in $(Join-Path $XrnApp 'windows')"
 if (-not $done) { exit 1 }
 exit 0

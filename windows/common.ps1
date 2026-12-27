@@ -1,4 +1,4 @@
-# Shared by install.ps1, start.ps1, stop.ps1, uninstall.ps1 and status.ps1 (dot-source it).
+# Shared by install.ps1, update.ps1, start.ps1, stop.ps1, uninstall.ps1 and status.ps1 (dot-source it).
 # Written for Windows PowerShell 5.1, which Windows 10 and 11 ship, and PowerShell 7.
 # Everything is per user: nothing here needs an administrator.
 
@@ -222,6 +222,17 @@ function Get-XrnExtensionId([string]$Folder) {
     $sha = [Security.Cryptography.SHA256]::Create()
     $hash = $sha.ComputeHash([Convert]::FromBase64String($manifest.key))
     -join ($hash[0..15] | ForEach-Object { [string][char](97 + ($_ -shr 4)) + [char](97 + ($_ -band 15)) })
+}
+
+function Get-XrnVersion([string]$Extension) {
+    # The version of the package whose extension is in this folder: a release gives the agent and
+    # the extension one number, and the exe doesn't show its own. $null when there is none.
+    try { ([IO.File]::ReadAllText((Join-Path $Extension 'manifest.json')) | ConvertFrom-Json).version } catch { $null }
+}
+
+function Test-XrnNewer([string]$There, [string]$Here) {
+    # Whether version $There is newer than $Here: by number, so 1.10.0 is newer than 1.9.0.
+    try { return [version]$There -gt [version]$Here } catch { return $false }
 }
 
 function Test-XrnToken([string]$Hub, [string]$Token, [string]$Device) {
