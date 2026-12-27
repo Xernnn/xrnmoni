@@ -709,3 +709,23 @@ test("a list opened with its +N stays open while the day redraws, until another 
     return { first, open, redrawn, next: rows() };`);
   assert.deepEqual(out, { first: [16, ["+3", "+3"]], open: [19, ["+3"]], redrawn: [19, ["+3"]], next: [16, ["+3", "+3"]] });
 });
+
+test("a sign-out that didn't happen says so, and leaves the page", () => {
+  // With the hub out of reach, or its disk full, the sign-in page came up all the same, and the next
+  // reload was signed in again.
+  const out = onPage("#v=devices", DEVICES, `const at = () => [byClass("signin").length, ...byClass("banner").filter((el) => !el.hidden).map(text)];
+    const button = () => all().find((el) => el.attrs["aria-label"] === "Sign out");
+    say["DELETE api/session"] = [503, "signed-out.json can't be written"];
+    await button().listeners.click();
+    const full = at();
+    await settle(60);
+    const later = at();
+    down = true;
+    await button().listeners.click();
+    const away = at();
+    down = false;
+    delete say["DELETE api/session"];
+    await button().listeners.click();
+    return { full, later, away, out: at()[0] };`);
+  assert.deepEqual(out, { full: [0, "Not signed out · Error 503"], later: [0], away: [0, "Not signed out · Server unreachable"], out: 1 });
+});

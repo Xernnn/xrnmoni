@@ -67,6 +67,7 @@ lists (the agents' installers, put there by hand) and, by default, the users fil
 import argparse
 import base64
 import bisect
+import contextlib
 import csv
 import fnmatch
 import functools
@@ -256,16 +257,31 @@ class LogFile:
         pass
 
 
+class Unwritable(OSError):
+    """A file of the hub's couldn't be written: the disk is full, most likely."""
+
+    def __init__(self, path, why):
+        super().__init__(f"{path} can't be written: {why}")
+        self.name = os.path.basename(path)
+
+
 def write_private(path, text):
-    """Writes [text] whole to a new file that then takes [path]'s place, so a reader gets one
-    version or the other, never half of one."""
+    """Writes [text], or bytes, whole to a new file that then takes [path]'s place, so a reader gets
+    one version or the other, never half of one. Unwritable leaves the old one there."""
+    data = text.encode() if isinstance(text, str) else text
     tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-        f.write(text)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    try:
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except OSError as e:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise Unwritable(path, e) from e
 
 
 def lock_file(fd):
@@ -286,6 +302,21 @@ def unlock_file(fd):
             msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         except OSError:
             pass
+
+
+@contextlib.contextmanager
+def locked(path):
+    """Holds [path]'s lock, a file beside it, against the other servers that share it."""
+    try:
+        fd = os.open(f"{path}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as e:
+        raise Unwritable(path, e) from e
+    try:
+        lock_file(fd)
+        yield
+    finally:
+        unlock_file(fd)
+        os.close(fd)
 
 
 def file_stamp(path):
@@ -1580,9 +1611,7 @@ class SignedOut:
     def add(self, entries):
         """Puts {sha256: when it runs out} on the list, under a lock on signed-out.json.lock with the
         file read again inside it, so two servers signing out at once both keep theirs."""
-        lock = os.open(f"{self.path}.lock", os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            lock_file(lock)
+        with locked(self.path):
             listed = self.read()
             if listed is None:
                 listed = dict(self.listed)
@@ -1592,9 +1621,6 @@ class SignedOut:
             st = os.stat(self.path)
             with self.lock:
                 self.seen, self.listed = (st.st_ino, st.st_mtime_ns, st.st_size), kept
-        finally:
-            unlock_file(lock)
-            os.close(lock)
 
 
 class Login:
@@ -1740,15 +1766,12 @@ class Login:
 
     def end_session(self, cookie_header):
         """Signs out the session a request's cookie carries, for good: refused from then on by every
-        server that shares it, until it would have run out anyway."""
+        server that shares it, until it would have run out anyway. Unwritable leaves it signed in."""
         user = self.check_session(cookie_header)
         if not user:
             return None
         token = session_token(cookie_header)
-        try:
-            self.signed_out.add({hashlib.sha256(token.encode()).hexdigest(): int(token.split(".")[1])})
-        except OSError as e:
-            log(f"sign-out not kept: {e}")
+        self.signed_out.add({hashlib.sha256(token.encode()).hexdigest(): int(token.split(".")[1])})
         return user
 
     def rotate_key(self):
@@ -1756,13 +1779,7 @@ class Login:
         refused from now on (after a lost phone, or a backup that held the key). Passwords and
         device tokens are untouched. Written whole, as a new file that takes the old one's place."""
         key = os.urandom(32)
-        tmp = f"{self.key_path}.{os.getpid()}.{threading.get_ident()}.tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "wb") as f:
-            f.write(key)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, self.key_path)
+        write_private(self.key_path, key)
         self.session_key = key
 
     def recent_failures(self, addr, now):
@@ -2101,7 +2118,7 @@ class Quota:
 
 
 def answered(method):
-    """[method] of the Handler, answering 503 when a file it needs can't be read."""
+    """[method] of the Handler, answering 503 when a file it needs can't be read or written."""
     @functools.wraps(method)
     def run(self):
         try:
@@ -2109,6 +2126,9 @@ def answered(method):
         except Unreadable as e:
             log(str(e))
             return self.send(503, f"{e.name} can't be read")
+        except Unwritable as e:
+            log(str(e))
+            return self.send(503, f"{e.name} can't be written")
     return run
 
 

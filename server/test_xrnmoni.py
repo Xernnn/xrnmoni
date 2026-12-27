@@ -931,6 +931,47 @@ class SessionTest(HubTest):
                          [secure(a) for a in ("127.0.0.1", "::1", "192.168.1.20", "100.64.0.7")])
 
 
+class FullDiskTest(HubTest):
+    """The hub's disk is an old phone's, and fills. What can't be written is said not to be."""
+
+    def files(self):
+        out = {}
+        for name in os.listdir(self.data):
+            if not name.startswith("xrnmoni.db") and not name.endswith(".lock"):
+                with open(os.path.join(self.data, name), "rb") as f:
+                    out[name] = f.read()
+        return out
+
+    def test_a_change_that_cant_be_written_is_answered_503_and_leaves_nothing_behind(self):
+        # Saving the rules, revoking a token and removing a monitor were cut off with no answer.
+        self.assertEqual(200, self.call("POST", "/api/viewers", {"name": "gran", "password": "a-long-password"})[0])
+        page = {"X-Xrn-Client": "xrnmoni"}
+        cookie = self.call("POST", "/api/session", headers=page)[2]["Set-Cookie"].split(";")[0]
+        before = self.files()
+        with unittest.mock.patch.object(srv.os, "fsync", side_effect=OSError(28, "No space left on device")), \
+                unittest.mock.patch.object(srv, "log"):
+            for method, path, body, said in (
+                    ("PUT", "/api/categories", {"rules": []}, b"categories.json can't be written"),
+                    ("PUT", "/api/targets", {"targets": []}, b"targets.json can't be written"),
+                    ("POST", "/api/tokens", {"device": "new"}, None),
+                    ("DELETE", "/api/tokens/" + self.token[8:16], None, b"tokens.json can't be written"),
+                    ("DELETE", "/api/devices/laptop", None, None),
+                    ("POST", "/api/viewers", {"name": "sis", "password": "a-long-password"}, None),
+                    ("DELETE", "/api/viewers/gran", None, b"viewers.json can't be written"),
+                    ("DELETE", "/api/sessions", None, None)):
+                status, raw, _ = self.call(method, path, body, headers={"If-Match": "*"})
+                self.assertEqual(503, status, (method, path, raw))
+                if said:
+                    self.assertEqual(said, raw)
+            # Signing out said OK, and the cookie signed in all the same.
+            status, raw, headers = self.call("DELETE", "/api/session", auth=None, headers={**page, "Cookie": cookie})
+            self.assertEqual((503, b"signed-out.json can't be written", None), (status, raw, headers.get("Set-Cookie")))
+        self.assertEqual(before, self.files())
+        self.assertEqual(200, self.post([])[0])
+        self.assertEqual(200, self.call("DELETE", "/api/session", auth=None, headers={**page, "Cookie": cookie})[0])
+        self.assertEqual(401, self.call("GET", "/api/devices", auth=None, headers={**page, "Cookie": cookie})[0])
+
+
 class ViewerTest(HubTest):
     viewers = ("guest",)
 

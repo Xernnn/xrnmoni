@@ -330,11 +330,11 @@ function waitText(res) {
 }
 
 async function signOut() {
-  try {
-    await fetch("api/session", { method: "DELETE", credentials: "same-origin", headers: CLIENT });
-  } finally {
-    showSignIn();
-  }
+  const del = await fetch("api/session", { method: "DELETE", credentials: "same-origin", headers: CLIENT }).catch(() => null);
+  if (del && del.ok) return showSignIn();
+  $banner.textContent = `Not signed out · ${del ? `Error ${del.status}` : "Server unreachable"}`; // the cookie still works
+  $banner.hidden = false;
+  setTimeout(() => (downSince ? hubAnswered(false) : ($banner.hidden = true)), 4000);
 }
 
 // ---- the frame ---------------------------------------------------------------------------------
