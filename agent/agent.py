@@ -600,6 +600,10 @@ class BrowserBridge(ThreadingHTTPServer):
     sleep interval of the agent is cut out (the tracker passed in knows them).
     """
 
+    # Elsewhere it lets a restarted agent have its port back at once; on Windows, which does that
+    # anyway, it would let another account's agent have the port at the same time.
+    allow_reuse_address = not sys.platform.startswith("win")
+
     def __init__(self, cfg, sender, tracker=None, watch=None, extension=None):
         self.cfg = cfg
         self.extension = extension   # the version on disk: an older one in the browser reloads

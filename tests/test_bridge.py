@@ -5,6 +5,7 @@ import io
 import json
 import math
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -63,6 +64,17 @@ class BridgeCase(unittest.TestCase):
     def page(self, **kw):
         return dict({"url": "https://example.com/", "title": "Example", "ts_start": T,
                      "ts_end": T + 20}, **kw)
+
+
+class OnePortOneAgentTest(BridgeCase):
+    def test_a_second_agent_cannot_take_the_same_port(self):
+        # On Windows SO_REUSEADDR, which Python's HTTPServer sets, lets both of two accounts' agents
+        # have the port: neither said "port busy", and a page could go to the wrong one.
+        self.start()
+        port = self.bridge.server_address[1]
+        with self.assertRaises(OSError):
+            agent.BrowserBridge(config(bridge_port=port), self.sender).server_close()
+        self.assertEqual(not sys.platform.startswith("win"), agent.BrowserBridge.allow_reuse_address)
 
 
 class ExtensionOnDiskTest(BridgeCase):
