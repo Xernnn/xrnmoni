@@ -143,6 +143,7 @@ class MainActivity : ComponentActivity(), SetupActions {
     }
 
     override fun sendNow() {
+        app.prefs.tryToken()
         app.recorder.reset()
         app.scope.launch { app.recorder.tick(force = true) }
     }

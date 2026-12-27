@@ -46,17 +46,56 @@ class PrefsTest {
         }
     }
 
+    private val hub = "https://hub.example.org/xrnmoni"
+    private val t = 1_795_100_000_000L
+    private val hour = 3_600_000L
+
     @Test fun aRefusalOfTheOldTokenArrivingAfterSaveDoesntRefuseTheNewOne() {
         val prefs = Prefs(Memory()) { 0 }
         // A post with the old token is on its way when the parent saves a new one.
         val inFlight = prefs.tokenGen
-        prefs.tokenReplaced()
-        prefs.refuse(inFlight) // its 401 arrives after the Save
+        prefs.save(hub, null)
+        prefs.refuse(inFlight, t) // its 401 arrives after the Save
         assertFalse(prefs.tokenRefused)
-        prefs.refuse(prefs.tokenGen) // the new token refused: that one counts
+        prefs.refuse(prefs.tokenGen, t) // the new token refused: that one counts
         assertTrue(prefs.tokenRefused)
-        prefs.tokenReplaced()
+    }
+
+    @Test fun saveTriesARefusedTokenAgainThoughItIsTheSameOne() {
+        // Refused by a hub at the wrong address: the address is put right, the token stays as it is.
+        val prefs = Prefs(Memory()) { 0 }
+        prefs.refuse(prefs.tokenGen, t)
+        assertTrue(prefs.tokenHeld(t + 1_000))
+        prefs.save(hub, null)
         assertFalse(prefs.tokenRefused)
+        assertFalse(prefs.tokenHeld(t + 1_000))
+    }
+
+    @Test fun sendNowTriesARefusedTokenAgainAndTheHubTakingItEndsTheRefusal() {
+        val prefs = Prefs(Memory()) { 0 }
+        prefs.refuse(prefs.tokenGen, t)
+        val inFlight = prefs.tokenGen
+        prefs.tryToken()
+        prefs.refuse(inFlight, t + 500) // the minute's own post, sent before the tap
+        assertFalse(prefs.tokenHeld(t + 1_000))
+        assertTrue(prefs.tokenRefused) // until the hub says otherwise
+        prefs.posted(t + 1_000, Post.Keep(200))
+        assertTrue(prefs.tokenRefused)
+        prefs.posted(t + 2_000, Post.Ok(200))
+        assertFalse(prefs.tokenRefused)
+    }
+
+    @Test fun aRefusedTokenIsTriedAgainByItselfAfterSixHours() {
+        val memory = Memory()
+        val prefs = Prefs(memory) { 0 }
+        prefs.refuse(prefs.tokenGen, t)
+        assertTrue(prefs.tokenHeld(t + 6 * hour - 1))
+        assertFalse(prefs.tokenHeld(t + 6 * hour))
+        prefs.refuse(prefs.tokenGen, t + 6 * hour) // still refused: six hours more
+        assertTrue(prefs.tokenHeld(t + 7 * hour))
+        assertFalse(prefs.tokenHeld(t)) // the clock set back since: not held for as long as it was
+        memory.map.remove("refusedAt") // refused under an earlier version, which didn't say when
+        assertFalse(prefs.tokenHeld(t + 7 * hour))
     }
 
     @Test fun theSignInPageOfAWifiIsNotTheHubTakingTheToken() {

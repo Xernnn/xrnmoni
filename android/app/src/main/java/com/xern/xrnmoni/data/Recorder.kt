@@ -65,7 +65,7 @@ class Recorder(
         // Without a boot count, the boot time to the nearest 10 s stands for the boot, as on the desktop.
         val key = if (count >= 0) "count $count" else "time ${(now - elapsed) / 10_000}"
         val canAsk = prefs.token != null && hubAddress(prefs.hub, local = com.xern.xrnmoni.BuildConfig.DEBUG) != null &&
-            !prefs.tokenRefused
+            !prefs.tokenHeld(now)
         val allowed = usage.allowed()
         collector.collect(
             Round(
@@ -92,7 +92,7 @@ class Recorder(
         val gen = prefs.tokenGen
         val token = prefs.token ?: return HubAnswer.None
         val hub = hubAddress(prefs.hub, local = com.xern.xrnmoni.BuildConfig.DEBUG) ?: return HubAnswer.None
-        if (prefs.tokenRefused) return HubAnswer.Refused
+        if (prefs.tokenHeld(now)) return HubAnswer.Refused
         if (!force && now < nextTry) return HubAnswer.None
         val sender = sender(hub, token)
         val post = sender.post(emptyList())
@@ -104,7 +104,7 @@ class Recorder(
                 HubAnswer.Clock(sender.skewMs)
             }
             Post.Unauthorized -> {
-                prefs.refuse(gen)
+                prefs.refuse(gen, now)
                 HubAnswer.Refused
             }
             is Post.Keep -> {
@@ -143,14 +143,22 @@ class Recorder(
         val gen = prefs.tokenGen
         val token = prefs.token ?: return
         val hub = hubAddress(prefs.hub, local = com.xern.xrnmoni.BuildConfig.DEBUG) ?: return
-        if (prefs.tokenRefused || (!force && now < nextTry)) return
+        if (prefs.tokenHeld(now) || (!force && now < nextTry)) return
         val sender = sender(hub, token)
         try {
             repeat(MAX_BATCHES) {
                 when (val sent = sender.sendOnce()) {
                     Sent.Empty -> {
-                        if (check && sender.last == null && sender.post(emptyList()) == Post.Unauthorized) {
-                            prefs.refuse(gen)
+                        // A refused token is asked about with nothing to send too, or it would stay refused.
+                        if ((check || prefs.tokenRefused) && sender.last == null) {
+                            when (val post = sender.post(emptyList())) {
+                                Post.Unauthorized -> prefs.refuse(gen, now)
+                                is Post.Keep -> {
+                                    backOff(post, now)
+                                    return
+                                }
+                                else -> {}
+                            }
                         }
                         failures = 0
                         needsNetwork = false
@@ -162,7 +170,7 @@ class Recorder(
                         return
                     }
                     Sent.Stopped -> {
-                        prefs.refuse(gen)
+                        prefs.refuse(gen, now)
                         return
                     }
                 }
