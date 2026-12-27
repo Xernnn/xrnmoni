@@ -1,9 +1,11 @@
 package com.xern.xrnmoni.data
 
+import com.xern.xrnmoni.domain.Act
 import com.xern.xrnmoni.domain.TrackState
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
 /**
@@ -15,7 +17,16 @@ class TrackFile(private val file: File) {
     private val json = Json { ignoreUnknownKeys = true }
 
     /** The saved state, or null for none (or one that can't be read: the tracker starts afresh). */
-    fun read(): TrackState? = runCatching { json.decodeFromString(TrackState.serializer(), file.readText()) }.getOrNull()
+    fun read(): TrackState? = runCatching {
+        val text = file.readText()
+        val state = json.decodeFromString(TrackState.serializer(), text)
+        val old = json.decodeFromString(OldFront.serializer(), text)
+        if (old.front == null) state else state.copy(resumed = listOf(Act(old.front, old.frontClass)))
+    }.getOrNull()
+
+    /** The app in front as 0.2.4 and earlier kept it: one, where there is now a list. */
+    @Serializable
+    private class OldFront(val front: String? = null, val frontClass: String? = null)
 
     fun write(state: TrackState) {
         file.parentFile?.mkdirs()

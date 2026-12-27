@@ -30,10 +30,18 @@ object UsageType {
 @Serializable
 data class Open(val type: String, val pkg: String? = null, val label: String? = null, val start: Long, val sent: Long)
 
+/** An activity, by its app and class: which of two of the same class it is, the history doesn't say. */
+@Serializable
+data class Act(val pkg: String, val cls: String? = null)
+
 /**
  * Everything the tracker carries from one run to the next. [cursor]: the usage history before it
  * has been read. [alive]: the last moment the phone is known to have been on (an event, or a run).
  * These and [open] are in the phone's own clock, as its usage history is.
+ *
+ * [resumed]: the activities in front, the newest last; more than one side by side or with a window
+ * floating over another. [paused]: those that left, their stop still to come, the newest last.
+ * [slept]: the screen went off since the last activity came to the front.
  *
  * [boot], [wall] and [elapsed]: the boot, the clock (System.currentTimeMillis) and the time since
  * boot (SystemClock.elapsedRealtime) at the last run, for [Tracker.clock]. [offset]: how far the
@@ -48,8 +56,9 @@ data class TrackState(
     val alive: Long = cursor,
     val screenOn: Boolean = true,
     val locked: Boolean = false,
-    val front: String? = null,
-    val frontClass: String? = null,
+    val resumed: List<Act> = emptyList(),
+    val paused: List<Act> = emptyList(),
+    val slept: Boolean = false,
     val open: Open? = null,
     val boot: String? = null,
     val wall: Long? = null,
@@ -57,7 +66,13 @@ data class TrackState(
     val offset: Long = 0,
     val anchored: String? = null,
     val wokeAt: Long? = null,
-)
+) {
+    /**
+     * The activity in front: the newest still resumed, or the one just paused, until the next one
+     * resumes. After the screen was off, only a resume brings a paused one back.
+     */
+    val front: Act? get() = resumed.lastOrNull() ?: paused.lastOrNull().takeIf { !slept }
+}
 
 /** A run's outcome: the state for the next run and the events to send. */
 data class Step(val state: TrackState, val events: List<Event>)
@@ -199,29 +214,42 @@ class Tracker(
 
     private fun apply(s: TrackState, u: Usage, out: MutableList<Event>): TrackState = when (u.type) {
         UsageType.SCREEN_INTERACTIVE -> s.copy(screenOn = true)
-        UsageType.SCREEN_NON_INTERACTIVE -> s.copy(screenOn = false)
+        UsageType.SCREEN_NON_INTERACTIVE -> s.copy(screenOn = false, slept = true)
         UsageType.KEYGUARD_SHOWN -> s.copy(locked = true)
         UsageType.KEYGUARD_HIDDEN -> unlock(s, u.time, out)
-        UsageType.ACTIVITY_RESUMED -> s.copy(front = u.pkg, frontClass = u.cls)
-        // Android 10 and later stop the activity after the next one resumes, so this ends only an
-        // app that nothing has replaced (back to a screen with no activity). A pause alone doesn't:
-        // the next activity's resume follows it.
-        UsageType.ACTIVITY_STOPPED ->
-            if (s.front == u.pkg && (s.frontClass == null || u.cls == null || s.frontClass == u.cls)) {
-                s.copy(front = null, frontClass = null)
+        UsageType.ACTIVITY_RESUMED -> {
+            val act = Act(u.pkg, u.cls)
+            // Android pauses everything with the screen off, so what is in front after it says so again.
+            if (s.slept) {
+                s.copy(resumed = listOf(act), paused = emptyList(), slept = false)
             } else {
-                s
+                s.copy(resumed = (s.resumed + act).takeLast(ACTS))
             }
+        }
+        // With two apps on the screen, the one left is still resumed, and no record says so again.
+        UsageType.ACTIVITY_PAUSED -> {
+            val act = Act(u.pkg, u.cls)
+            // One never seen in front (it opened another and was gone) was paused behind the last.
+            val paused = if (act in s.resumed) s.paused + act else listOf(act) + s.paused
+            s.copy(resumed = s.resumed - act, paused = paused.takeLast(ACTS))
+        }
+        // Android 10 and later stop an activity some time after the next one resumes, and that may be
+        // another of the same class (a product opened from a product): a stop is the paused one's. With
+        // none paused, the one in front is gone: its app crashed.
+        UsageType.ACTIVITY_STOPPED -> {
+            val act = Act(u.pkg, u.cls)
+            if (act in s.paused) s.copy(paused = s.paused - act) else s.copy(resumed = s.resumed - act)
+        }
         UsageType.DEVICE_SHUTDOWN -> {
             out += point("shutdown", u.time, u.time, s.offset)
-            s.copy(screenOn = false, front = null, frontClass = null)
+            s.copy(screenOn = false, resumed = emptyList(), paused = emptyList())
         }
         UsageType.DEVICE_STARTUP -> {
             // No shutdown before it (the battery ran out, a crash): the phone was off from when it
             // was last seen, not in the app that was in front then.
             val off = if (s.screenOn) settle(s.copy(screenOn = false), maxOf(s.alive, s.open?.sent ?: 0), out) else s
             if (currentBoot == null || u.time < currentBoot - BOOT_SLACK_MS) out += point("boot", u.time, u.time, s.offset)
-            off.copy(screenOn = true, locked = true, front = null, frontClass = null)
+            off.copy(screenOn = true, locked = true, resumed = emptyList(), paused = emptyList())
         }
         else -> s
     }
@@ -246,8 +274,7 @@ class Tracker(
     private fun want(s: TrackState): Pair<String, String?>? = when {
         !s.screenOn -> "sleep" to null
         s.locked -> "locked" to null
-        s.front != null -> "app" to s.front
-        else -> null
+        else -> s.front?.let { "app" to it.pkg }
     }
 
     /** At [t]: ends what is open if it's no longer what the phone is doing, and opens that. */
@@ -321,6 +348,9 @@ class Tracker(
     )
 
     companion object {
+        /** The most activities kept each way: no phone shows more at once, and a record can go missing. */
+        const val ACTS = 8
+
         /** A DEVICE_STARTUP this close to the boot time is this boot's. */
         const val BOOT_SLACK_MS = 5 * 60_000L
 

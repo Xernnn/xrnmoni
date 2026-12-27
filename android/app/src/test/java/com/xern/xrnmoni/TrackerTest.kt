@@ -1,5 +1,6 @@
 package com.xern.xrnmoni
 
+import com.xern.xrnmoni.domain.Act
 import com.xern.xrnmoni.domain.Event
 import com.xern.xrnmoni.domain.Ids
 import com.xern.xrnmoni.domain.Open
@@ -136,6 +137,79 @@ class TrackerTest {
             ),
             shape(step.events),
         )
+    }
+
+    @Test fun aPageOpeningAnotherOfItsOwnClassIsStillTheApp() {
+        // A product opened from a product, and back: the first one's stop comes after the second is in
+        // front, and names the same class.
+        val usage = listOf(
+            Usage(at(10, 0), ACTIVITY_RESUMED, "com.example.chat", "Detail"),
+            Usage(at(10, 1), ACTIVITY_PAUSED, "com.example.chat", "Detail"),
+            Usage(at(10, 1) + 30, ACTIVITY_RESUMED, "com.example.chat", "Detail"),
+            Usage(at(10, 1) + 400, ACTIVITY_STOPPED, "com.example.chat", "Detail"),
+            Usage(at(10, 41), ACTIVITY_PAUSED, "com.example.chat", "Detail"),
+            Usage(at(10, 41) + 30, ACTIVITY_RESUMED, "com.example.chat", "Detail"),
+            Usage(at(10, 41) + 400, ACTIVITY_STOPPED, "com.example.chat", "Detail"),
+            Usage(at(10, 50), ACTIVITY_PAUSED, "com.example.chat", "Detail"),
+            Usage(at(10, 50), SCREEN_NON_INTERACTIVE, "android"),
+            Usage(at(10, 50) + 100, ACTIVITY_STOPPED, "com.example.chat", "Detail"),
+        )
+        val step = tracker.run(state(at(9, 59)), usage, at(9, 59), at(10, 52))
+        val chat = step.events.filter { it.type == "app" }
+        assertEquals(setOf("Chat"), chat.map { it.app }.toSet())
+        assertEquals(secs(at(10, 50) - at(10, 0)), chat.sumOf { it.duration }, 1e-6)
+    }
+
+    @Test fun aLateStopOfAPageReachedAgainThroughAnotherIsNotTheNewOnes() {
+        // Detail opens a sign-in page, which opens Detail anew; both stops come seconds later.
+        val usage = listOf(
+            Usage(at(10, 0), ACTIVITY_RESUMED, "com.example.chat", "Detail"),
+            Usage(at(10, 1), ACTIVITY_PAUSED, "com.example.chat", "Detail"),
+            Usage(at(10, 1) + 30, ACTIVITY_RESUMED, "com.example.maps", "SignIn"),
+            Usage(at(10, 1, 2), ACTIVITY_PAUSED, "com.example.maps", "SignIn"),
+            Usage(at(10, 1, 2) + 30, ACTIVITY_RESUMED, "com.example.chat", "Detail"),
+            Usage(at(10, 1, 5), ACTIVITY_STOPPED, "com.example.maps", "SignIn"),
+            Usage(at(10, 1, 6), ACTIVITY_STOPPED, "com.example.chat", "Detail"),
+        )
+        val step = tracker.run(state(at(9, 59)), usage, at(9, 59), at(10, 30))
+        assertEquals("com.example.chat", step.state.open?.pkg)
+        assertEquals(at(10, 1, 2) + 30, step.state.open?.start)
+    }
+
+    @Test fun closingAWindowOverAnAppGoesBackToTheApp() {
+        // Maps full screen, Chat floating over it for three minutes (or beside it): Maps is resumed all
+        // along, so nothing says it is in front again.
+        val usage = listOf(
+            Usage(at(10, 0), ACTIVITY_RESUMED, "com.example.maps", "Map"),
+            Usage(at(10, 10), ACTIVITY_RESUMED, "com.example.chat", "Main"),
+            Usage(at(10, 13), ACTIVITY_PAUSED, "com.example.chat", "Main"),
+            Usage(at(10, 13, 1), ACTIVITY_STOPPED, "com.example.chat", "Main"),
+            Usage(at(11, 3), ACTIVITY_PAUSED, "com.example.maps", "Map"),
+            Usage(at(11, 3), SCREEN_NON_INTERACTIVE, "android"),
+        )
+        val apps = tracker.run(state(at(9, 59)), usage, at(9, 59), at(11, 5)).events.filter { it.type == "app" }
+        assertEquals(secs(at(10, 13) - at(10, 10)), apps.filter { it.app == "Chat" }.sumOf { it.duration }, 1e-6)
+        assertEquals(secs(at(11, 3) - at(10, 0) - 180_000), apps.filter { it.app == "Maps" }.sumOf { it.duration }, 1e-6)
+    }
+
+    @Test fun afterTheScreenWasOffOnlyWhatResumesIsInFront() {
+        // The pause of Maps never reached the history. It ends with the screen off at the latest, and
+        // isn't taken for the app in front each time another one pauses.
+        val usage = listOf(
+            Usage(at(10, 0), ACTIVITY_RESUMED, "com.example.maps", "Map"),
+            Usage(at(10, 1), ACTIVITY_RESUMED, "com.example.chat", "Main"),
+            Usage(at(10, 2), ACTIVITY_PAUSED, "com.example.chat", "Main"),
+            Usage(at(10, 2), SCREEN_NON_INTERACTIVE, "android"),
+            Usage(at(10, 2, 1), ACTIVITY_STOPPED, "com.example.chat", "Main"),
+            Usage(at(10, 5), SCREEN_INTERACTIVE, "android"),
+            Usage(at(10, 5, 1), ACTIVITY_RESUMED, "com.example.chat", "Main"),
+            Usage(at(10, 6), ACTIVITY_PAUSED, "com.example.chat", "Main"),
+            Usage(at(10, 6, 2), ACTIVITY_RESUMED, "com.example.game", "Play"),
+        )
+        val step = tracker.run(state(at(9, 59)), usage, at(9, 59), at(10, 8))
+        val after = step.events.filter { it.type == "app" && it.start >= secs(at(10, 5, 1)) }
+        assertEquals(listOf("Chat", "Chat", "com.example.game"), after.map { it.app })
+        assertEquals(listOf(Act("com.example.game", "Play")), step.state.resumed)
     }
 
     @Test fun anIntervalIsCutAtLocalMidnight() {
