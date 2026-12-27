@@ -11,6 +11,7 @@ import base64
 import glob
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -18,7 +19,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WINDOWS = os.path.join(ROOT, "windows")
@@ -462,6 +466,140 @@ function Start-ScheduledTask($TaskName) { Write-Host "started $TaskName" }
         body = body[:body.index("\n}\n")]
         for part in ("'robocopy.exe'", "'/MIR'", "'/R:5', '/W:2'", "$r.Code -ge 8", "throw ", "| Unblock-File"):
             self.assertIn(part, body)
+
+
+@unittest.skipUnless(PWSH, "pwsh is not installed")
+class UpdaterTest(unittest.TestCase):
+    """update.ps1 against a made-up hub and a package whose install.ps1 only says it ran."""
+
+    TOKEN = "xrnmoni_good"
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.temp = os.path.join(self.dir, "temp")
+        self.package = self.zip({"xrnmoni-windows/windows/install.ps1":
+                                 "Write-Host \"installer ran in $PSScriptRoot\"; exit [int]$env:CASE_INSTALL\n"})
+        self.files, self.seen = [self.file("xrnmoni-windows-1.10.0.zip")], []
+        test = self
+
+        class Hub(BaseHTTPRequestHandler):
+            def do_GET(self):
+                test.seen.append(self.path)
+                status, body = 404, b"no"
+                if self.path == "/xrnmoni/api/downloads":
+                    status, body = 401, b"bad token"
+                    if self.headers["Authorization"] == f"Bearer {test.TOKEN}":
+                        status = 200
+                        body = json.dumps(test.files if isinstance(test.files, dict) else {"files": test.files}).encode()
+                elif self.path.startswith("/xrnmoni/downloads/xrnmoni-windows"):
+                    status, body = 200, test.package
+                self.send_response(status)
+                self.send_header("Content-Type", "application/octet-stream" if "?k=" in self.path else "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        self.hub = ThreadingHTTPServer(("127.0.0.1", 0), Hub)
+        threading.Thread(target=self.hub.serve_forever, args=(0.05,), daemon=True).start()
+        self.addCleanup(self.hub.server_close)
+        self.addCleanup(self.hub.shutdown)
+
+    def zip(self, files):
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w") as z:
+            for name, text in files.items():
+                z.writestr(name, text)
+        return out.getvalue()
+
+    def file(self, name, **changed):
+        return dict({"name": name, "kind": "Windows", "size": len(self.package),
+                     "sha256": hashlib.sha256(self.package).hexdigest(),
+                     "href": f"downloads/{name}?k=1830000000.0123456789abcdef"}, **changed)
+
+    def update(self, token=TOKEN, have="1.9.0", install=0, url=None):
+        scripts_dir = os.path.join(self.dir, "windows")
+        config, home = os.path.join(self.dir, "config.toml"), os.path.join(self.dir, "home")
+        for folder in (scripts_dir, self.temp, os.path.join(home, "extension")):
+            os.makedirs(folder, exist_ok=True)
+        url = url or f"http://127.0.0.1:{self.hub.server_address[1]}/xrnmoni"
+        with open(config, "w", encoding="utf-8") as f:
+            f.write(f'server_url = "{url}"\ntoken = "{token}"\n')
+        with open(os.path.join(home, "extension", "manifest.json"), "w", encoding="utf-8") as f:
+            json.dump({"version": have}, f)
+        shutil.copy(os.path.join(WINDOWS, "update.ps1"), scripts_dir)
+        with open(os.path.join(scripts_dir, "common.ps1"), "w", encoding="utf-8") as f:
+            f.write("\n".join(line for line in read("common.ps1").splitlines() if not line.startswith("$XrnStartup")) +
+                    "\n$XrnConfig, $XrnExtension = $env:CASE_CONFIG, (Join-Path $env:CASE_HOME 'extension')\n"
+                    "$XrnHubScript = Join-Path $env:CASE_HOME 'no-hub'\n"
+                    "function Test-XrnElevated { $false }\n")
+        env = dict(os.environ, CASE_CONFIG=config, CASE_HOME=home, CASE_INSTALL=str(install),
+                   LOCALAPPDATA=self.dir, APPDATA=self.dir, TMPDIR=self.temp, TEMP=self.temp, TMP=self.temp)
+        if os.name != "nt":   # its installer runs in powershell.exe, which is pwsh here
+            bin_dir = os.path.join(self.dir, "bin")
+            os.makedirs(bin_dir, exist_ok=True)
+            with open(os.path.join(bin_dir, "powershell.exe"), "w", encoding="utf-8") as f:
+                f.write(f'#!/bin/sh\nexec "{PWSH}" "$@"\n')
+            os.chmod(f.name, 0o755)
+            env["PATH"] = bin_dir + os.pathsep + env["PATH"]
+        r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", os.path.join(scripts_dir, "update.ps1")],
+                           env=env, capture_output=True, text=True, timeout=90)
+        self.assertEqual("", r.stderr)
+        self.assertEqual([], [n for n in os.listdir(self.temp) if n.startswith("xrnmoni")])   # nothing left behind
+        return r.returncode, r.stdout
+
+    def test_a_newer_package_is_fetched_checked_and_installed(self):
+        code, out = self.update()          # 1.10.0 is newer than 1.9.0
+        self.assertEqual(0, code, out)
+        self.assertIn("installer ran in", out)
+        self.assertIn("xrnmoni 1.10.0 is on this PC.", out)
+
+    def test_the_same_or_an_older_one_is_left(self):
+        for have in ("1.10.0", "2.0.0"):
+            code, out = self.update(have=have)
+            self.assertEqual((0, f"Up to date: xrnmoni {have}."), (code, out.strip()))
+        self.assertEqual({"/xrnmoni/api/downloads"}, set(self.seen))
+
+    def test_a_download_that_is_not_the_listed_file_is_not_run(self):
+        self.files = [self.file("xrnmoni-windows-1.10.0.zip", sha256="0" * 64)]
+        code, out = self.update()
+        self.assertEqual(1, code)
+        self.assertIn("SHA-256 differs", out)
+        self.assertNotIn("installer ran", out)
+
+    def test_nothing_is_fetched_from_anywhere_else(self):
+        for href in ("https://other.example/downloads/xrnmoni-windows-1.10.0.zip?k=1.a",
+                     "//other.example/xrnmoni-windows-1.10.0.zip?k=1.a", "downloads/../../x.zip?k=1.a"):
+            self.files = [self.file("xrnmoni-windows-1.10.0.zip", href=href)]
+            code, out = self.update()
+            self.assertEqual(1, code)
+            self.assertIn("not one this version understands", out)
+        self.assertEqual({"/xrnmoni/api/downloads"}, set(self.seen))
+
+    def test_what_it_says_when_it_cannot(self):
+        self.assertIn("refuses this PC's token", self.update(token="xrnmoni_old")[1])
+        self.assertIn("No answer from the hub", self.update(url="http://127.0.0.1:9/xrnmoni")[1])
+        code, out = self.update(install=1)
+        self.assertEqual(1, code)
+        self.assertIn("The update is not finished", out)
+        self.files = [self.file("xrnmoni-windows.zip")]
+        self.assertIn("has no version in its name", self.update()[1])
+        self.files = []
+        self.assertIn("no Windows file", self.update()[1])
+        self.files = {"hello": "a page of something else"}
+        self.assertIn("not as an xrnmoni hub", self.update()[1])
+
+
+class UpdateBatTest(unittest.TestCase):
+    def test_one_line_away_from_the_folder_it_replaces(self):
+        # cmd reads a .bat on from where it was after each command, and this one is replaced meanwhile
+        lines = [line.strip() for _, line in code_lines(os.path.join(WINDOWS, "update.bat"))]
+        self.assertEqual(2, len(lines))
+        self.assertTrue(lines[1].startswith('cd /d "%TEMP%" & powershell '))
+        self.assertTrue(lines[1].endswith('-File "%~dp0update.ps1" & pause & exit /b'))
 
 
 class TokenAtRestTest(unittest.TestCase):
