@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 
 from agent_helpers import config
 
@@ -64,6 +65,17 @@ class BridgeCase(unittest.TestCase):
     def page(self, **kw):
         return dict({"url": "https://example.com/", "title": "Example", "ts_start": T,
                      "ts_end": T + 20}, **kw)
+
+
+class SecretHintTest(BridgeCase):
+    def test_the_log_says_where_the_secret_can_be_read(self):
+        # On Windows config.toml holds it sealed: pasted from there it is refused again.
+        for platform, where in (("win32", "install.bat"), ("linux", "bridge_secret in the config")):
+            with self.subTest(platform=platform), unittest.mock.patch.object(agent.sys, "platform", platform), \
+                    unittest.mock.patch.object(agent, "log") as log:
+                self.start()
+                self.assertEqual(403, self.post(self.page(), secret="b" * 32)[0])
+                self.assertIn(where, "".join(str(c.args[0]) for c in log.call_args_list))
 
 
 class OnePortOneAgentTest(BridgeCase):

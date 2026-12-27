@@ -711,7 +711,9 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             return True
         self.server.log_once(("secret", self._origin()),
                              f"[bridge] {self._origin()} sent no or the wrong {SECRET_HEADER};"
-                             " set the extension's secret to bridge_secret from the config")
+                             " set the extension's Secret to " +
+                             ("the one install.bat prints (run it again)" if sys.platform.startswith("win")
+                              else "bridge_secret in the config"))   # sealed there on Windows
         return False
 
     def _cors(self):
