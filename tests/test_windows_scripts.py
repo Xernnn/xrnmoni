@@ -443,6 +443,15 @@ function Start-ScheduledTask($TaskName) { Write-Host "started $TaskName" }
         middle = text[off:text.index("$script:tasksOff = $false   #")]
         self.assertNotRegex(middle, r"\bexit\b")
 
+    def test_install_bat_opened_inside_the_zip_says_to_extract_it(self):
+        # Explorer unpacks only the file double-clicked: PowerShell then said that install.ps1
+        # "does not exist", in red, and the window waited for a key.
+        lines = [line.strip() for _, line in code_lines(os.path.join(WINDOWS, "install.bat"))]
+        self.assertTrue(lines[1].startswith('if not exist "%~dp0install.ps1" (echo Extract the zip first'))
+        self.assertTrue(lines[1].endswith("& pause& exit /b 1)"))
+        self.assertEqual(1, lines[1].count(")"))      # a ) in the text would end the block
+        self.assertIn("install.ps1\" %*", lines[2])
+
     def test_folders_are_replaced_file_by_file(self):
         # Remove-Item stopped at the first file in use, with the rest of the program already gone
         text = read("install.ps1")
