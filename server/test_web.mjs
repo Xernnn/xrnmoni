@@ -691,3 +691,21 @@ test("a page opened while the hub is down opens once it answers", () => {
     return { first, after: byClass("error").length, devices: byClass("name").map(text) };`, true);
   assert.deepEqual(out, { first: ["Server unreachable"], after: 0, devices: ["old-pc", "sam-phone"] });
 });
+
+test("a list opened with its +N stays open while the day redraws, until another day", () => {
+  const apps = Array.from({ length: 11 }, (_, i) => [`app${i}`, 600 - i, null]);
+  const out = onPage("#d=2026-11-04", {
+    "api/devices": { ...HUB, devices: [{ device: "laptop", os: "linux", last_seen: 1793999000, statuses: [] }] }, "api/targets": { targets: [] },
+    "api/day": { active: 3600, categories: [], devices: [{ ...device("laptop", 3600), apps, sites: apps }] },
+  }, `const rows = () => [byClass("row").length, byClass("more").map(text)];
+    const first = rows();
+    byClass("more")[0].listeners.click(); // the apps'
+    const open = rows();
+    await blip();
+    const redrawn = rows();
+    location.hash = "#d=2026-11-03";
+    listening.hashchange();
+    await settle();
+    return { first, open, redrawn, next: rows() };`);
+  assert.deepEqual(out, { first: [16, ["+3", "+3"]], open: [19, ["+3"]], redrawn: [19, ["+3"]], next: [16, ["+3", "+3"]] });
+});

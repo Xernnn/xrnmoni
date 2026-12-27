@@ -37,6 +37,7 @@ let refreshTimer = 0;
 let $header = null;
 let $main = null;
 let $sheet = null;
+const opened = new Set(); // the lists opened with their +N, until another view is
 let failed = false; // the view on screen is only an error
 let downSince = 0; // when the hub stopped answering (this clock, seconds); 0 while it answers
 
@@ -400,6 +401,7 @@ async function render(live = false) {
   const mine = ++renderCount;
   leaveRemoved();
   if (!live || !$main) {
+    opened.clear();
     $main = h("main", { class: "loading" });
     $header = header();
     $app.replaceChildren($header, $banner, $main);
@@ -671,11 +673,16 @@ function list(title, rows, kind, ctx) {
     class: "row", type: "button", title: r[0],
     onclick: () => openDetail(kind, r[0], ctx.device, [ctx.since, ctx.until]),
   }, swatchOf(r), h("span", { class: "n", text: r[0] }), bar(r[1] / max, colourOf(r)), h("span", { class: "d", text: dur(r[1]) })));
-  box.append(...draw(rows.slice(0, SHOWN)));
-  if (rows.length > SHOWN) {
+  const key = `${ctx.device}\n${title}`;
+  const shown = opened.has(key) ? rows.length : SHOWN;
+  box.append(...draw(rows.slice(0, shown)));
+  if (rows.length > shown) {
     const more = h("button", {
       class: "more", type: "button", text: `+${rows.length - SHOWN}`,
-      onclick: () => more.replaceWith(...draw(rows.slice(SHOWN))),
+      onclick: () => {
+        opened.add(key);
+        more.replaceWith(...draw(rows.slice(SHOWN)));
+      },
     });
     box.append(more);
   }
