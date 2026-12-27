@@ -3,7 +3,8 @@
 # requirements, a config file (copied from the example, with a fresh bridge secret,
 # if there is none yet) and a systemd user unit that runs it with the graphical
 # session. Run it from a checkout or the unpacked xrnmoni-linux bundle, which it then runs from
-# (keep the folder); run it again after pulling or unpacking a newer one to update.
+# (keep the folder); run it again after pulling or unpacking a newer one to update. The browser
+# extension is copied to ~/.local/share/xrnmoni/extension, which stays where it is: load that one.
 #
 #   linux/install.sh [--hub URL] [--token TOKEN] [--device NAME]
 #
@@ -135,6 +136,16 @@ template=${template//@AGENT@/"$(esc "$repo/agent/agent.py")"}
 template=${template//@CONFIG@/"$(esc "$config")"}
 mkdir -p "$unit_dir"
 printf '%s\n' "$template" > "$unit_dir/$unit"
+
+# The browser goes on loading the extension from the folder it was given, so that has to be one that
+# outlives this bundle. In place before the agent starts, which tells an older one of it.
+extension=${XDG_DATA_HOME:-$HOME/.local/share}/xrnmoni/extension
+mkdir -p "$(dirname "$extension")"
+rm -rf "$extension.new"
+cp -r "$repo/extension" "$extension.new"
+rm -rf "$extension"
+mv "$extension.new" "$extension"
+echo "Browser extension: $extension"
 
 systemctl --user daemon-reload
 systemctl --user enable "$unit"
