@@ -7,8 +7,8 @@
 Self-hosted activity monitor for **machines you own**. Each machine runs a small
 agent that records which app is in the foreground (and for how long), idle time,
 boot/shutdown, and — via a browser extension — which web pages are open in real
-time. Everything streams to one central server with a web dashboard you open
-from anywhere on your network.
+time. An Android phone's app records its app use the same way. Everything streams to one
+central server with a web dashboard you open from anywhere on your network.
 
 > **Scope / consent.** This is built for monitoring your own devices, or devices
 > whose users know and consent (the parental-controls model). Don't deploy it
@@ -20,6 +20,8 @@ Windows PC ─┐                         ┌─ you (one browser tab)
             ├─ agent + extension ──┐  │
 Linux laptop┘                      ▼  ▼
                             hub: server (Python + SQLite) + dashboard
+                                   ▲
+Android phone ─ the app ───────────┘
 ```
 
 ![The dashboard's Day view: a Linux laptop and a Windows PC, each with its sittings, its day's timeline, the day's targets, top apps, sites and categories](docs/screenshots/day.png)
@@ -522,7 +524,8 @@ release with the Windows package, the Linux bundle and the extension's `.zip` an
 The signed APK is added to it by hand before it is published.
 
 `tests/test_extension_chromium.py` runs only with Playwright installed. CI
-(`.github/workflows/ci.yml`) runs all three on Ubuntu and Windows, and installs the
+(`.github/workflows/ci.yml`) runs the Python and Node tests on Ubuntu and Windows and the
+phone's on Ubuntu, and installs the
 Windows agent end to end on a real Windows runner: every PowerShell script parses under
 Windows PowerShell 5.1; the per-user install and its logon task; the agent's events and
 browser-bridge posts reaching a hub behind a front that strips `/xrnmoni`; stop, start and
