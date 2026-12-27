@@ -194,6 +194,20 @@ class UrlTest(BridgeCase):
                          "https://Mail.Example.com/inbox/42?q=secret&token=abc#msg-9")
 
 
+    def test_a_very_long_address_is_shortened_not_refused(self):
+        # Sign-in and shopping pages carry thousands of characters after the ?. Over 8,192 the post
+        # was refused with 400, and that page's time was lost, though the query isn't even kept.
+        long = "https://login.example.com/start?state=" + "x" * 20000
+        for keep in (False, True):
+            with self.subTest(keep_url_query=keep):
+                self.start(keep_url_query=keep)
+                self.assertEqual(self.post(self.page(url=long))[0], 200)
+                self.assertEqual(self.sender.events[0]["url"], "https://login.example.com/start")
+                self.assertEqual(self.post(self.page(url="https://example.com/" + "y" * 20000))[0], 200)
+                self.assertEqual(self.sender.events[1]["url"], "https://example.com/" + "y" * (8192 - 20))
+                self.assertEqual(self.sender.events[1]["domain"], "example.com")
+
+
 class PrivateTabTest(BridgeCase):
     def test_a_private_tab_keeps_its_time_but_not_its_address_or_title(self):
         self.start()

@@ -634,6 +634,7 @@ MAX_BODY = 256 * 1024
 # with unread data is reset on Windows, and the sender may lose the answer.
 DRAIN_LIMIT = 4 * 1024 * 1024
 MAX_ITEMS = 100
+MAX_URL = 8192   # an address longer than this loses its query first, then its end
 MAX_SPAN = 86400.0
 EARLIEST = 946684800.0  # 2000-01-01
 
@@ -662,7 +663,7 @@ def browser_item(it, now, keep_query=False):
     if not EARLIEST <= start <= end <= now + 300 or end - start > MAX_SPAN:
         raise ValueError("ts_start/ts_end out of range")
     url, title = it.get("url"), it.get("title")
-    if url is not None and (not isinstance(url, str) or len(url) > 8192):
+    if url is not None and not isinstance(url, str):
         raise ValueError("url must be a string")
     if title is not None and not isinstance(title, str):
         raise ValueError("title must be a string")
@@ -673,7 +674,7 @@ def browser_item(it, now, keep_query=False):
         url, title = None, PRIVATE
     domain = None
     if url:
-        url = clean_url(url, keep_query)
+        url = clean_url(url, keep_query and len(url) <= MAX_URL)[:MAX_URL]
         domain = (urlsplit(url).hostname or "").lower() or None
     return {"id": it.get("id") if valid_id(it.get("id")) else new_id(), "type": "browser",
             "url": url, "title": (title or "")[:1000], "domain": domain,
