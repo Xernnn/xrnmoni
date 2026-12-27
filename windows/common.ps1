@@ -269,6 +269,33 @@ function Show-XrnToken([string]$Result) {
     }
 }
 
+function Get-XrnNow {
+    [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000   # as the agent writes times
+}
+
+function Wait-XrnPost([double]$Since, [int]$TimeoutSec = 60) {
+    # Wait until the hub has taken a post from the agent started at $Since: 'ok', from what the
+    # agent writes beside its spool (hub-state.json) after each answer. Otherwise 'stopped' (it
+    # runs no longer), or once the time is up the hub's last answer to it ('refused',
+    # 'unreachable') or 'silent' (it runs, and has posted nothing).
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    $last = 'silent'
+    $gone = 0
+    while ((Get-Date) -lt $deadline) {
+        try {
+            $s = [IO.File]::ReadAllText((Join-Path $XrnHome 'hub-state.json')) | ConvertFrom-Json
+            if ($s.at -ge $Since) {
+                if ($s.hub -eq 'ok') { return 'ok' }
+                if ($s.hub) { $last = "$($s.hub)" }
+            }
+        } catch {}   # not there yet, or being replaced
+        if (@(Get-XrnProcesses -Role agent).Count -gt 0) { $gone = 0 } else { $gone++ }
+        if ($gone -ge 5) { return 'stopped' }
+        Start-Sleep -Seconds 1
+    }
+    return $last
+}
+
 function Test-XrnElevated {
     # True when this process was raised with "Run as administrator": an elevated token split
     # off a limited one (TokenElevationTypeFull). In a standard account that runs as the

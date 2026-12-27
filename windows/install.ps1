@@ -13,7 +13,7 @@
 #   3. writes %APPDATA%\xrnmoni\config.toml (the token and the extension's secret sealed with
 #      DPAPI for this account, so Notepad shows neither),
 #   4. registers the task "xrnmoni agent", which starts it at every logon with no window,
-#   5. starts it now.
+#   5. starts it now, and ends once the hub has taken a report from it (or says what is wrong).
 # Run it again to update (from a newer copy of the folder) or to change the settings
 # (-Reconfigure; -BridgeOrigin <origin> adds a browser's extension). Every question can be
 # answered on the command line instead:
@@ -454,9 +454,10 @@ if ($NoStart) {
     exit 0
 }
 Step 'Starting'
+$since = Get-XrnNow
 & (Join-Path $PSScriptRoot 'start.ps1')
-$started = $LASTEXITCODE -eq 0
-$done = $started
+$posted = 'not started'
+if ($LASTEXITCODE -eq 0) { $posted = 'started' }
 if ($checkAfterStart) {
     # the hub on this PC takes a moment to start listening
     $check = Test-XrnToken $url $token $device
@@ -466,12 +467,31 @@ if ($checkAfterStart) {
     }
     Show-XrnToken $check.Result
     if ($check.Device) { $device = $check.Device }
-    if (@('refused', 'locked out', 'wrong address') -contains $check.Result) { $done = $false }
 }
+# A process that appeared isn't an agent that records: it ends here only once the hub has taken
+# a post from it. "Done." used to follow a start that an antivirus ended a second later.
+if ($posted -eq 'started') {
+    Write-Host 'Waiting for the hub to take the first report (up to a minute)...'
+    $posted = Wait-XrnPost $since
+}
+$done = $posted -eq 'ok'
 
-if ($done) { Write-Host "`nDone." -ForegroundColor Green }
-elseif ($started) { Write-Host "`nInstalled, but the hub on this PC refuses its token: see the line above." -ForegroundColor Red }
-else { Write-Host "`nInstalled, but xrnmoni did not start: see the lines above, and the log below." -ForegroundColor Red }
+if ($done) { Write-Host "`nDone. The hub has this PC's first report." -ForegroundColor Green }
+else {
+    $why = switch ($posted) {
+        'stopped'     { 'it started and stopped again. An antivirus may have taken it: allow the folder below, then double-click install.bat again.' }
+        'refused'     { 'the hub refuses its token. Double-click install.bat again.' }
+        'unreachable' { 'this window reaches the hub and the agent does not. An antivirus or firewall may be stopping it: allow the folder below.' }
+        'silent'      { 'it runs, but the hub has nothing from it after a minute.' }
+        default       { 'it did not start.' }
+    }
+    Write-Host "`nInstalled, but not recording yet: $why" -ForegroundColor Red
+    Write-Host "  Folder:  $XrnHome"
+    $logFile = Join-Path $XrnLogs 'agent.log'
+    if (Test-Path -LiteralPath $logFile) {
+        Get-Content -LiteralPath $logFile -Tail 6 -Encoding UTF8 | ForEach-Object { Write-Host "    $_" }
+    }
+}
 Write-Host "  Hub:     $url"
 Write-Host "  Device:  $device"
 Write-Host "  Config:  $XrnConfig"

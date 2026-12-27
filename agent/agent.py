@@ -348,6 +348,7 @@ class Sender(threading.Thread):
                 json.dump({"hub": state, "code": code, "at": now}, f)
             os.replace(tmp, self.state_path)
         except OSError as e:
+            self._state_written = None   # Windows: somebody is reading it. Again at the next answer.
             log(f"[sender] could not write {self.state_path}: {e}")
 
     def put(self, event):
