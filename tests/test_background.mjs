@@ -16,11 +16,11 @@ function listener() {
 // Loads background.js with [tab] in front; returns the posts it makes and a way to move the clock.
 // `session` is what session storage already holds (a service worker woken again); `woken` runs
 // right after the script, before anything it started has settled (the event that woke it). `api` and
-// `agent` are the milliseconds the browser and the agent take to answer.
+// `agent` are the milliseconds the browser and the agent take to answer, on this file's own clock.
 async function load(tab, { session: saved = {}, woken = null, api = 0, agent = 0 } = {}) {
   const posts = [];
-  let clock = Date.parse("2027-01-15T12:00:00Z");
-  const session = typeof saved === "function" ? saved(clock) : { ...saved };
+  let clock = Date.parse("2027-01-15T12:00:00Z") - elapsed;
+  const session = typeof saved === "function" ? saved(clock + elapsed) : { ...saved };
   const local = { bridgePort: 8129, bridgeSecret: "test-secret" };
   const events = {
     onActivated: listener(), onUpdated: listener(), onFocusChanged: listener(),
@@ -50,7 +50,7 @@ async function load(tab, { session: saved = {}, woken = null, api = 0, agent = 0
   const state = { tab, focused: true };
   const context = {
     chrome, crypto, URL, console, AbortSignal,
-    Date: { now: () => clock },
+    Date: { now: () => clock + elapsed },
     fetch: async (url, init) => {
       await after(agent);
       posts.push({ url, headers: init.headers, body: JSON.parse(init.body) });
@@ -66,8 +66,25 @@ async function load(tab, { session: saved = {}, woken = null, api = 0, agent = 0
   };
 }
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const settle = () => sleep(10);
+// The time these tests run on. No timer of the machine's is used: Windows' tick every 15 ms or so, and
+// a page then started after the test had moved the clock on. `pass` lets that many ms go by, `settle`
+// all that is under way end.
+let elapsed = 0;
+const waiting = [];
+const sleep = (ms) => new Promise((resolve) => waiting.push({ at: elapsed + ms, resolve }));
+async function pass(ms) {
+  const end = elapsed + ms;
+  for (;;) {
+    await new Promise(setImmediate);   // everything that needs no time is done
+    const next = waiting.reduce((a, b) => (a && a.at <= b.at ? a : b), null);
+    if (!next || next.at > end) break;
+    waiting.splice(waiting.indexOf(next), 1);
+    elapsed = next.at;
+    next.resolve();
+  }
+  if (end < Infinity) elapsed = end;
+}
+const settle = () => pass(Infinity);
 
 test("a private window's tab is posted as its time and Private, never its address or title", async () => {
   const ext = await load({ url: "https://mail.example.com/inbox/42", title: "Inbox (3) - alex", incognito: true });
@@ -224,30 +241,33 @@ test("a title that comes after its address is the one recorded", async () => {
     [["a", "Video A", 20], ["b", "Video B", 25]]);
 });
 
-for (const [gap, api] of [[0, 1], [3, 1], [75, 20]]) {
-  test(`a page isn't recorded behind a game that takes the front ${gap} ms after it opened`, async () => {
-    // "Play" opens a page and starts the game. The page's event and the focus's shared one variable
-    // while each waited for the browser (here ${api} ms) and the agent, and the page was put back after
-    // the focus had ended it: every half minute of the game was then posted as that page.
-    const ext = await load({ url: "https://play.example.com/games/1", title: "Game", incognito: false }, { api, agent: 5 });
-    await sleep(api * 10);
-    ext.advance(20);
-    ext.state.tab = { url: "https://play.example.com/start", title: "Starting", incognito: false };
-    ext.events.onUpdated.fire(1, { url: ext.state.tab.url }, Object.assign({ active: true }, ext.state.tab));
-    await sleep(gap);
-    ext.state.focused = false;
-    ext.events.onFocusChanged.fire(-1);
-    await sleep(api * 20);
-    for (let n = 0; n < 4; n++) {
-      ext.advance(30);
-      ext.events.onAlarm.fire({ name: "heartbeat" });
-      await sleep(api * 6 + 15);
+test("a page isn't recorded behind a game its Play button started, however the two events fall", async () => {
+  // "Play" opens a page and starts the game. The page's event and the focus's shared one variable
+  // while each waited for the browser (`api` ms) and the agent, and the page was put back after the
+  // focus had ended it: every half minute of the game was then posted as that page.
+  const wrong = [];
+  for (const [api, agent] of [[1, 5], [20, 5], [1, 60], [60, 200]]) {
+    const span = 8 * api + agent + 10;
+    for (let gap = 0; gap <= span; gap += Math.ceil(span / 60)) {
+      const ext = await load({ url: "https://play.example.com/games/1", title: "Game", incognito: false }, { api, agent });
+      ext.advance(20);
+      ext.state.tab = { url: "https://play.example.com/start", title: "Starting", incognito: false };
+      ext.events.onUpdated.fire(1, { url: ext.state.tab.url }, Object.assign({ active: true }, ext.state.tab));
+      await pass(gap);
+      ext.state.focused = false;
+      ext.events.onFocusChanged.fire(-1);
+      for (let n = 0; n < 4; n++) {
+        await pass(30000);
+        ext.events.onAlarm.fire({ name: "heartbeat" });
+      }
+      await settle();
+      const time = (part) => ext.posts.filter((p) => p.body.url.includes(part)).reduce((sum, p) => sum + p.body.duration, 0);
+      // both to within what the browser and the agent took to answer: the page before keeps its 20 s
+      if (time("/start") > 1.5 || Math.abs(time("/games/1") - 20) > 1.5) wrong.push({ api, agent, gap, start: time("/start"), before: time("/games/1") });
     }
-    const time = (part) => ext.posts.filter((p) => p.body.url.includes(part)).reduce((sum, p) => sum + p.body.duration, 0);
-    assert.equal(time("/start"), 0);
-    assert.equal(time("/games/1"), 20);
-  });
-}
+  }
+  assert.deepEqual(wrong, []);
+});
 
 test("a focus change the browser never told of ends the page at the next heartbeat", async () => {
   const ext = await load({ url: "https://news.example.com/today", title: "Today", incognito: false });
