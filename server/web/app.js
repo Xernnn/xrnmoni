@@ -491,7 +491,7 @@ async function dayView() {
   const [since, until] = dayBounds(state.date);
   const [day, targets] = await Promise.all([getJSON(`api/day?since=${since}&until=${until}${deviceParam()}`), loadTargets(), loadDevices()]);
   // A target is for the child's day on every device, so one device's card still needs the others'.
-  const every = targets.length && state.device ? (await getJSON(`api/day?since=${since}&until=${until}&timeline=0`)).devices : day.devices;
+  const every = targets.length && state.device ? await getJSON(`api/day?since=${since}&until=${until}&timeline=0`) : day;
   const shown = day.devices.filter((d) => d.active || d.segments.length || (d.gaps && d.gaps.length));
   const isToday = state.date === today();
   const quiet = isToday ? day.devices.filter((d) => !shown.includes(d)).map((d) => quietCard(d)) : [];
@@ -506,7 +506,7 @@ async function dayView() {
     apps: colours("app", topNames(shown.map((d) => d.apps))),
     cats: colours("cat", topNames(shown.map((d) => d.categories))),
     targets,
-    allCats: merge(every.map((d) => d.categories)),
+    allCats: every.categories,
   };
   const hero = h("section", { class: "hero" },
     h("div", { class: "v", text: dur(day.active) }),
@@ -794,10 +794,10 @@ async function weekView() {
     loadDevices(),
   ]);
   const byCat = state.colour === "cat";
-  // Each day's parts: per device, or per category over every device shown.
+  // Each day's parts: per device, or per category over every device shown (one on two at once counted once).
   const parts = days.days.map((day) => {
     if (!byCat) return Object.entries(day.devices).map(([name, d]) => [name, d.active]);
-    return merge(Object.values(day.devices).map((d) => d.categories)).map(([c, s]) => [c, s]);
+    return day.categories;
   });
   const totals = merge(parts);
   const names = totals.map((r) => r[0]);
@@ -871,7 +871,6 @@ async function weekView() {
     h("div", { class: "v", text: dur(weekTotal) }),
     h("div", { class: "k", text: `${dayLabel(keys[0], { day: "numeric", month: "short" })} – ${dayLabel(keys[6], { day: "numeric", month: "short" })}` }),
     h("div", { class: "per" }, h("span", {}, "Per day ", h("b", { text: dur(weekTotal / Math.max(1, keys.filter((k) => k <= today()).length)) }))));
-  const cats = merge(all.map((d) => d.categories));
   return [
     hero,
     h("section", { class: "card" },
@@ -881,7 +880,7 @@ async function weekView() {
       h("div", { class: "cols" },
         list("Apps", merge(all.map((d) => d.apps)), "app", ctx),
         list("Sites", merge(all.map((d) => d.sites)), "site", ctx)),
-      categoryBlock(cats, ctx)),
+      categoryBlock(week.categories, ctx)),
   ];
 }
 

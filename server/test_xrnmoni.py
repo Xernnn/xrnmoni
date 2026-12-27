@@ -2160,6 +2160,20 @@ class CategoryTest(HubTest):
         with open(path) as f:
             self.assertEqual('{"version": 1, "rules": [{"ki', f.read())
 
+    def test_a_category_on_two_devices_at_once_is_that_time_once(self):
+        # Videos on the laptop from 0 to 60 minutes and on the phone from 30 to 90: an hour and a half
+        # of the child's day. The target's bar, and the week's categories, had two hours.
+        self.call("PUT", "/api/categories", {"rules": [{"kind": "app", "pattern": "vlc.exe", "category": "Video"},
+                                                       {"kind": "site", "pattern": "video.example", "category": "Video"}]}, {"If-Match": "*"})
+        self.post([ev("app", T0, T0 + 3600, app="vlc.exe"), ev("app", T0 + 7200, T0 + 7500, app="code")])
+        self.post([ev("web", T0 + 1800, T0 + 5400, domain="video.example")], token=self.pc_token)
+        day = self.get(f"/api/day?since={T0}&until={T0 + 86400}")
+        self.assertEqual([["Video", 5400.0], ["", 300.0]], day["categories"])
+        self.assertEqual([["Video", 3600.0]], [c for d in day["devices"] for c in d["categories"] if d["device"] == "pc"])
+        self.assertEqual([["Video", 3600.0], ["", 300.0]], self.get(f"/api/day?since={T0}&until={T0 + 86400}&device=laptop")["categories"])
+        days = self.get(f"/api/days?bounds={T0 - 86400},{T0},{T0 + 86400}")["days"]
+        self.assertEqual([[], [["Video", 5400.0], ["", 300.0]]], [d["categories"] for d in days])
+
 
 class TargetTest(HubTest):
     """The daily targets per category the owner agrees with the child: kept as the rules are."""

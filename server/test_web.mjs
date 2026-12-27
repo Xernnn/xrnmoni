@@ -435,7 +435,7 @@ test("the week's figure, its columns and its table count that hour once too", ()
   const both = { laptop: device("laptop", 3600), phone: device("phone", 3600) };
   const out = onPage("#v=week&d=2026-11-04", {
     "api/devices": HUB,
-    "api/day": { active: 3600, devices: Object.values(both) },
+    "api/day": { active: 3600, categories: [["", 3600]], devices: Object.values(both) },
     "api/days": { days: Array.from({ length: 7 }, (_, i) => (i === 2 ? { active: 3600, devices: both } : { active: 0, devices: {} })) },
   }, `const rows = all().filter((el) => el.tag === "tr").map((row) => row.children.map(text));
     return { hero: text(byClass("hero")[0].children[0]), wednesday: rows[3].slice(1), week: rows.at(-1).slice(1),
@@ -653,4 +653,20 @@ test("a device removed since is no longer the one shown, and one that joined can
     await blip();
     return { first, asked, then: picked() };`);
   assert.deepEqual(out, { first: ["#d=2026-11-04", ["All devices", "sam-phone"]], asked: [null], then: ["All devices", "sam-laptop", "sam-phone"] });
+});
+
+test("a target's bar, and a week by category, have an hour on two devices at once as one hour", () => {
+  const video = (name) => ({ ...device(name, 3600), categories: [["Video", 3600]], segments: [[0, 3600, "app", "vlc", "Video"]] });
+  const both = [video("laptop"), video("phone")];
+  const answers = {
+    "api/devices": { ...HUB, devices: ["laptop", "phone"].map((d) => ({ device: d, os: "linux", last_seen: 1793999000, statuses: [] })) },
+    "api/targets": { targets: [{ category: "Video", seconds: 5400, weekend: 5400 }] },
+    "api/day": { active: 3600, categories: [["Video", 3600]], devices: both },
+    "api/days": { days: Array.from({ length: 7 }, (_, i) => (i === 2 ? { active: 3600, categories: [["Video", 3600]], devices: { laptop: both[0], phone: both[1] } } : { active: 0, categories: [], devices: {} })) },
+  };
+  const bars = 'return all().filter((el) => el.className.startsWith("row target")).map((el) => text(el.children.at(-1)));';
+  assert.deepEqual(onPage("#d=2026-11-04", answers, bars), ["1h 0m / 1h 30m", "1h 0m / 1h 30m"]);
+  assert.deepEqual(onPage("#v=week&d=2026-11-04&c=cat", answers, `const rows = all().filter((el) => el.tag === "tr").map((row) => row.children.map(text));
+    return { wednesday: rows[3].slice(1), week: rows.at(-1).slice(1), category: byClass("row cat").map(text) };`),
+  { wednesday: ["1h 0m", "1h 0m"], week: ["1h 0m", "1h 0m"], category: ["Video100%1h 0m"] });
 });
