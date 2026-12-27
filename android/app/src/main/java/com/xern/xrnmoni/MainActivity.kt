@@ -23,6 +23,7 @@ import com.xern.xrnmoni.data.SetupLink
 import com.xern.xrnmoni.data.hubAddress
 import com.xern.xrnmoni.data.isDeviceToken
 import com.xern.xrnmoni.data.setupLink
+import com.xern.xrnmoni.domain.Health
 import com.xern.xrnmoni.ui.Access
 import com.xern.xrnmoni.ui.MoniTheme
 import com.xern.xrnmoni.ui.SetupActions
@@ -33,7 +34,7 @@ import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity(), SetupActions {
     private val app get() = application as MoniApp
-    private var access by mutableStateOf(Access(usage = false, notifications = null, battery = false, autostart = null, autostartOpened = false))
+    private var access by mutableStateOf(Access(usage = false, restricted = false, notifications = null, battery = false, autostart = null, autostartOpened = false))
     private var recording by mutableStateOf(false)
     private var given by mutableStateOf<SetupLink?>(null)
     private val notifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -79,8 +80,11 @@ class MainActivity : ComponentActivity(), SetupActions {
 
     private fun refresh() {
         // The same checks as the status points the hub shows, so the two never disagree.
+        val usage = app.usage.allowed()
+        if (usage) app.prefs.usageOpened = false
         access = Access(
-            usage = app.usage.allowed(),
+            usage = usage,
+            restricted = Health.restricted(Build.VERSION.SDK_INT, app.prefs.usageOpened, usage),
             notifications = Checks.notifications(this),
             battery = Checks.battery(this),
             autostart = OemAutostart.enabled(this),
@@ -102,8 +106,11 @@ class MainActivity : ComponentActivity(), SetupActions {
     }
 
     override fun openUsageAccess() {
+        app.prefs.usageOpened = true
         open(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS), Intent(Settings.ACTION_SETTINGS))
     }
+
+    override fun openAppInfo() = open(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:$packageName".toUri()))
 
     override fun askNotifications() {
         val asked = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -130,7 +137,7 @@ class MainActivity : ComponentActivity(), SetupActions {
     override fun askBattery() {
         // Exempt already but restricted in the background: that is set on the app's own page.
         if (Checks.ignoringOptimizations(this) && Checks.backgroundRestricted(this)) {
-            open(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:$packageName".toUri()))
+            openAppInfo()
             return
         }
         open(

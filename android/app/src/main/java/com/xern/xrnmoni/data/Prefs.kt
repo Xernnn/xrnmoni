@@ -105,6 +105,11 @@ class Prefs internal constructor(private val prefs: SharedPreferences, private v
         get() = prefs.getLong("statusAt", 0)
         set(value) = prefs.edit { putLong("statusAt", value) }
 
+    /** Usage access was opened from the setup screen, and hasn't been allowed since. */
+    var usageOpened: Boolean
+        get() = prefs.getBoolean("usageOpened", false)
+        set(value) = prefs.edit { putBoolean("usageOpened", value) }
+
     var autostartOpened: Boolean
         get() = prefs.getBoolean("autostartOpened", false)
         set(value) = prefs.edit { putBoolean("autostartOpened", value) }

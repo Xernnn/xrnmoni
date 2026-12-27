@@ -48,4 +48,12 @@ class HealthTest {
         assertEquals(parts, Health.decode(Health.encode(parts)))
         assertNull(Health.decode(null))
     }
+
+    @Test fun theWayToARestrictedSettingIsShownOnceUsageAccessWasTriedAndRefused() {
+        assertFalse(Health.restricted(35, opened = false, allowed = false)) // nothing tried yet: Allow comes first
+        assertTrue(Health.restricted(35, opened = true, allowed = false))
+        assertTrue(Health.restricted(36, opened = true, allowed = false))
+        assertFalse(Health.restricted(36, opened = true, allowed = true))
+        assertFalse(Health.restricted(34, opened = true, allowed = false)) // Android 14 doesn't hold Usage access back
+    }
 }

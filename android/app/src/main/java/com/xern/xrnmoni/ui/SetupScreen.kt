@@ -38,17 +38,29 @@ import androidx.compose.ui.unit.dp
 import com.xern.xrnmoni.R
 import com.xern.xrnmoni.data.SetupLink
 import com.xern.xrnmoni.data.Status
+import com.xern.xrnmoni.domain.Health
 import java.text.DateFormat
 import java.util.Date
 
-/** What the phone allows, read again whenever the app comes back to the front. null: not asked on this phone. */
-data class Access(val usage: Boolean, val notifications: Boolean?, val battery: Boolean, val autostart: Boolean?, val autostartOpened: Boolean)
+/**
+ * What the phone allows, read again whenever the app comes back to the front. null: not asked on this phone.
+ * [restricted]: Usage access may be held back until it is let in on the app's own page ([Health.restricted]).
+ */
+data class Access(
+    val usage: Boolean,
+    val restricted: Boolean,
+    val notifications: Boolean?,
+    val battery: Boolean,
+    val autostart: Boolean?,
+    val autostartOpened: Boolean,
+)
 
 /** What the setup screen can do. */
 interface SetupActions {
     /** Saves the hub and a pasted token (blank: keep the saved one); the label to show, or null when saved. */
     fun save(hub: String, token: String): String?
     fun openUsageAccess()
+    fun openAppInfo()
     fun askNotifications()
     fun askBattery()
     fun openAutostart()
@@ -99,6 +111,10 @@ fun SetupScreen(status: Status, access: Access, recording: Boolean, actions: Set
         }
         Panel {
             Step("Usage access", if (access.usage) "Allowed" else "Allow", access.usage, actions::openUsageAccess)
+            if (access.restricted) {
+                HorizontalDivider(color = c.outlineVariant)
+                Step("Restricted setting", "App info", false, actions::openAppInfo)
+            }
             access.notifications?.let {
                 HorizontalDivider(color = c.outlineVariant)
                 Step("Notifications", if (it) "Allowed" else "Allow", it, actions::askNotifications)
