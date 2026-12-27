@@ -122,10 +122,6 @@ class Prefs internal constructor(private val prefs: SharedPreferences, private v
         get() = prefs.getBoolean("usageOpened", false)
         set(value) = prefs.edit { putBoolean("usageOpened", value) }
 
-    var autostartOpened: Boolean
-        get() = prefs.getBoolean("autostartOpened", false)
-        set(value) = prefs.edit { putBoolean("autostartOpened", value) }
-
     /** Saves the hub and, when given, a new token; whatever the hub said of the token before, it is tried. */
     fun save(hub: String, token: String?) {
         prefs.edit {

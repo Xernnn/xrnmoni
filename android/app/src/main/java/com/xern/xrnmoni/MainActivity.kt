@@ -35,7 +35,7 @@ import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity(), SetupActions {
     private val app get() = application as MoniApp
-    private var access by mutableStateOf(Access(usage = false, restricted = false, notifications = null, battery = false, autostart = null, autostartOpened = false))
+    private var access by mutableStateOf(Access(usage = false, restricted = false, notifications = null, battery = false, autostart = null, autostartPage = false))
     private var recording by mutableStateOf(false)
     private var given by mutableStateOf<SetupLink?>(null)
     private var updateFailed by mutableStateOf(false)
@@ -92,7 +92,7 @@ class MainActivity : ComponentActivity(), SetupActions {
             notifications = Checks.notifications(this),
             battery = Checks.battery(this),
             autostart = OemAutostart.enabled(this),
-            autostartOpened = OemAutostart.isKnownOem() && app.prefs.autostartOpened,
+            autostartPage = OemAutostart.isKnownOem(),
         )
         recording = RecorderService.running
     }
@@ -153,10 +153,7 @@ class MainActivity : ComponentActivity(), SetupActions {
         )
     }
 
-    override fun openAutostart() {
-        app.prefs.autostartOpened = true
-        OemAutostart.open(this)
-    }
+    override fun openAutostart() = OemAutostart.open(this)
 
     override fun sendNow() {
         app.prefs.tryToken()

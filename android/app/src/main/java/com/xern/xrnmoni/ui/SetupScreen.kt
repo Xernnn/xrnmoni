@@ -47,6 +47,7 @@ import java.util.Date
 /**
  * What the phone allows, read again whenever the app comes back to the front. null: not asked on this phone.
  * [restricted]: Usage access may be held back until it is let in on the app's own page ([Health.restricted]).
+ * [autostartPage]: the phone's maker has an autostart list of its own.
  */
 data class Access(
     val usage: Boolean,
@@ -54,7 +55,7 @@ data class Access(
     val notifications: Boolean?,
     val battery: Boolean,
     val autostart: Boolean?,
-    val autostartOpened: Boolean,
+    val autostartPage: Boolean,
 )
 
 /** What the setup screen can do. */
@@ -132,10 +133,9 @@ fun SetupScreen(
             }
             HorizontalDivider(color = c.outlineVariant)
             Step("Battery", if (access.battery) "Unrestricted" else "Allow", access.battery, actions::askBattery)
-            if (access.autostart != null || access.autostartOpened) {
+            autostartLabel(access.autostart, access.autostartPage)?.let {
                 HorizontalDivider(color = c.outlineVariant)
-                val on = access.autostart
-                Step("Autostart", when (on) { true -> "On"; false -> "Off"; null -> "Open" }, on == true, actions::openAutostart, always = true)
+                Step("Autostart", it, access.autostart == true, actions::openAutostart, always = true)
             }
         }
         Panel {
@@ -154,6 +154,13 @@ fun SetupScreen(
             if (update == null) Figure("Version", version) else Step("Version", update, false, actions::update, note = version)
         }
     }
+}
+
+/** Autostart as the phone says it is; "Open" where its maker has a list but it can't be read; null: no such thing. */
+fun autostartLabel(on: Boolean?, page: Boolean): String? = when (on) {
+    true -> "On"
+    false -> "Off"
+    null -> if (page) "Open" else null
 }
 
 /** Whether the phone is recorded: On only while nothing keeps it from it ([running]: the service). */

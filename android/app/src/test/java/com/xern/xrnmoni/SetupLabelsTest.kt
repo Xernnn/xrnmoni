@@ -1,6 +1,7 @@
 package com.xern.xrnmoni
 
 import com.xern.xrnmoni.data.Status
+import com.xern.xrnmoni.ui.autostartLabel
 import com.xern.xrnmoni.ui.checkLabel
 import com.xern.xrnmoni.ui.postLabel
 import com.xern.xrnmoni.ui.recordingLabel
@@ -39,6 +40,13 @@ class SetupLabelsTest {
         assertEquals("Token refused", recordingLabel(base.copy(tokenRefused = true), running = true))
         // Without a network it goes on, and what it records waits.
         assertEquals("On", recordingLabel(base.copy(lastPost = 0, lastPostAt = t), running = true))
+    }
+
+    @Test fun autostartIsThereOnEveryPhoneWhoseMakerHasAList() {
+        assertEquals("On", autostartLabel(true, page = true))
+        assertEquals("Off", autostartLabel(false, page = true))
+        assertEquals("Open", autostartLabel(null, page = true)) // Oppo, Vivo, Huawei, OnePlus: only the parent can look
+        assertNull(autostartLabel(null, page = false))
     }
 
     @Test fun theVersionRowOffersOnlyANewerApp() {
