@@ -770,3 +770,20 @@ test("a code that ran out leaves its card, and the device can still connect", ()
     return { first, expired, then: card() };`);
   assert.deepEqual(out, { first: [1, 1], expired: [0, 0, ["sam-tabletCode expired"]], then: [0, 0, ["sam-tabletConnected"]] });
 });
+
+test("a scanned code that met no network is there to try again", () => {
+  // It leaves the address at once, so after Server unreachable it had to be scanned or typed again.
+  const script = `const FakeElement = ${FakeElement};
+    const root = new FakeElement("div");
+    const msg = new FakeElement("div");
+    globalThis.document = { getElementById: () => root, createElement: (tag) => new FakeElement(tag), querySelector: () => msg,
+      documentElement: { dataset: {} }, baseURI: "https://hub.example/xrnmoni/get" };
+    globalThis.localStorage = { getItem: () => null };
+    globalThis.location = { hash: "#ABCD-2345", pathname: "/xrnmoni/get", search: "" };
+    globalThis.history = { replaceState() {} };
+    globalThis.fetch = async () => { throw new TypeError("Failed to fetch"); };
+    await import(${JSON.stringify(pathToFileURL(path.join(here, "web", "get.js")).href)});
+    await new Promise((r) => setTimeout(r, 20));
+    console.log(JSON.stringify([msg.textContent, [...root.walk()].find((el) => el.tag === "input").value]));`;
+  assert.deepEqual(JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8" })), ["Server unreachable", "ABCD-2345"]);
+});

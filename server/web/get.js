@@ -83,9 +83,10 @@ function show(files, token, device) {
   ]));
 }
 
-function askCode(message = "") {
+function askCode(message = "", given = "") {
   const msg = h("div", { class: "msg", text: message });
   const code = h("input", { class: "code", name: "code", type: "text", autocomplete: "off", autocapitalize: "characters", spellcheck: "false", placeholder: "Code", required: true });
+  code.value = given;
   const button = h("button", { class: "primary", type: "submit", text: "Show" });
   const form = h("form", {
     onsubmit: async (e) => {
@@ -148,7 +149,7 @@ async function load(token, msg, device) {
 const given = setupCode(location.hash.slice(1));
 if (given) {
   history.replaceState(null, "", location.pathname + location.search);
-  askCode();
+  askCode("", `${given.slice(0, 4)}-${given.slice(4)}`); // there to try again, should this not reach the hub
   open(given, document.querySelector(".msg"));
 } else {
   load("", null);
