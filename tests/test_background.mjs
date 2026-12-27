@@ -256,3 +256,29 @@ test("a focus change the browser never told of ends the page at the next heartbe
   }
   assert.deepEqual(ext.posts.map((p) => p.body.duration), [30]);
 });
+
+for (const [what, wake] of [
+  ["the heartbeat", (ext) => ext.events.onAlarm.fire({ name: "heartbeat" })],
+  ["the machine turning active", (ext) => ext.events.onStateChanged.fire("active")],
+  ["another tab", (ext) => {
+    ext.state.tab = { url: "https://mail.example.com/", title: "Mail", incognito: false };
+    return ext.events.onActivated.fire({});
+  }],
+  ["the browser losing the front", (ext) => { ext.state.focused = false; return ext.events.onFocusChanged.fire(-1); }],
+]) {
+  test(`a night asleep isn't page time when ${what} comes first after it`, async () => {
+    const ext = await load({ url: "https://news.example.com/today", title: "Today", incognito: false });
+    ext.advance(30);
+    await ext.events.onAlarm.fire({ name: "heartbeat" });
+    await settle();
+    ext.advance(8 * 3600);
+    await wake(ext);
+    await settle();
+    ext.advance(30);
+    await ext.events.onAlarm.fire({ name: "heartbeat" });
+    await settle();
+    const total = ext.posts.reduce((sum, p) => sum + p.body.duration, 0);
+    assert.ok(total <= 90, `${total} s recorded`);
+    assert.ok(ext.posts.every((p) => p.body.ts_end - p.body.ts_start === p.body.duration));
+  });
+}
