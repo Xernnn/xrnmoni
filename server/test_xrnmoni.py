@@ -1239,6 +1239,7 @@ class DownloadsTest(HubTest):
         self.assertEqual([("Windows", "xrnmoni-windows-1.1.0.zip"), ("Linux", "xrnmoni-linux-1.1.0.tar.gz"),
                           ("Android", "xrnmoni-1.1.0.apk"), ("Chrome, Edge", "xrnmoni-extension-1.1.0.zip"),
                           ("Firefox", "xrnmoni-extension-1.1.0.xpi")], [(f["kind"], f["name"]) for f in files])
+        self.assertEqual({"1.1.0"}, {f["version"] for f in files})  # a device compares its own with it
         for f in files:
             data = self.FILES[f["name"]]
             self.assertEqual((len(data), hashlib.sha256(data).hexdigest()), (f["size"], f["sha256"]))

@@ -4,7 +4,7 @@
 // website was open, so text only ever goes in through textContent, never as HTML.
 import { coverageCell } from "./coverage.js";
 import { dayBounds, hourMarks, parseKey, shiftKey, spanKeys, today, weekBounds, weekDays } from "./dates.js";
-import { ONLINE_S, clockJump, nowState, online as heard, problems } from "./live.js";
+import { ONLINE_S, clockJump, nowState, online as heard, problems, update } from "./live.js";
 import { role } from "./people.js";
 import { qr } from "./qr.js";
 import { missingStarter } from "./starter.js";
@@ -1054,6 +1054,7 @@ async function devicesView() {
     if (e instanceof Unauthorized) throw e;
     return [];
   });
+  const files = await getJSON("api/downloads").then((doc) => doc.files, () => []);
 
   const box = h("div", { class: "tokens" });
   // A button that asks again before it acts: [ask] on the first click, then DELETE [path].
@@ -1082,7 +1083,9 @@ async function devicesView() {
   const row = (t) => {
     const revoke = t.id ? twice("Revoke", "Revoke?", `api/tokens/${encodeURIComponent(t.id)}`, () => el.remove()) : null;
     const info = devices.find((x) => x.device === t.device);
-    const issues = [...(info && info.silent ? [`Not heard from since ${when(info.silent.since)}`] : []), ...problems(info)];
+    const newer = update(info, files);
+    const issues = [...(info && info.silent ? [`Not heard from since ${when(info.silent.since)}`] : []), ...problems(info),
+      ...(newer ? [`Update · ${newer}`] : [])];
     const el = h("div", { class: "token" },
       h("span", { class: "dot" + (info && info.silent ? " warn" : t.last_seen && nowS() - t.last_seen < ONLINE_S ? " on" : "") }),
       h("div", { class: "n" },

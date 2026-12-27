@@ -456,3 +456,13 @@ test("an empty hub shows no null on Rules, and its Day leads to the first device
   assert.equal(onPage("#v=rules", empty, "return all().some((el) => el.children.includes(null));"), false);
   assert.deepEqual(onPage("#v=day", empty, "return byClass('button').map(text);"), ["Add a device"]);
 });
+
+test("a device older than the hub's download for it says so", async () => {
+  const { update } = await import(pathToFileURL(path.join(here, "web", "live.js")).href);
+  const files = [{ kind: "Windows", version: "1.10.0" }, { kind: "Android", version: "0.3.0" }, { kind: "Linux", version: null }];
+  assert.equal(update({ os: "windows", version: "1.9.3" }, files), "1.10.0"); // by number: as text 1.9 comes after 1.10
+  assert.equal(update({ os: "windows", version: "1.10.0" }, files), null);
+  assert.equal(update({ os: "windows", version: "1.10.1" }, files), null);
+  assert.equal(update({ os: "android", version: "0.2.4" }, files), "0.3.0");
+  for (const info of [undefined, { os: "linux", version: "1.0.0" }, { os: "windows", version: null }]) assert.equal(update(info, files), null);
+});
