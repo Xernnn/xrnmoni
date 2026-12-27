@@ -220,3 +220,39 @@ test("a title that comes after its address is the one recorded", async () => {
   assert.deepEqual(ext.posts.map((p) => [p.body.url.slice(-1), p.body.title, p.body.duration]),
     [["a", "Video A", 20], ["b", "Video B", 25]]);
 });
+
+for (const [gap, api] of [[0, 1], [3, 1], [75, 20]]) {
+  test(`a page isn't recorded behind a game that takes the front ${gap} ms after it opened`, async () => {
+    // "Play" opens a page and starts the game. The page's event and the focus's shared one variable
+    // while each waited for the browser (here ${api} ms) and the agent, and the page was put back after
+    // the focus had ended it: every half minute of the game was then posted as that page.
+    const ext = await load({ url: "https://play.example.com/games/1", title: "Game", incognito: false }, { api, agent: 5 });
+    await sleep(api * 10);
+    ext.advance(20);
+    ext.state.tab = { url: "https://play.example.com/start", title: "Starting", incognito: false };
+    ext.events.onUpdated.fire(1, { url: ext.state.tab.url }, Object.assign({ active: true }, ext.state.tab));
+    await sleep(gap);
+    ext.state.focused = false;
+    ext.events.onFocusChanged.fire(-1);
+    await sleep(api * 20);
+    for (let n = 0; n < 4; n++) {
+      ext.advance(30);
+      ext.events.onAlarm.fire({ name: "heartbeat" });
+      await sleep(api * 6 + 15);
+    }
+    const time = (part) => ext.posts.filter((p) => p.body.url.includes(part)).reduce((sum, p) => sum + p.body.duration, 0);
+    assert.equal(time("/start"), 0);
+    assert.equal(time("/games/1"), 20);
+  });
+}
+
+test("a focus change the browser never told of ends the page at the next heartbeat", async () => {
+  const ext = await load({ url: "https://news.example.com/today", title: "Today", incognito: false });
+  ext.state.focused = false;
+  for (let n = 0; n < 5; n++) {
+    ext.advance(30);
+    await ext.events.onAlarm.fire({ name: "heartbeat" });
+    await settle();
+  }
+  assert.deepEqual(ext.posts.map((p) => p.body.duration), [30]);
+});
