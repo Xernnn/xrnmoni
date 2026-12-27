@@ -13,6 +13,7 @@ const DEFAULTS = { bridgePort: 8129, bridgeSecret: "" };
 const PRIVATE = "Private";
 const IDLE_SECONDS = 60;      // match the agent's afk_threshold-ish
 const HEARTBEAT_MIN = 0.5;    // 30s: chunk long sessions + keep SW warm
+const POST_MS = 5000;         // an agent that takes the connection and never answers
 
 // In-memory current interval; mirrored to session storage so a service-worker
 // restart loses at most one heartbeat chunk.
@@ -20,6 +21,11 @@ let current = null; // { url, title, domain, private, audible, start }
 // chrome.idle's last word. While the machine is idle a tab that plays sound is still
 // recorded (someone is watching it); a silent one isn't.
 let idleState = "active";
+
+// One event at a time: each handler waits for the agent and the browser while it reads and writes
+// `current`, and two at once put a page back after the other had ended it.
+let turn = Promise.resolve();
+function inTurn(fn) { return (...args) => (turn = turn.then(() => fn(...args)).catch(() => {})); }
 
 // Recover the mirrored state when the service worker starts again. Every handler waits for
 // it: the alarm that woke the worker used to run first, find `current` empty and skip the
@@ -58,6 +64,7 @@ async function post(interval) {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Xrnmoni-Secret": bridgeSecret },
       body: JSON.stringify(interval),
+      signal: AbortSignal.timeout(POST_MS),   // the next event waits for this one
     });
     let hub = null;
     try { hub = (await r.json()).hub || null; } catch {}
@@ -154,28 +161,31 @@ async function heartbeat(changed = false) {
 }
 
 // ---- events ----------------------------------------------------------------
-chrome.tabs.onActivated.addListener(reeval);
+const look = inTurn(reeval);
+chrome.tabs.onActivated.addListener(look);
 chrome.tabs.onUpdated.addListener((id, info, tab) => {
   // a site that changes page without a load sets its title after its address
-  if ((info.url || info.title || info.status === "complete" || info.audible !== undefined) && tab.active) reeval();
+  if ((info.url || info.title || info.status === "complete" || info.audible !== undefined) && tab.active) look();
 });
-chrome.windows.onFocusChanged.addListener(reeval);
+chrome.windows.onFocusChanged.addListener(look);
 chrome.idle.setDetectionInterval(IDLE_SECONDS);
-chrome.idle.onStateChanged.addListener(async (state) => {
+chrome.idle.onStateChanged.addListener(inTurn(async (state) => {
   await ready;
   idleState = state;
-  if (state === "active") reeval();
+  if (state === "active") await reeval();
   else if (state === "idle" && current && current.audible) return;   // watching: keep it
   else await stop(now());   // idle or locked
-});
+}));
 
 // The toolbar button shows the extension is there; a click opens its options.
 chrome.action.onClicked.addListener(() => chrome.runtime.openOptionsPage());
 
-chrome.runtime.onStartup.addListener(reeval);
-chrome.runtime.onInstalled.addListener(reeval);
+chrome.runtime.onStartup.addListener(look);
+chrome.runtime.onInstalled.addListener(look);
 
+// It looks first: a focus change the browser never told of must not leave a page recorded behind a game.
+const beat = inTurn(async () => { await reeval(); await heartbeat(); });
 chrome.alarms.create("heartbeat", { periodInMinutes: HEARTBEAT_MIN });
-chrome.alarms.onAlarm.addListener((a) => { if (a.name === "heartbeat") heartbeat(); });
+chrome.alarms.onAlarm.addListener((a) => { if (a.name === "heartbeat") return beat(); });
 
-ready.then(reeval);
+look();
