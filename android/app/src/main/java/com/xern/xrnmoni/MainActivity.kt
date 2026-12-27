@@ -69,7 +69,8 @@ class MainActivity : ComponentActivity(), SetupActions {
     override fun onResume() {
         super.onResume()
         refresh()
-        if (!RecorderService.running) RecorderService.start(this)
+        // Running or not: its notification is posted again where the permission for it was only just given.
+        RecorderService.start(this)
         app.scope.launch {
             app.recorder.tick()
             runOnUiThread { refresh() }

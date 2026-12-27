@@ -30,7 +30,16 @@ data class Status(
     val lastReadAt: Long,
     val usageAccess: Boolean,
     val lastOkAt: Long = 0,
-)
+) {
+    /** What keeps the phone from being recorded or the hub from hearing of it, null while nothing does. */
+    val trouble: String?
+        get() = when {
+            !hasToken -> "Not set up"
+            !usageAccess -> "No usage access"
+            tokenRefused -> "Token refused"
+            else -> null
+        }
+}
 
 /**
  * The hub's address, the device token (sealed with a key in the Android Keystore, never stored as

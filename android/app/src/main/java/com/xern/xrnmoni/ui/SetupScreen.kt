@@ -112,7 +112,7 @@ fun SetupScreen(status: Status, access: Access, recording: Boolean, actions: Set
             }
         }
         Panel {
-            Figure("Recording", if (recording) "On" else "Off")
+            Figure("Recording", recordingLabel(status, recording), warn = status.trouble != null || !recording)
             HorizontalDivider(color = c.outlineVariant)
             Figure("Last post", postLabel(status), warn = status.tokenRefused || status.lastPost == 0 || status.lastPost >= 400)
             HorizontalDivider(color = c.outlineVariant)
@@ -124,6 +124,9 @@ fun SetupScreen(status: Status, access: Access, recording: Boolean, actions: Set
         }
     }
 }
+
+/** Whether the phone is recorded: On only while nothing keeps it from it ([running]: the service). */
+fun recordingLabel(s: Status, running: Boolean): String = s.trouble ?: if (running) "On" else "Off"
 
 /** The last post as a short label: the time the hub last took one, or what went wrong. */
 fun postLabel(s: Status): String = when {
