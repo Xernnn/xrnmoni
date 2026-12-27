@@ -1,7 +1,10 @@
 package com.xern.xrnmoni
 
 import android.content.SharedPreferences
+import com.xern.xrnmoni.data.Post
 import com.xern.xrnmoni.data.Prefs
+import com.xern.xrnmoni.ui.checkLabel
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -54,5 +57,17 @@ class PrefsTest {
         assertTrue(prefs.tokenRefused)
         prefs.tokenReplaced()
         assertFalse(prefs.tokenRefused)
+    }
+
+    @Test fun theSignInPageOfAWifiIsNotTheHubTakingTheToken() {
+        val prefs = Prefs(Memory()) { 0 }
+        prefs.posted(2_000, Post.Keep(200)) // a 200, but without the hub's own answer in it
+        prefs.publish()
+        assertEquals("Hub not reachable", checkLabel(prefs.status.value, savedAt = 1_000))
+        assertEquals(0, prefs.status.value.lastOkAt)
+        prefs.posted(3_000, Post.Ok(200))
+        prefs.publish()
+        assertEquals("Token accepted", checkLabel(prefs.status.value, savedAt = 1_000))
+        assertEquals(3_000, prefs.status.value.lastOkAt)
     }
 }

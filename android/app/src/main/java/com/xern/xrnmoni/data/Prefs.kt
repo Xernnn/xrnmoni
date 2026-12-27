@@ -106,10 +106,11 @@ class Prefs internal constructor(private val prefs: SharedPreferences, private v
         publish()
     }
 
-    fun posted(at: Long, status: Int) {
+    /** What a post got. A 2xx that isn't the hub's own answer (a Wi-Fi's sign-in page) is the hub not reached. */
+    internal fun posted(at: Long, post: Post) {
         prefs.edit {
-            putLong("lastPostAt", at).putInt("lastPost", status)
-            if (status in 200..299) putLong("lastOkAt", at)
+            putLong("lastPostAt", at).putInt("lastPost", if (post !is Post.Ok && post.status in 200..299) 0 else post.status)
+            if (post is Post.Ok) putLong("lastOkAt", at)
         }
     }
 

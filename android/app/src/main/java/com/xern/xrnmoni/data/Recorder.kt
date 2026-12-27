@@ -96,7 +96,7 @@ class Recorder(
         if (!force && now < nextTry) return HubAnswer.None
         val sender = sender(hub, token)
         val post = sender.post(emptyList())
-        prefs.posted(System.currentTimeMillis(), post.status)
+        prefs.posted(System.currentTimeMillis(), post)
         return when (post) {
             is Post.Ok -> {
                 failures = 0
@@ -168,7 +168,7 @@ class Recorder(
                 }
             }
         } finally {
-            sender.last?.let { prefs.posted(System.currentTimeMillis(), it.status) }
+            sender.last?.let { prefs.posted(System.currentTimeMillis(), it) }
             sender.skewMs?.let { skew ->
                 track.read()?.let { state ->
                     val anchored = Tracker.anchor(state, skew)
