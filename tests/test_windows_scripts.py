@@ -17,6 +17,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -156,7 +157,7 @@ class PerUserInstallTest(unittest.TestCase):
         for param in ("[string]$HubUrl", "[string]$DeviceToken", "[string]$DeviceName"):
             self.assertIn(param, text)
         self.assertNotIn("-AsSecureString", text)
-        self.assertLess(text.index("{ $url = Read-HubUrl $url }"), text.index("$typed = Read-Host $prompt"))
+        self.assertLess(text.index("{ $url = Read-HubUrl $url }"), text.index("$typed = Read-DeviceToken $prompt"))
         name = text.index("Read-Plain 'Name for this PC on the dashboard'")
         self.assertEqual(text.count("Name for this PC on the dashboard"), 1)
         self.assertIn("elseif ($makeToken -and ($ask -or -not $device)) {", text[name - 200:name])
@@ -209,15 +210,10 @@ class TokenCheckTest(unittest.TestCase):
                       "Register-XrnTask $XrnAgentTask"):
             with self.subTest(later=later):
                 self.assertLess(check, text.index(later))
-        branch = text[check:text.index("# --- 1. Python")]
-        self.assertIn("if ($check.Result -eq 'refused') {", branch)
-        self.assertIn("if ($check.Result -eq 'locked out') { Fail", branch)
-        self.assertIn("$nothing = 'Nothing was installed'", branch)
-        self.assertIn("$nothing = 'Nothing was changed: xrnmoni goes on as before'", branch)
         self.assertNotIn("previousConfig", text)
         self.assertNotIn("start.ps1') | Out-Null", text)
 
-    def test_an_address_that_isnt_the_hub_is_asked_again_not_installed(self):
+    def test_an_address_that_isnt_the_hub_is_told_from_one_that_doesnt_answer(self):
         # A 404 or a page that isn't the hub's answer was "hub not reachable", and the install
         # ended in "Done." with a config pointing nowhere.
         common = read("common.ps1")
@@ -226,11 +222,6 @@ class TokenCheckTest(unittest.TestCase):
         self.assertIn("} else {\n            $result = 'wrong address'", body)   # a 2xx not from the hub
         self.assertIn("elseif ($code -ge 300 -and $code -lt 500) { $result = 'wrong address' }", body)
         self.assertIn("'wrong address' {", common[common.index("function Show-XrnToken"):])
-        text = read("install.ps1")
-        loop = text[text.index("    while ($true) {"):text.index("    $nothing = ")]
-        self.assertIn("if ($check.Result -ne 'wrong address') { break }", loop)
-        self.assertIn("if ($HubUrl -or $tries -ge 5) {", loop)
-        self.assertIn("$url = Read-HubUrl $url", loop)
 
     def test_done_only_when_it_runs(self):
         text = read("install.ps1")
@@ -258,6 +249,111 @@ class TokenCheckTest(unittest.TestCase):
         self.assertIn("Test-XrnToken $hub $token", text)
         self.assertIn("$token = Read-XrnConfigSecret 'token'", text)
         self.assertNotIn("/healthz", "".join(line for _, line in code_lines(os.path.join(WINDOWS, "status.ps1"))))
+
+
+PWSH = shutil.which("pwsh")
+
+SETTINGS = r"""
+$ErrorActionPreference = 'Stop'
+$HubUrl, $DeviceToken, $DeviceName, $Reconfigure, $WithHub, $HubPort = $null, $null, $null, $false, $false, 5240
+$XrnConfig = $env:CASE_CONFIG
+$case = $env:CASE | ConvertFrom-Json
+if ($case.HubUrl) { $HubUrl = $case.HubUrl }
+if ($case.DeviceToken) { $DeviceToken = $case.DeviceToken }
+$script:asked = @()
+$script:answers = New-Object System.Collections.Queue (, @($case.answers))
+function Read-Host($Prompt) {
+    $script:asked += "$Prompt"
+    if ($script:answers.Count) { $script:answers.Dequeue() } else { '' }
+}
+function Get-XrnTasks { if ($case.installed) { 'xrnmoni agent' } }
+function Read-XrnConfigValue($Key) { if ($case.installed) { $case.installed.$Key } }
+function Read-XrnConfigSecret($Key) { Read-XrnConfigValue $Key }
+function Show-XrnToken($Result) { Write-Host "said: $Result" }
+function Test-XrnToken($Hub, $Token, $Device) {
+    # the hub at good.example takes one token; web.example is a web page; nothing else answers
+    $result = 'unreachable'
+    if ($Hub -eq 'https://web.example') { $result = 'wrong address' }
+    if ($Hub -eq 'https://good.example/xrnmoni') {
+        $result = 'refused'
+        if ($Token -eq 'xrnmoni_good') { $result = 'accepted' }
+    }
+    [pscustomobject]@{ Result = $result; Device = $(if ($result -eq 'accepted') { 'den-pc' }) }
+}
+"""
+
+
+@unittest.skipUnless(PWSH, "pwsh is not installed")
+class AsksAgainTest(unittest.TestCase):
+    """install.ps1's settings step, run with a made-up hub and typed answers. A double-click can't
+    pass -Reconfigure, so what the hub doesn't take has to be asked for again there and then."""
+
+    HUB, GOOD = "https://good.example/xrnmoni", "xrnmoni_good"
+
+    def settle(self, *answers, installed=None, **given):
+        text = read("install.ps1")
+        step = text[text.index("function Step("):text.index("# --- 1. Python")]
+        step = "\n".join(line for line in step.splitlines() if "Test-XrnElevated" not in line)
+        script = SETTINGS + step + "\nWrite-Host \"left: $url $token $device; asked $($script:asked.Count)\"\n"
+        with tempfile.TemporaryDirectory() as folder:
+            config = os.path.join(folder, "config.toml")
+            if installed:
+                open(config, "w").close()
+            path = os.path.join(folder, "settings.ps1")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(script)
+            env = dict(os.environ, CASE_CONFIG=config, COMPUTERNAME="DESKTOP-1",
+                       CASE=json.dumps(dict(given, answers=answers, installed=installed)))
+            r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", path], env=env,
+                               capture_output=True, text=True, timeout=60)
+        self.assertEqual("", r.stderr)
+        return r.returncode, r.stdout
+
+    def test_a_first_install_that_gets_it_right(self):
+        code, out = self.settle(self.HUB, self.GOOD)
+        self.assertEqual((0, f"left: {self.HUB} {self.GOOD} den-pc; asked 2"), (code, out.strip().splitlines()[-1]))
+
+    def test_an_address_that_does_not_answer_is_asked_for_again(self):
+        # a mistyped name used to be written to config.toml, and "Done." followed
+        code, out = self.settle("https://goood.example/xrnmoni", self.GOOD, "", "https://web.example", self.HUB)
+        self.assertEqual((0, f"left: {self.HUB} {self.GOOD} den-pc; asked 5"), (code, out.strip().splitlines()[-1]))
+        self.assertEqual(2, out.count("said: unreachable"))
+        self.assertEqual(1, out.count("said: wrong address"))
+
+    def test_a_refused_token_is_asked_for_again(self):
+        code, out = self.settle(self.HUB, "xrnmoni_goo", self.GOOD)
+        self.assertEqual((0, f"left: {self.HUB} {self.GOOD} den-pc; asked 3"), (code, out.strip().splitlines()[-1]))
+
+    def test_an_update_whose_token_was_revoked_asks_for_a_new_one(self):
+        # "run install.bat -Reconfigure", it said, which a double-click can't do
+        old = {"server_url": self.HUB, "token": "xrnmoni_old", "device": "den-pc"}
+        code, out = self.settle(self.GOOD, installed=old)
+        self.assertEqual((0, f"left: {self.HUB} {self.GOOD} den-pc; asked 1"), (code, out.strip().splitlines()[-1]))
+
+    def test_an_update_that_is_still_right_asks_nothing(self):
+        old = {"server_url": self.HUB, "token": self.GOOD, "device": "den-pc"}
+        code, out = self.settle(installed=old)
+        self.assertEqual((0, f"left: {self.HUB} {self.GOOD} den-pc; asked 0"), (code, out.strip().splitlines()[-1]))
+
+    def test_the_setup_code_is_told_from_the_token(self):
+        code, out = self.settle(self.HUB, "abcd-2345", self.GOOD)
+        self.assertIn("type it on the Get page", out)
+        self.assertEqual((0, f"left: {self.HUB} {self.GOOD} den-pc; asked 3"), (code, out.strip().splitlines()[-1]))
+
+    def test_it_gives_up_with_nothing_changed_and_never_asks_for_what_was_given(self):
+        code, out = self.settle(self.HUB, "xrnmoni_goo")          # no other token typed
+        self.assertEqual(1, code)
+        self.assertIn("Nothing was installed. Copy the token again", out)
+        code, out = self.settle(HubUrl="https://goood.example", DeviceToken=self.GOOD)
+        self.assertEqual(1, code)
+        self.assertIn("Nothing was installed. https://goood.example does not answer", out)
+        code, out = self.settle(HubUrl=self.HUB, DeviceToken="xrnmoni_goo")
+        self.assertEqual(1, code)
+        self.assertNotIn("left:", out)
+        old = {"server_url": "https://gone.example", "token": self.GOOD, "device": "den-pc"}
+        code, out = self.settle(installed=old)                    # Enter, Enter, ...
+        self.assertEqual(1, code)
+        self.assertIn("Nothing was changed: xrnmoni goes on as before", out)
 
 
 class TokenAtRestTest(unittest.TestCase):

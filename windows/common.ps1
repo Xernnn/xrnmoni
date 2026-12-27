@@ -249,7 +249,7 @@ function Show-XrnToken([string]$Result) {
         'refused'       { Write-Host '  token refused by the hub' -ForegroundColor Red }
         'locked out'    { Write-Host '  the hub refuses this address for 15 minutes after too many wrong tokens' -ForegroundColor Red }
         'wrong address' { Write-Host '  that address answers, but not as an xrnmoni hub: the Get page on the hub shows its address' -ForegroundColor Red }
-        default         { Write-Host '  hub not reachable: check the address and this PC''s internet; the agent keeps what it records until it is' -ForegroundColor Yellow }
+        default         { Write-Host '  no answer from the hub: check the address and this PC''s internet' -ForegroundColor Red }
     }
 }
 
