@@ -20,6 +20,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.xern.xrnmoni.data.Checks
 import com.xern.xrnmoni.data.OemAutostart
 import com.xern.xrnmoni.data.SetupLink
+import com.xern.xrnmoni.data.Updates
 import com.xern.xrnmoni.data.hubAddress
 import com.xern.xrnmoni.data.isDeviceToken
 import com.xern.xrnmoni.data.setupLink
@@ -37,6 +38,7 @@ class MainActivity : ComponentActivity(), SetupActions {
     private var access by mutableStateOf(Access(usage = false, restricted = false, notifications = null, battery = false, autostart = null, autostartOpened = false))
     private var recording by mutableStateOf(false)
     private var given by mutableStateOf<SetupLink?>(null)
+    private var updateFailed by mutableStateOf(false)
     private val notifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         refresh()
         // Refused for good, Android asks no more: its settings are where it is turned on.
@@ -53,7 +55,7 @@ class MainActivity : ComponentActivity(), SetupActions {
         setContent {
             MoniTheme {
                 val status by app.prefs.status.collectAsStateWithLifecycle()
-                SetupScreen(status, access, recording, this, given)
+                SetupScreen(status, access, recording, this, given, updateFailed)
             }
         }
     }
@@ -72,9 +74,11 @@ class MainActivity : ComponentActivity(), SetupActions {
         refresh()
         // Running or not: its notification is posted again where the permission for it was only just given.
         RecorderService.start(this)
+        updateFailed = false
         app.scope.launch {
             app.recorder.tick()
             runOnUiThread { refresh() }
+            app.updates.ask(every = Updates.SCREEN_MS)
         }
     }
 
@@ -101,7 +105,10 @@ class MainActivity : ComponentActivity(), SetupActions {
         app.prefs.save(address, token.ifEmpty { null })
         given = null
         app.recorder.reset()
-        app.scope.launch { app.recorder.check() }
+        app.scope.launch {
+            app.recorder.check()
+            app.updates.ask()
+        }
         return null
     }
 
@@ -155,6 +162,15 @@ class MainActivity : ComponentActivity(), SetupActions {
         app.prefs.tryToken()
         app.recorder.reset()
         app.scope.launch { app.recorder.tick(force = true) }
+    }
+
+    /** The browser downloads it and Android asks to install it, as the first time. The link is made afresh: it works for an hour. */
+    override fun update() {
+        updateFailed = false
+        app.scope.launch {
+            val offer = app.updates.ask()
+            runOnUiThread { if (offer != null) open(Intent(Intent.ACTION_VIEW, offer.link.toUri())) else updateFailed = true }
+        }
     }
 
     private fun open(vararg intents: Intent) {

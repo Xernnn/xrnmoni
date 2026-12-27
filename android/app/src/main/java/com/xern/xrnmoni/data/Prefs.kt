@@ -18,7 +18,8 @@ import kotlinx.coroutines.flow.StateFlow
 
 /**
  * What the setup screen shows. Times in ms, 0 for never; [lastPost] is an HTTP status, 0 unreachable,
- * -1 none yet; [lastOkAt] is when the hub last took a post.
+ * -1 none yet; [lastOkAt] is when the hub last took a post; [offered] is the version of the app the hub
+ * last said it has.
  */
 data class Status(
     val hub: String,
@@ -30,6 +31,7 @@ data class Status(
     val lastReadAt: Long,
     val usageAccess: Boolean,
     val lastOkAt: Long = 0,
+    val offered: String? = null,
 ) {
     /** What keeps the phone from being recorded or the hub from hearing of it, null while nothing does. */
     val trouble: String?
@@ -105,6 +107,16 @@ class Prefs internal constructor(private val prefs: SharedPreferences, private v
         get() = prefs.getLong("statusAt", 0)
         set(value) = prefs.edit { putLong("statusAt", value) }
 
+    /** The version of the app the hub last said it has: null where it has none, or never said. */
+    var offered: String?
+        get() = prefs.getString("offered", null)
+        set(value) = prefs.edit { putString("offered", value) }
+
+    /** When the hub was last asked for it (ms), whether or not it answered. */
+    var offerAt: Long
+        get() = prefs.getLong("offerAt", 0)
+        set(value) = prefs.edit { putLong("offerAt", value) }
+
     /** Usage access was opened from the setup screen, and hasn't been allowed since. */
     var usageOpened: Boolean
         get() = prefs.getBoolean("usageOpened", false)
@@ -151,6 +163,7 @@ class Prefs internal constructor(private val prefs: SharedPreferences, private v
         lastReadAt = prefs.getLong("lastReadAt", 0),
         usageAccess = usageAccess,
         lastOkAt = prefs.getLong("lastOkAt", 0),
+        offered = offered,
     )
 
     companion object {

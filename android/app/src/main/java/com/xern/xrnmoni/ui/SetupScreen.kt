@@ -35,9 +35,11 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import com.xern.xrnmoni.BuildConfig
 import com.xern.xrnmoni.R
 import com.xern.xrnmoni.data.SetupLink
 import com.xern.xrnmoni.data.Status
+import com.xern.xrnmoni.data.newer
 import com.xern.xrnmoni.domain.Health
 import java.text.DateFormat
 import java.util.Date
@@ -65,11 +67,20 @@ interface SetupActions {
     fun askBattery()
     fun openAutostart()
     fun sendNow()
+    fun update()
 }
 
 /** The one screen: the hub and the token, each step of access, and how recording is going. Labels and figures only. */
 @Composable
-fun SetupScreen(status: Status, access: Access, recording: Boolean, actions: SetupActions, given: SetupLink? = null) {
+fun SetupScreen(
+    status: Status,
+    access: Access,
+    recording: Boolean,
+    actions: SetupActions,
+    given: SetupLink? = null,
+    updateFailed: Boolean = false,
+    version: String = BuildConfig.VERSION_NAME,
+) {
     var hub by remember(status.hub, given) { mutableStateOf(given?.hub ?: status.hub) }
     var token by remember(given) { mutableStateOf(given?.token.orEmpty()) }
     var note by remember(given) { mutableStateOf<String?>(null) }
@@ -138,11 +149,22 @@ fun SetupScreen(status: Status, access: Access, recording: Boolean, actions: Set
             Spacer(Modifier.height(8.dp))
             OutlinedButton(onClick = actions::sendNow, enabled = status.hasToken) { Text("Send now") }
         }
+        Panel {
+            val update = updateLabel(status, version, updateFailed)
+            if (update == null) Figure("Version", version) else Step("Version", update, false, actions::update, note = version)
+        }
     }
 }
 
 /** Whether the phone is recorded: On only while nothing keeps it from it ([running]: the service). */
 fun recordingLabel(s: Status, running: Boolean): String = s.trouble ?: if (running) "On" else "Off"
+
+/** Beside the app's own [version]: "Update" where the hub has a newer one, null where it doesn't. */
+fun updateLabel(s: Status, version: String, failed: Boolean): String? = when {
+    s.tokenRefused || s.offered == null || !newer(s.offered, than = version) -> null
+    failed -> "Hub not reachable"
+    else -> "Update"
+}
 
 /** The last post as a short label: the time the hub last took one, or what went wrong. */
 fun postLabel(s: Status): String = when {
@@ -178,13 +200,14 @@ private fun Panel(content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun Step(label: String, value: String, ok: Boolean, onClick: () -> Unit, always: Boolean = false) {
+private fun Step(label: String, value: String, ok: Boolean, onClick: () -> Unit, always: Boolean = false, note: String? = null) {
     val c = MaterialTheme.colorScheme
     Row(
         Modifier.fillMaxWidth().clickable(enabled = !ok || always, onClick = onClick).padding(vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(label, style = MaterialTheme.typography.bodyLarge, color = c.onSurface, modifier = Modifier.weight(1f))
+        note?.let { Text(it, style = MaterialTheme.typography.labelLarge, color = c.onSurfaceVariant, modifier = Modifier.padding(end = 12.dp)) }
         Text(value, style = MaterialTheme.typography.labelLarge, color = if (ok) c.onSurfaceVariant else c.primary)
     }
 }

@@ -5,6 +5,7 @@ import com.xern.xrnmoni.ui.checkLabel
 import com.xern.xrnmoni.ui.postLabel
 import com.xern.xrnmoni.ui.recordingLabel
 import com.xern.xrnmoni.ui.time
+import com.xern.xrnmoni.ui.updateLabel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -38,6 +39,15 @@ class SetupLabelsTest {
         assertEquals("Token refused", recordingLabel(base.copy(tokenRefused = true), running = true))
         // Without a network it goes on, and what it records waits.
         assertEquals("On", recordingLabel(base.copy(lastPost = 0, lastPostAt = t), running = true))
+    }
+
+    @Test fun theVersionRowOffersOnlyANewerApp() {
+        assertNull(updateLabel(base, "0.9.1", failed = false)) // never asked, or the hub has none
+        assertNull(updateLabel(base.copy(offered = "0.9.1"), "0.9.1", failed = false))
+        assertNull(updateLabel(base.copy(offered = "0.9.0"), "0.9.1", failed = false))
+        assertEquals("Update", updateLabel(base.copy(offered = "0.10.0"), "0.9.1", failed = false))
+        assertEquals("Hub not reachable", updateLabel(base.copy(offered = "0.10.0"), "0.9.1", failed = true))
+        assertNull(updateLabel(base.copy(offered = "0.10.0", tokenRefused = true), "0.9.1", failed = false)) // no link without a token
     }
 
     @Test fun besideSaveTheCheckSaysWhetherTheHubTookTheToken() {
