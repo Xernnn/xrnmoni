@@ -257,6 +257,7 @@ test("the Get page keeps the token on screen, with its own Copy, so it can be pa
   const root = new FakeElement("div");
   const copied = [];
   const token = "xrnmoni_0123abcd_" + "A".repeat(43);
+  globalThis.location = { hash: "" };
   globalThis.document = {
     getElementById: () => root,
     createElement: (tag) => new FakeElement(tag),
@@ -294,6 +295,7 @@ test("a locked-out token says the minutes the hub gives, as the sign-in does", (
     globalThis.document = { getElementById: () => root, createElement: (tag) => new FakeElement(tag),
       documentElement: { dataset: {} }, baseURI: "https://hub.example/xrnmoni/get" };
     globalThis.localStorage = { getItem: () => null };
+    globalThis.location = { hash: "" };
     globalThis.fetch = async (_url, opts) => (opts.headers.Authorization
       ? { ok: false, status: 429, headers: { get: (k) => (k === "Retry-After" ? "130" : null) } }
       : { ok: false, status: 401, headers: { get: () => null } });
@@ -306,6 +308,39 @@ test("a locked-out token says the minutes the hub gives, as the sign-in does", (
     console.log(JSON.stringify([...root.walk()].find((el) => el.className === "msg").textContent));`;
   const out = execFileSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8" });
   assert.equal(JSON.parse(out), "Too many tries · 3 min");
+});
+
+test("the code after the # opens the Get page with the device's name, and leaves the address", () => {
+  // What the dashboard's QR code opens on the phone being set up.
+  const script = `const FakeElement = ${FakeElement};
+    const root = new FakeElement("div");
+    globalThis.document = { getElementById: () => root, createElement: (tag) => new FakeElement(tag), querySelector: () => new FakeElement("div"),
+      documentElement: { dataset: {} }, baseURI: "https://hub.example/xrnmoni/get" };
+    globalThis.localStorage = { getItem: () => null };
+    globalThis.location = { hash: "#abcd-2345", pathname: "/xrnmoni/get", search: "" };
+    const gone = [];
+    globalThis.history = { replaceState: (_s, _t, to) => gone.push(to) };
+    Object.defineProperty(globalThis, "navigator", { value: { userAgent: "Mozilla/5.0 (Linux; Android 15; K) Chrome/143.0.0.0 Mobile" }, configurable: true });
+    const asked = [];
+    const file = (kind) => ({ kind, name: kind, size: 2048, sha256: "ab", href: "downloads/" + kind });
+    globalThis.fetch = async (url, opts) => {
+      asked.push([url, opts.method || "GET", opts.headers.Authorization]);
+      return { ok: true, status: 200, json: async () => (url === "api/setup" ? { device: "sam-phone", token: "xrnmoni_t" }
+        : { files: [file("Windows"), file("Android")] }) };
+    };
+    await import(${JSON.stringify(pathToFileURL(path.join(here, "web", "get.js")).href)});
+    await new Promise((r) => setTimeout(r, 20));
+    const all = [...root.walk()];
+    const text = (cls) => all.filter((el) => el.className === cls).map((el) => el.textContent);
+    console.log(JSON.stringify({ asked, gone, title: all.find((el) => el.tag === "h1").textContent, kinds: text("kind"), buttons: text("button"),
+      folded: [...all.find((el) => el.tag === "details").walk()].filter((el) => el.className === "kind").map((el) => el.textContent) }));`;
+  const out = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8" }));
+  assert.deepEqual(out.asked, [["api/setup", "POST", "Code ABCD2345"], ["api/downloads", "GET", "Bearer xrnmoni_t"]]);
+  assert.deepEqual(out.gone, ["/xrnmoni/get"]);
+  assert.equal(out.title, "sam-phone");
+  assert.deepEqual(out.kinds, ["Android", "Windows"]); // this device's own first
+  assert.deepEqual(out.folded, ["Windows"]);
+  assert.deepEqual(out.buttons, ["Download", "Open in app", "Download"]);
 });
 
 // ---- the dashboard (web/app.js), in the same stand-in, in a node of its own ------------------------
@@ -389,4 +424,27 @@ test("saving the rules says Saved on the page drawn again after it, until the ne
     button("Add").listeners.click();
     return { before, saved, changed: said() };`);
   assert.deepEqual(out, { before: ["", ""], saved: [["", "Saved"], true], changed: ["", ""] });
+});
+
+test("a QR code is the one its text makes, whatever its length", async () => {
+  const { qr } = await import(pathToFileURL(path.join(here, "web", "qr.js")).href);
+  const { createHash } = await import("node:crypto");
+  const sum = (text) => createHash("sha256").update(qr(text).map((r) => r.map(Number).join("")).join("\n")).digest("hex").slice(0, 16);
+  // Each of these was read back by ZXing without one error to correct, in versions 4, 7 and 10.
+  const link = "https://hub.example.net/xrnmoni/get#ABCD-2345";
+  assert.equal(qr(link).length, 33);
+  assert.deepEqual([link, `${link}?${"a".repeat(70)}`, `${link}?${"a".repeat(150)}`].map(sum), ["2cea6845060f12ea", "d7a8e180d6b79593", "32778027f70bcaee"]);
+  assert.equal(qr("a".repeat(214)), null); // more than version 10 holds
+});
+
+test("a setup code is taken however it is typed, and a token isn't one", async () => {
+  const { appLink, kindFor, setupCode } = await import(pathToFileURL(path.join(here, "web", "setup.js")).href);
+  for (const typed of ["ABCD2345", "abcd-2345", " ABCD 2345 "]) assert.equal(setupCode(typed), "ABCD2345");
+  for (const typed of ["", null, "ABCD-234", "ABCD-2341", "ABCO-2345", "UBCD-2345", `xrnmoni_0a1b2c3d_${"x".repeat(43)}`]) assert.equal(setupCode(typed), null);
+  assert.equal(kindFor("Mozilla/5.0 (Linux; Android 15; K) AppleWebKit/537.36 Chrome/143.0.0.0 Mobile"), "Android");
+  assert.equal(kindFor("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/143.0.0.0 Edg/143.0.0.0"), "Windows");
+  assert.equal(kindFor("Mozilla/5.0 (X11; Linux x86_64) Chrome/143.0.0.0"), "Linux");
+  assert.equal(kindFor("Mozilla/5.0 (iPhone; CPU iPhone OS 19_0 like Mac OS X)"), null);
+  assert.equal(appLink("https://hub.example.net/xrnmoni", "xrnmoni_1_a-b"),
+    "intent://setup?hub=https%3A%2F%2Fhub.example.net%2Fxrnmoni&token=xrnmoni_1_a-b#Intent;scheme=xrnmoni;package=com.xern.xrnmoni;end");
 });

@@ -146,6 +146,10 @@ USER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 TOKEN = re.compile(r"xrnmoni_([0-9a-f]{8})_([A-Za-z0-9_-]{43})")
 TOKEN_ID = re.compile(r"[0-9a-f]{8}")
 MAX_TOKENS = 50
+# A setup code: eight of these thirty, none of which reads as another (no 0 O, 1 I L, U).
+CODE_LETTERS = "23456789ABCDEFGHJKMNPQRSTVWXYZ"
+CODE = re.compile(f"[{CODE_LETTERS}]{{8}}")
+CODE_S = 3600  # how long one works: time to set the device up in
 DOWNLOAD_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,120}")
 DOWNLOAD_TYPES = {
     ".apk": "application/vnd.android.package-archive",
@@ -1246,6 +1250,34 @@ class Monitors:
 
 # ---- downloads ----------------------------------------------------------------------------------
 
+class SetupCodes:
+    """A short code to type on the device being set up, in place of its token's 60 characters: the
+    dashboard is open on the owner's device, and there is no way to paste from there to the child's.
+    The Get page trades it for the token (POST /api/setup). It works for CODE_S, as often as it is
+    typed, and is kept with its token in this process's memory only, so a restart ends it and no file
+    ever holds a token. Wrong ones count towards a lockout of their own (Login.bucket)."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.kept = {}  # code -> (token, when it runs out)
+
+    def make(self, token, now=None):
+        now = time.time() if now is None else now
+        with self.lock:
+            self.kept = {c: k for c, k in self.kept.items() if k[1] > now}
+            code = "".join(secrets.choice(CODE_LETTERS) for _ in range(8))
+            self.kept[code] = (token, now + CODE_S)
+        return code
+
+    def token(self, given, now=None):
+        """The token a code stands for, or None. Typed in small letters, with a dash or spaces, it is
+        the same code."""
+        code = re.sub(r"[\s-]", "", given).upper()
+        with self.lock:
+            token, until = self.kept.get(code, (None, 0)) if CODE.fullmatch(code) else (None, 0)
+        return token if until > (time.time() if now is None else now) else None
+
+
 class Downloads:
     """The files in DIR/downloads that the Get page offers: the agents' installers, the extension and
     the phone app, each with its size and SHA-256. A file is fetched by a link this server signed, good
@@ -1664,11 +1696,13 @@ class Login:
 
     @staticmethod
     def bucket(header):
-        """What a login is a guess at: one name's password, or a device token. Each has its own
-        count, so wrong passwords for one name lock out neither another name nor any device: every
-        device at home and both parents there share the one public address the proxy sees."""
+        """What a login is a guess at: one name's password, a device token, or a setup code. Each has
+        its own count, so wrong passwords for one name lock out neither another name nor any device:
+        every device at home and both parents there share the one public address the proxy sees."""
         if (header or "").startswith("Bearer "):
             return "token"
+        if (header or "").startswith("Code "):
+            return "code"
         return "name:" + (basic_login(header)[0] or "")[:64]
 
     def retry_after(self, addr, header):
@@ -1845,6 +1879,7 @@ class App:
         elif legacy_token and len(legacy_token) < 16:
             log("XRNMONI_TOKEN is short; device tokens (token add) are safer")
         self.tokens = Tokens(os.path.join(data, "tokens.json"), legacy_token)
+        self.codes = SetupCodes()
         self.categories = Categories(os.path.join(data, "categories.json"))
         self.targets = Kept(os.path.join(data, "targets.json"), "targets", clean_targets)
         self.kept_lock = threading.Lock()
@@ -2194,6 +2229,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, json.dumps({"ok": True, "user": user}), JSON, {"Set-Cookie": cookie})
         if path == "/api/tokens":
             return self.post_token()
+        if path == "/api/setup":
+            return self.post_setup()
         if path == "/api/viewers":
             return self.post_viewer()
         if path != "/api/events":
@@ -2290,7 +2327,31 @@ class Handler(BaseHTTPRequestHandler):
         except OSError as e:
             log(f"tokens: {e}")
             return self.send(503, "the tokens can't be written")
-        return self.send_json({"id": token[8:16], "device": device.strip(), "token": token})
+        return self.send_json({"id": token[8:16], "device": device.strip(), "token": token,
+                               "code": self.app.codes.make(token), "code_s": CODE_S})
+
+    def post_setup(self):
+        """Trades a setup code (`Authorization: Code ABCD-2345`) for its device's token, on the device
+        being set up. A code whose token was revoked meanwhile opens nothing."""
+        login = self.app.login
+        addr = client_address(self)
+        header = self.headers.get("Authorization") or ""
+        if not header.startswith("Code "):
+            return self.send(401, "a setup code is needed")
+        if not login.reserve_guess(addr, header):
+            return self.send(429, "too many wrong codes; try again later",
+                             headers={"Retry-After": str(login.retry_after(addr, header))})
+        ok, device, token = False, None, None
+        try:
+            token = self.app.codes.token(header[5:])
+            if token:
+                ok, device = self.app.tokens.device_for("Bearer " + token)
+        finally:
+            login.settle_guess(addr, header, ok)
+        if not ok:
+            login.hold_wrong_login()
+            return self.send(401, "wrong or expired code")
+        return self.send_json({"device": device, "token": token})
 
     def get_viewers(self):
         """The people who can sign in: the owner, then the monitors the owner added. For the owner only.
