@@ -36,6 +36,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.xern.xrnmoni.R
+import com.xern.xrnmoni.data.SetupLink
 import com.xern.xrnmoni.data.Status
 import java.text.DateFormat
 import java.util.Date
@@ -56,10 +57,10 @@ interface SetupActions {
 
 /** The one screen: the hub and the token, each step of access, and how recording is going. Labels and figures only. */
 @Composable
-fun SetupScreen(status: Status, access: Access, recording: Boolean, actions: SetupActions) {
-    var hub by remember(status.hub) { mutableStateOf(status.hub) }
-    var token by remember { mutableStateOf("") }
-    var note by remember { mutableStateOf<String?>(null) }
+fun SetupScreen(status: Status, access: Access, recording: Boolean, actions: SetupActions, given: SetupLink? = null) {
+    var hub by remember(status.hub, given) { mutableStateOf(given?.hub ?: status.hub) }
+    var token by remember(given) { mutableStateOf(given?.token.orEmpty()) }
+    var note by remember(given) { mutableStateOf<String?>(null) }
     var savedAt by remember { mutableLongStateOf(0L) }
     val c = MaterialTheme.colorScheme
     Column(
