@@ -267,7 +267,8 @@ posts**), whether the extension's port is open, and the end of the log.
   can't reach the hub (VPN, firewall, the hub is down). Double-click `install.bat`: it
   asks for the address again.
 - *status's **token** line says "token refused", or `agent.log` shows 401 or 403*: the token is wrong or
-  revoked. Make a new one on the dashboard (**Devices**, the same name) and double-click
+  revoked. On the dashboard, **Devices**: **New code** beside this PC (**Add**, if it isn't
+  there any more). Type the code on the Get page for the token, and double-click
   `install.bat`: it asks for the token again.
 - *`agent.log` shows certificate (SSL) errors while the browser opens the hub fine*: an
   antivirus that inspects HTTPS is in the way; turn its HTTPS scanning off for

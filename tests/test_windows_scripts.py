@@ -690,6 +690,32 @@ class BrowserBridgeTest(unittest.TestCase):
         self.assertIn("check.py bridge", ci)
 
 
+with open(os.path.join(ROOT, "server", "xrnmoni.py"), encoding="utf-8") as f:
+    HUB_REFUSES_A_NAME_IN_USE = "is in use" in f.read()   # and has --again for it
+
+
+class HubTokenTest(unittest.TestCase):
+    """-WithHub makes this PC's token on its own hub."""
+
+    @unittest.skipUnless(HUB_REFUSES_A_NAME_IN_USE, "this hub takes any name again")
+    def test_a_reinstall_that_kept_the_hubs_data_gets_a_token(self):
+        # uninstall.ps1 can leave the hub's data with no config: the name is in use there, and the
+        # install stopped at "Could not make a device token".
+        call = re.search(r"Invoke-Native \$XrnVenvPy @\((\$XrnHubScript, 'token', 'add'.*?)\)", read("install.ps1"))[1]
+        with tempfile.TemporaryDirectory() as data:
+            values = {"$XrnHubScript": os.path.join(ROOT, "server", "xrnmoni.py"), "$device": "den-pc", "$XrnHubData": data}
+            args = [values.get(a.strip()) or a.strip().strip("'") for a in call.split(",")]
+            tokens = []
+            for _ in range(2):
+                r = subprocess.run([sys.executable, *args], capture_output=True, text=True, timeout=60)
+                self.assertEqual(0, r.returncode, r.stdout + r.stderr)
+                tokens += [line for line in r.stdout.splitlines() if line.startswith("xrnmoni_")]
+        self.assertEqual(2, len(set(tokens)))
+
+    def test_it_asks_for_a_token_though_the_name_is_in_use(self):
+        self.assertIn("@($XrnHubScript, 'token', 'add', $device, '--again', '--data', $XrnHubData)", read("install.ps1"))
+
+
 class HubOptionsTest(unittest.TestCase):
     """-WithHub runs server/xrnmoni.py with options the scripts and the guide name."""
 
@@ -714,6 +740,8 @@ class HubOptionsTest(unittest.TestCase):
                         for opt in re.findall(r"(?<![\w-])--[a-z][a-z0-9-]*", line):
                             mentioned.setdefault(opt, []).append(f"{os.path.basename(path)}:{n}")
         self.assertIn("--data", mentioned)   # the scan sees them
+        if not HUB_REFUSES_A_NAME_IN_USE:
+            mentioned.pop("--again", None)
         known = self.hub_options()
         self.assertEqual({}, {o: where for o, where in mentioned.items() if o not in known})
 

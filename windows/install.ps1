@@ -352,7 +352,7 @@ if ($WithHub) {
 # --- 4. Config -------------------------------------------------------------------------------
 Step 'Config'
 if ($makeToken) {
-    $r = Invoke-Native $XrnVenvPy @($XrnHubScript, 'token', 'add', $device, '--data', $XrnHubData)
+    $r = Invoke-Native $XrnVenvPy @($XrnHubScript, 'token', 'add', $device, '--again', '--data', $XrnHubData)
     if ($r.Code -ne 0) { Fail "Could not make a device token: $($r.Output)" }
     $token = (($r.Output -split "`n") | Where-Object { $_ -match '^xrnmoni_' } | Select-Object -First 1)
     Write-Host "Made a device token for '$device' on this PC's hub."
