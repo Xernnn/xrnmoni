@@ -103,9 +103,9 @@ class Tracker(
         var s = state
         if (begin > s.cursor) {
             // History was skipped (more than the phone keeps): what was open ends where the phone was
-            // last seen, and nothing is known about what came between.
+            // last seen, and nothing is known about what came between. The clock is as it was.
             s = close(s, maxOf(s.alive, s.open?.sent ?: 0), out)
-            s = TrackState(cursor = begin)
+            s = TrackState(cursor = begin, offset = s.offset, boot = s.boot, wall = s.wall, elapsed = s.elapsed, anchored = s.anchored)
         }
         for (u in usage.sortedBy { it.time }) {
             if (u.time < s.cursor || u.time >= end) continue

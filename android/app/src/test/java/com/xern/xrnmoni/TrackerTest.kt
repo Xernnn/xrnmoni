@@ -327,6 +327,18 @@ class TrackerTest {
         assertEquals("com.example.maps", two.state.open?.pkg)
     }
 
+    @Test fun historyTooOldToReadLeavesTheClocksCorrectionStanding() {
+        // The phone's clock is two hours ahead, and xrnmoni was stopped for over a week.
+        val ahead = 2 * 3_600_000L
+        val before = state(at(9, 59) + ahead).copy(offset = ahead, boot = "count 5", wall = at(9, 59) + ahead, elapsed = 60_000, anchored = "count 5")
+        val later = at(10, 0, day = 28)
+        val usage = listOf(Usage(later + ahead, ACTIVITY_RESUMED, "com.example.maps"), Usage(later + ahead + 30_000, SCREEN_NON_INTERACTIVE, "android"))
+        val step = tracker.run(before, usage, later + ahead, later + ahead + 60_000)
+        assertEquals(listOf(listOf("app", "Maps", secs(later), secs(later + 30_000))), shape(step.events))
+        assertEquals(ahead, step.state.offset)
+        assertEquals("count 5", step.state.anchored)
+    }
+
     @Test fun eventsOutsideTheRunsWindowAreLeftForAnotherRun() {
         val usage = listOf(
             Usage(at(9, 58), ACTIVITY_RESUMED, "com.example.maps"),
