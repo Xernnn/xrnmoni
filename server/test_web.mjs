@@ -346,31 +346,67 @@ test("the code after the # opens the Get page with the device's name, and leaves
 // ---- the dashboard (web/app.js), in the same stand-in, in a node of its own ------------------------
 
 // Opens the dashboard at [hash] with [answers] by path and runs [code]; what that returns. [code] has
-// text(el), byClass(name) and settle(). Each PUT is answered as saved.
+// text(el), byClass(name), button(label) (the last with it), settle() (20 ms), blip() (the hub gone and
+// back) and midnight(); say["PUT api/x"] = [status, body] answers that request so. Each other PUT is
+// answered as saved. The page's own timers run a hundred times as fast.
 function onPage(hash, answers, code) {
   const script = `const FakeElement = ${FakeElement};
     class El extends FakeElement {
-      constructor(tag) { super(tag); this.dataset = {}; this.hidden = false; this.classList = { remove() {}, toggle() {} }; }
-      append(...kids) { super.append(...kids.flat()); }
-      remove() {}
+      constructor(tag) { super(tag); this.dataset = {}; this.hidden = false; this.classList = { add() {}, remove() {}, toggle() {} }; }
+      setAttribute(k, v) { super.setAttribute(k, v); if (k === "disabled") this.disabled = true; }
+      own(kids) { for (const kid of kids) if (kid instanceof El) { kid.remove(); kid.parent = this; } return kids; }
+      append(...kids) { super.append(...this.own(kids.flat())); }
+      prepend(...kids) { this.children.unshift(...this.own(kids)); }
+      replaceChildren(...kids) { for (const kid of this.children) if (kid instanceof El) kid.parent = null; super.replaceChildren(...this.own(kids)); }
+      replaceWith(...kids) { const { parent } = this; const i = parent.children.indexOf(this); this.own(kids); parent.children.splice(i, 1, ...kids); this.parent = null; for (const kid of kids) kid.parent = parent; }
+      remove() { if (this.parent) this.parent.children.splice(this.parent.children.indexOf(this), 1); this.parent = null; }
+      querySelector(sel) { return [...this.walk()].slice(1).find((el) => el.className === sel.slice(1)) || null; }
+      get isConnected() { return this === root || !!this.parent && this.parent.isConnected; }
     }
     const root = new El("div");
     globalThis.document = { getElementById: () => root, createElement: (tag) => new El(tag), createElementNS: (_, tag) => new El(tag),
-      documentElement: { dataset: {} }, querySelectorAll: () => [], addEventListener() {}, hidden: false };
+      documentElement: { dataset: {} }, querySelectorAll: () => [], addEventListener() {}, hidden: false, baseURI: "https://hub.example/xrnmoni/" };
     globalThis.localStorage = { getItem: () => null, setItem() {} };
     globalThis.location = { hash: ${JSON.stringify(hash)} };
-    globalThis.window = { addEventListener() {} };
-    globalThis.setInterval = () => 0;
-    const answers = ${JSON.stringify(answers)};
-    globalThis.fetch = async (url, opts = {}) => {
-      const path = url.split("?")[0];
-      if (path === "api/changes") return new Promise(() => {});
-      return { ok: true, status: 200, headers: { get: () => '"1"' }, text: async () => "", json: async () => answers[path] };
+    const listening = {};
+    globalThis.window = { addEventListener: (type, fn) => (listening[type] = fn) };
+    const every = [];
+    globalThis.setInterval = (fn) => every.push(fn);
+    const later = setTimeout;
+    globalThis.setTimeout = (fn, ms) => later(fn, ms / 100);
+    const RealDate = Date;
+    let ahead = 0;
+    globalThis.Date = class extends RealDate {
+      constructor(...given) { super(...(given.length ? given : [RealDate.now() + ahead])); }
+      static now() { return RealDate.now() + ahead; }
     };
-    const settle = () => new Promise((r) => setTimeout(r, 20));
+    const answers = ${JSON.stringify(answers)};
+    const say = {};
+    let down = false;
+    let back = false;
+    const polls = [];
+    globalThis.fetch = async (url, opts = {}) => {
+      if (down) throw new TypeError("Failed to fetch");
+      const path = url.split("?")[0];
+      if (path === "api/changes" && !back) return new Promise((_, fail) => polls.push(fail));
+      if (path === "api/changes") { back = false; return { ok: true, status: 200, json: async () => ({ seq: 1 }) }; }
+      const [status, body] = say[(opts.method || "GET") + " " + path] || [200, answers[path]];
+      return { ok: status < 400, status, headers: { get: () => '"1"' }, text: async () => (typeof body === "string" ? body : ""), json: async () => body };
+    };
+    const settle = (ms = 20) => new Promise((r) => later(r, ms));
+    const blip = async () => {
+      down = true;
+      for (const fail of polls.splice(0)) fail(new TypeError("Failed to fetch"));
+      await settle(80);
+      down = false;
+      back = true;
+      await settle(160);
+    };
+    const midnight = async () => { ahead += 86400000; every[0](); await settle(); };
     const text = (el) => (el.textContent || "") + el.children.map((kid) => (typeof kid === "string" ? kid : text(kid))).join("");
     const all = () => [...root.walk()];
     const byClass = (name) => all().filter((el) => el.className === name);
+    const button = (label) => all().filter((el) => el.tag === "button" && text(el) === label).at(-1);
     await import(${JSON.stringify(pathToFileURL(path.join(here, "web", "app.js")).href)});
     await settle();
     const out = await (async () => { ${code} })();
@@ -414,7 +450,6 @@ test("saving the rules says Saved on the page drawn again after it, until the ne
     "api/devices": HUB, "api/targets": { targets: [] }, "api/day": { active: 0, devices: [] },
     "api/categories": { rules: [{ kind: "app", pattern: "code", category: "School" }] },
   }, `const said = () => byClass("msg").map(text); // the targets' first, then the rules'
-    const button = (label) => all().filter((el) => el.tag === "button" && text(el) === label).at(-1);
     const before = said();
     const old = button("Save");
     button("Add").listeners.click();
@@ -465,4 +500,93 @@ test("a device older than the hub's download for it says so", async () => {
   assert.equal(update({ os: "windows", version: "1.10.1" }, files), null);
   assert.equal(update({ os: "android", version: "0.2.4" }, files), "0.3.0");
   for (const info of [undefined, { os: "linux", version: "1.0.0" }, { os: "windows", version: null }]) assert.equal(update(info, files), null);
+});
+
+const DEVICES = {
+  "api/devices": { devices: ["old-pc", "sam-phone"].map((d) => ({ device: d, os: "android", last_seen: 1793999000, statuses: [] })), now: 1794000000, seq: 1, owner: true },
+  "api/tokens": { tokens: ["old-pc", "sam-phone"].map((d, i) => ({ id: `0000000${i}`, device: d, created: 1, last_seen: 1793999000 })) },
+  "api/coverage": { devices: [] }, "api/downloads": { files: [] },
+};
+
+test("a setup card stays until its page is left: past a dropped network, midnight, another device's card and Remove", () => {
+  // It went with every redraw: a phone's network blip redrew the page seconds later, and its code,
+  // shown only once, was gone.
+  const out = onPage("#v=devices", DEVICES, `const codes = () => byClass("code").map(text);
+    const add = async (device, code) => {
+      say["POST api/tokens"] = [200, { id: code, device, token: "xrnmoni_t", code, code_s: 3600 }];
+      await all().find((el) => el.tag === "form").listeners.submit({ preventDefault() {} });
+    };
+    await add("sam-laptop", "ABCD2345");
+    const shown = codes();
+    await blip();
+    const dropped = codes();
+    await midnight();
+    const nextDay = codes();
+    const remove = button("Remove");
+    remove.listeners.click();
+    await remove.listeners.click();
+    await settle();
+    const removed = codes();
+    await add("sam-tablet", "EFGH6789");
+    return { shown, dropped, nextDay, removed, two: codes(), left: byClass("name").map(text) };`);
+  const one = ["ABCD-2345"];
+  assert.deepEqual(out, { shown: one, dropped: one, nextDay: one, removed: one, two: ["EFGH-6789", "ABCD-2345"],
+    left: ["old-pc", "sam-laptop", "sam-tablet"] });
+});
+
+test("rules and targets not saved yet stay past a dropped network and midnight, and past saving the other", () => {
+  const out = onPage("#v=rules", {
+    "api/devices": HUB, "api/targets": { targets: [{ category: "Games", seconds: 3600, weekend: 7200 }] }, "api/day": { active: 0, devices: [] },
+    "api/categories": { rules: [{ kind: "app", pattern: "code", category: "School" }] },
+  }, `const rows = () => [byClass("rule target").length, byClass("rule").length]; // targets, rules
+    const [targets, rules] = byClass("actions").map((el) => el.children);
+    const buttonOf = (kids, label) => kids.find((el) => text(el) === label);
+    buttonOf(targets, "Add").listeners.click();
+    buttonOf(rules, "Add").listeners.click();
+    const before = rows();
+    await blip();
+    const dropped = rows();
+    await midnight();
+    const nextDay = rows();
+    await buttonOf(rules, "Save").listeners.click();
+    await settle();
+    return { before, dropped, nextDay, saved: rows() };`);
+  assert.deepEqual(out, { before: [2, 2], dropped: [2, 2], nextDay: [2, 2], saved: [2, 1] }); // the empty rule isn't one to save
+});
+
+test("rules changed on another page meanwhile are said to be, and this page's stay until saved anyway", () => {
+  for (const [which, path] of [[0, "api/targets"], [1, "api/categories"]]) {
+    const out = onPage("#v=rules", {
+      "api/devices": HUB, "api/targets": { targets: [{ category: "Games", seconds: 3600, weekend: 7200 }] }, "api/day": { active: 0, devices: [] },
+      "api/categories": { rules: [{ kind: "app", pattern: "code", category: "School" }] },
+    }, `const card = () => byClass("actions")[${which}];
+      const save = () => card().children.find((el) => el.className === "primary");
+      const inputs = () => all().filter((el) => el.tag === "input").length;
+      card().children[0].listeners.click(); // Add
+      const typed = inputs();
+      const last = all().filter((el) => el.tag === "input").at(${which} ? -1 : 2);
+      const matched = [];
+      const real = fetch;
+      globalThis.fetch = (url, opts = {}) => { if (opts.method === "PUT") matched.push(opts.headers["If-Match"]); return real(url, opts); };
+      say["PUT ${path}"] = [412, "changed since"];
+      await save().listeners.click();
+      await settle();
+      const refused = [inputs() === typed, text(card().children.at(-1)), text(save()), save().disabled];
+      delete say["PUT ${path}"];
+      await save().listeners.click();
+      await settle();
+      return { refused, matched, after: [text(card().children.at(-1)), text(save()), save().disabled] };`);
+    assert.deepEqual(out, { refused: [true, "Changed elsewhere", "Save anyway", false], matched: ['"1"', "*"], after: ["Saved", "Save", true] }, path);
+  }
+});
+
+test("a page that couldn't be read is read again once the hub answers", () => {
+  const out = onPage("#v=devices", { ...DEVICES, "api/categories": { rules: [] }, "api/targets": { targets: [] }, "api/day": { active: 0, devices: [] } }, `down = true;
+    location.hash = "#v=rules";
+    listening.hashchange();
+    await settle();
+    const failed = byClass("error").map(text);
+    await blip();
+    return { failed, after: byClass("error").length, rules: all().filter((el) => el.tag === "h3").map(text) };`);
+  assert.deepEqual(out, { failed: ["Server unreachable"], after: 0, rules: ["Targets", "Rules"] });
 });
