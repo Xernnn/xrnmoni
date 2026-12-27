@@ -971,6 +971,28 @@ class FullDiskTest(HubTest):
         self.assertEqual(200, self.call("DELETE", "/api/session", auth=None, headers={**page, "Cookie": cookie})[0])
         self.assertEqual(401, self.call("GET", "/api/devices", auth=None, headers={**page, "Cookie": cookie})[0])
 
+    def test_a_session_key_cut_short_is_made_again(self):
+        # Written straight to its place, it was left empty by a full disk or a power cut on the very
+        # first start, and the hub never started again: "too short to sign with".
+        path = os.path.join(self.data, "session.key")
+        os.remove(path)
+        with unittest.mock.patch.object(srv.os, "fsync", side_effect=OSError(28, "No space left on device")):
+            self.assertRaises(OSError, srv.load_session_key, path)
+        self.assertFalse(os.path.exists(path))
+        with open(path, "wb") as f:
+            f.write(b"short")
+        made = []
+        with unittest.mock.patch.object(srv.time, "sleep"):
+            threads = [threading.Thread(target=lambda: made.append(srv.load_session_key(path))) for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        with open(path, "rb") as f:
+            self.assertEqual({f.read()}, set(made))  # the servers sharing it agree on one
+        self.assertEqual(32, len(made[0]))
+        self.assertEqual(made[0], srv.load_session_key(path))
+
 
 class ViewerTest(HubTest):
     viewers = ("guest",)

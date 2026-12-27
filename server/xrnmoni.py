@@ -1466,21 +1466,21 @@ class Downloads:
 
 def load_session_key(path):
     """Made on first start by whichever server gets there first; any others sharing the users file
-    read it."""
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        pass
-    else:
-        with os.fdopen(fd, "wb") as f:
-            f.write(os.urandom(32))
-    for _ in range(50):  # another server may be writing it this very moment
-        with open(path, "rb") as f:
-            key = f.read()
-        if len(key) >= 32:
-            return key
-        time.sleep(0.1)
-    raise SystemExit(f"{path} is too short to sign with")
+    read it. One cut short (by an older hub, on a full disk) signs nothing and is made again: everyone
+    signs in once more."""
+    with locked(path):
+        for _ in range(50):  # another service, with no such lock, may be writing it this very moment
+            try:
+                with open(path, "rb") as f:
+                    key = f.read()
+            except FileNotFoundError:
+                break
+            if len(key) >= 32:
+                return key
+            time.sleep(0.1)
+        key = os.urandom(32)
+        write_private(path, key)
+        return key
 
 
 def read_names(users_path):
