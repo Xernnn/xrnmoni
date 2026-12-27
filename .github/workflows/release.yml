@@ -26,6 +26,9 @@ jobs:
         with:
           python-version: "3.14"
 
+      - name: The tag is the version in the files
+        run: python scripts/check-tag.py "$GITHUB_REF_NAME"
+
       - name: Tests
         run: |
           pip install -r server/requirements.txt -r agent/requirements.txt

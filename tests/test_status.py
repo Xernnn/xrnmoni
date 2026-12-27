@@ -296,6 +296,26 @@ class VersionTest(unittest.TestCase):
         self.assertEqual(agent.VERSION, manifest["version"])
 
 
+class TagTest(unittest.TestCase):
+    """release.yml asks this before it builds anything."""
+
+    def check(self, tag):
+        script = os.path.join(os.path.dirname(AGENT), "scripts", "check-tag.py")
+        return subprocess.run([sys.executable, script, tag], capture_output=True, text=True)
+
+    def test_only_the_version_in_the_files_is_a_good_tag(self):
+        self.assertEqual(0, self.check("v" + agent.VERSION).returncode)
+        for tag in ("v99.0.0", agent.VERSION, "v" + agent.VERSION + ".1"):
+            r = self.check(tag)
+            self.assertEqual(1, r.returncode, tag)
+            self.assertIn(f"agent/agent.py says {agent.VERSION} and extension/manifest.json says {agent.VERSION}", r.stderr)
+
+    def test_the_release_checks_its_tag_before_it_tests_or_drafts(self):
+        with open(os.path.join(os.path.dirname(AGENT), ".github", "workflows", "release.yml"), encoding="utf-8") as f:
+            steps = f.read()
+        self.assertLess(steps.index('python scripts/check-tag.py "$GITHUB_REF_NAME"'), steps.index("- name: Tests"))
+
+
 FAKE_MAIN = textwrap.dedent("""
     import sys, types
     sys.path.insert(0, sys.argv[1])
