@@ -7,6 +7,7 @@ as in CI. Firefox/Zen aren't run (the manifest test covers what differs for them
     python -m unittest tests/test_extension_chromium.py
 """
 import glob
+import json
 import os
 import re
 import shutil
@@ -83,9 +84,9 @@ class ChromiumExtensionTest(unittest.TestCase):
         self.profile = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.profile, True)
 
-    def launch(self, pw):
-        args = dict(headless=True, args=[f"--disable-extensions-except={EXT}",
-                                         f"--load-extension={EXT}"])
+    def launch(self, pw, folder=EXT):
+        args = dict(headless=True, args=[f"--disable-extensions-except={folder}",
+                                         f"--load-extension={folder}"])
         try:
             return pw.chromium.launch_persistent_context(self.profile, **args)
         except Exception:
@@ -94,6 +95,52 @@ class ChromiumExtensionTest(unittest.TestCase):
                 self.skipTest("no Chromium for Playwright")
             return pw.chromium.launch_persistent_context(self.profile, executable_path=path,
                                                          **args)
+
+    def test_a_newer_copy_in_its_folder_is_loaded_by_itself(self):
+        folder = os.path.join(self.profile, "unpacked")
+        shutil.copytree(EXT, folder)
+        origin = f"chrome-extension://{CHROMIUM_ID}"
+        self.bridge.origins.add(origin)
+        # with Developer mode on, as "Load unpacked" needs: Chrome keeps no unpacked one without it
+        os.makedirs(os.path.join(self.profile, "Default"))
+        with open(os.path.join(self.profile, "Default", "Preferences"), "w", encoding="utf-8") as f:
+            json.dump({"extensions": {"ui": {"developer_mode": True}}}, f)
+        with sync_playwright() as pw:
+            ctx = self.launch(pw, folder)
+            try:
+                worker = ctx.service_workers[0] if ctx.service_workers else \
+                    ctx.wait_for_event("serviceworker", timeout=10000)
+                worker.evaluate("([p, s]) => chrome.storage.local.set({bridgePort: p, bridgeSecret: s})",
+                                [self.bridge.server_address[1], SECRET])
+                # the installer's part: the new files, then the agent started again
+                path = os.path.join(folder, "manifest.json")
+                with open(path, encoding="utf-8") as f:
+                    manifest = json.load(f)
+                manifest["version"] = "99.0.1"
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(manifest, f)
+                self.bridge.extension = "99.0.1"
+                page = ctx.new_page()
+                page.goto(f"http://127.0.0.1:{self.pages.server_address[1]}/first")
+                time.sleep(1.5)
+                page.goto(f"http://127.0.0.1:{self.pages.server_address[1]}/second")
+
+                def version():
+                    for w in ctx.service_workers:
+                        try:
+                            got = w.evaluate("() => chrome.runtime.getManifest().version")
+                        except Exception:   # the old worker, gone meanwhile
+                            continue
+                        if got == "99.0.1":
+                            return w
+                new = wait_for(version)
+                self.assertTrue(new, "it still runs the old version")
+                self.assertEqual(SECRET, new.evaluate("async () => (await chrome.storage.local.get()).bridgeSecret"))
+                time.sleep(1.5)
+                page.goto(f"http://127.0.0.1:{self.pages.server_address[1]}/third")
+                self.assertTrue(wait_for(lambda: [e for e in self.sender.events if (e["url"] or "").endswith("/second")]))
+            finally:
+                ctx.close()
 
     def test_it_posts_page_intervals_with_the_secret(self):
         base = f"http://127.0.0.1:{self.pages.server_address[1]}"
