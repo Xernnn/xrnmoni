@@ -15,8 +15,9 @@ function listener() {
 
 // Loads background.js with [tab] in front; returns the posts it makes and a way to move the clock.
 // `session` is what session storage already holds (a service worker woken again); `woken` runs
-// right after the script, before anything it started has settled (the event that woke it).
-async function load(tab, { session: saved = {}, woken = null } = {}) {
+// right after the script, before anything it started has settled (the event that woke it). `api` and
+// `agent` are the milliseconds the browser and the agent take to answer.
+async function load(tab, { session: saved = {}, woken = null, api = 0, agent = 0 } = {}) {
   const posts = [];
   let clock = Date.parse("2027-01-15T12:00:00Z");
   const session = typeof saved === "function" ? saved(clock) : { ...saved };
@@ -27,26 +28,28 @@ async function load(tab, { session: saved = {}, woken = null } = {}) {
     onClicked: listener(),
   };
   const opened = [];
+  const after = async (ms, answer) => { if (ms) await sleep(ms); return answer; };
   const chrome = {
     tabs: {
       onActivated: events.onActivated, onUpdated: events.onUpdated,
-      query: async () => (state.tab ? [state.tab] : []),
+      query: () => after(api, state.tab ? [state.tab] : []),
     },
-    windows: { onFocusChanged: events.onFocusChanged, getLastFocused: async () => ({ focused: true }) },
+    windows: { onFocusChanged: events.onFocusChanged, getLastFocused: () => after(api, { focused: state.focused }) },
     idle: { setDetectionInterval() {}, onStateChanged: events.onStateChanged },
     runtime: { onStartup: events.onStartup, onInstalled: events.onInstalled, openOptionsPage: () => opened.push("options") },
     action: { onClicked: events.onClicked },
     alarms: { create() {}, onAlarm: events.onAlarm },
     storage: {
-      session: { get: async () => ({ ...session }), set: async (o) => Object.assign(session, o) },
-      local: { get: async (d) => ({ ...d, ...local }), set: async (o) => Object.assign(local, o) },
+      session: { get: () => after(api, { ...session }), set: (o) => after(api, Object.assign(session, o)) },
+      local: { get: (d) => after(api, { ...d, ...local }), set: (o) => after(api, Object.assign(local, o)) },
     },
   };
-  const state = { tab };
+  const state = { tab, focused: true };
   const context = {
-    chrome, crypto, URL, console,
+    chrome, crypto, URL, console, AbortSignal,
     Date: { now: () => clock },
     fetch: async (url, init) => {
+      await after(agent);
       posts.push({ url, headers: init.headers, body: JSON.parse(init.body) });
       return { status: 200, json: async () => ({ ok: true, accepted: 1, hub: state.hub }) };
     },
@@ -60,7 +63,8 @@ async function load(tab, { session: saved = {}, woken = null } = {}) {
   };
 }
 
-const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const settle = () => sleep(10);
 
 test("a private window's tab is posted as its time and Private, never its address or title", async () => {
   const ext = await load({ url: "https://mail.example.com/inbox/42", title: "Inbox (3) - alex", incognito: true });
@@ -197,4 +201,22 @@ test("the toolbar button opens the options", async () => {
   await ext.events.onClicked.fire({});
   assert.deepEqual(ext.opened, ["options"]);
   assert.equal(ext.posts.length, 0);
+});
+
+test("a title that comes after its address is the one recorded", async () => {
+  // A video site changes the address first and the title a moment later, with no page load between:
+  // only the title's own event told of it, and that was let pass, so a video had the last one's name.
+  const ext = await load({ url: "https://www.youtube.com/watch?v=a", title: "Video A", incognito: false });
+  ext.advance(20);
+  ext.state.tab = { url: "https://www.youtube.com/watch?v=b", title: "Video A", incognito: false };
+  await ext.events.onUpdated.fire(1, { url: ext.state.tab.url }, Object.assign({ active: true }, ext.state.tab));
+  await settle();
+  ext.state.tab = Object.assign({}, ext.state.tab, { title: "Video B" });
+  await ext.events.onUpdated.fire(1, { title: "Video B" }, Object.assign({ active: true }, ext.state.tab));
+  await settle();
+  ext.advance(25);
+  await ext.events.onStateChanged.fire("locked");
+  await settle();
+  assert.deepEqual(ext.posts.map((p) => [p.body.url.slice(-1), p.body.title, p.body.duration]),
+    [["a", "Video A", 20], ["b", "Video B", 25]]);
 });
