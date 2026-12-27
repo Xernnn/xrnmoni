@@ -12,7 +12,8 @@ may not strip that prefix. Standard library only, plus `bcrypt` to read the user
                                       {"device", "os", "events": [{id, type, app, title, url,
                                       domain, ts_start, ts_end, duration}]}
                                       200 {"ok", "inserted", "duplicates",
-                                           "rejected": [{"index", "id", "error"}], "device"}
+                                           "rejected": [{"index", "id", "error"}], "device"};
+                                      429 past what a device may send in a day (DAY_EVENTS)
     POST   /api/session               with Basic auth and X-Xrn-Client: sets the sign-in cookie
     DELETE /api/session               signs this browser out, and ends its cookie for good
     DELETE /api/sessions              signs everyone out (the owner only): a new session key, and a
@@ -98,6 +99,11 @@ except ImportError:  # Windows
 
 MAX_BODY = 8 * 1024 * 1024  # an agent back after days offline sends what it kept, up to MAX_EVENTS
 MAX_EVENTS = 10000
+# What one device may send in a day (UTC); the rest is answered 429, which agents keep and send later.
+# An agent sends 1,000 to 3,000 events on most days, about 350 bytes each; a week offline with seven
+# hours a day of a title that changes every 2 s comes to 88,000.
+DAY_EVENTS = 100_000
+DAY_BYTES = 64 * 1024 * 1024
 # One event. Every agent sends its stretches in pieces of at most 60 s; a longer one is made up,
 # and one dated far ahead hid what came after it (a "sleep" to tomorrow, a shutdown, a status "ok").
 MAX_SPAN_S = 3600
@@ -1960,6 +1966,7 @@ class App:
         self.downloads = Downloads(os.path.join(data, "downloads"))
         self.monitors = Monitors(os.path.join(data, "viewers.json"))
         self.changes = Changes()
+        self.quota = Quota()
         self.pages = {}  # web file -> (stamp, ETag, bytes)
 
     def close(self):
@@ -2063,6 +2070,34 @@ class App:
         elif top[0] == "web":
             doc.update(domain=top[4], page=top[2])
         return doc
+
+
+class Quota:
+    """What each device has sent today, in this process's memory, held to DAY_EVENTS and DAY_BYTES."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.day = None
+        self.sent = {}  # device -> [events, bytes]
+
+    def take(self, device, events, size, now):
+        """Counts a post in, and returns 0; or the seconds until the next day if it goes past."""
+        day = int(now // 86400)
+        with self.lock:
+            if day != self.day:
+                self.day, self.sent = day, {}
+            had = self.sent.setdefault(device, [0, 0])
+            if events and (had[0] + events > DAY_EVENTS or had[1] + size > DAY_BYTES):
+                return max(1, math.ceil((day + 1) * 86400 - now))
+            had[0] += events
+            had[1] += size
+        return 0
+
+    def give_back(self, device, events, size):
+        """A post that couldn't be stored, and will come again."""
+        with self.lock:
+            had = self.sent.setdefault(device, [0, 0])
+            had[0], had[1] = max(0, had[0] - events), max(0, had[1] - size)
 
 
 def answered(method):
@@ -2359,6 +2394,10 @@ class Handler(BaseHTTPRequestHandler):
         version = doc.get("version")
         version = version.strip()[:FIELD_MAX["version"]] or None if isinstance(version, str) else None
         now = time.time()
+        sent = bound, len(events), int(self.headers["Content-Length"])  # the old shared token is one device
+        wait = self.app.quota.take(*sent, now)
+        if wait:
+            return self.send(429, "that is all this device can send today", headers={"Retry-After": str(wait)})
         rows, rejected, untimely = [], [], False
         for i, e in enumerate(events):
             try:
@@ -2376,6 +2415,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             inserted = self.app.store.insert(device, os_name, rows, now, version, clock)
         except sqlite3.Error as e:
+            self.app.quota.give_back(*sent)
             log(f"database: {e}")
             return self.send(503, "the database can't be written")
         if bound:

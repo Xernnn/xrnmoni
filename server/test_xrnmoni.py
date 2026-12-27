@@ -338,6 +338,55 @@ class IngestTest(HubTest):
         self.assertIn("connection dropped", log)
 
 
+class QuotaTest(HubTest):
+    """A device's token sits on the device, where it can send anything: 34 MB took 0.7 s, and the
+    hub's disk is a phone's."""
+
+    def many(self, n, at=T0):
+        return [ev("app", at + i, at + i + 1, app="code") for i in range(n)]
+
+    def test_a_device_sends_so_many_events_a_day_and_waits_with_the_rest(self):
+        with unittest.mock.patch.object(srv, "DAY_EVENTS", 100):
+            self.assertEqual(200, self.post(self.many(60))[0])
+            rest = self.many(60, T0 + 1000)
+            status, raw, headers = self.call("POST", "/api/events", {"events": rest}, auth="Bearer " + self.token)
+            self.assertEqual(429, status, raw)
+            self.assertTrue(0 < int(headers["Retry-After"]) <= 86400, headers["Retry-After"])
+            self.assertEqual([(60,)], self.rows("SELECT COUNT(*) FROM events"))
+            # What fits is still taken, an empty post (a token check) too, and another device's.
+            self.assertEqual(200, self.post(rest[:40])[0])
+            self.assertEqual(200, self.post([])[0])
+            self.assertEqual(429, self.post(rest[40:41])[0])
+            self.assertEqual(200, self.post(self.many(60), token=self.pc_token)[0])
+            # The next day it sends the rest: agents keep what a 429 refuses.
+            with unittest.mock.patch.object(srv.time, "time", return_value=time.time() + 86400):
+                self.assertEqual(200, self.post(rest[40:])[0])
+        self.assertEqual([("laptop", 120), ("pc", 60)], self.rows("SELECT device, COUNT(*) FROM events GROUP BY device ORDER BY device"))
+
+    def test_and_so_many_bytes(self):
+        with unittest.mock.patch.object(srv, "DAY_BYTES", 20000):
+            long = [ev("web", T0, T0 + 1, domain="a.example", url="https://a.example/" + "x" * 3000) for _ in range(5)]
+            self.assertEqual([200, 429], [self.post(long)[0], self.post(long[:3])[0]])
+
+    def test_a_post_the_database_couldnt_take_isnt_counted(self):
+        # A full disk is answered 503 and tried again for hours; it would use up the day.
+        with unittest.mock.patch.object(srv, "DAY_EVENTS", 100):
+            events = self.many(60)
+            with unittest.mock.patch.object(self.app.store, "insert", side_effect=srv.sqlite3.OperationalError("disk full")):
+                for _ in range(3):
+                    self.assertEqual(503, self.post(events)[0])
+            self.assertEqual(200, self.post(events)[0])
+
+    def test_a_week_of_backlog_fits_in_a_day(self):
+        # An agent looks every 2 s and sends a stretch each time a title changes, as an emulator's
+        # with its frame rate does: seven hours of that a day, for the week a laptop was away.
+        self.assertGreater(srv.DAY_EVENTS, 7 * 7 * 1800)
+        batch = [{**ev("app", T0 + i, T0 + i + 2, app="emulator.exe", title="Some Game | 59.9 FPS | a longer name than most of them"),
+                  "url": None, "domain": None, "duration": 2.0} for i in range(250)]
+        size = len(json.dumps({"device": "laptop", "os": "windows", "version": "1.2.3", "events": batch}))
+        self.assertGreater(srv.DAY_BYTES, size / 250 * srv.DAY_EVENTS)
+
+
 class LegacyTokenTest(HubTest):
     legacy = "the-old-shared-token-123"
 
