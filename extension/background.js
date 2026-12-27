@@ -26,7 +26,7 @@ let idleState = "active";
 // One event at a time: each handler waits for the agent and the browser while it reads and writes
 // `current`, and two at once put a page back after the other had ended it.
 let turn = Promise.resolve();
-function inTurn(fn) { return (...args) => (turn = turn.then(() => fn(...args)).catch(() => {})); }
+function inTurn(fn) { return (...args) => (turn = turn.then(() => fn(...args)).then(renew).catch(() => {})); }
 
 // Recover the mirrored state when the service worker starts again. Every handler waits for
 // it: the alarm that woke the worker used to run first, find `current` empty and skip the
@@ -68,13 +68,33 @@ async function post(interval) {
       signal: AbortSignal.timeout(POST_MS),   // the next event waits for this one
     });
     let hub = null;
-    try { hub = (await r.json()).hub || null; } catch {}
+    try {
+      const answer = await r.json();
+      hub = answer.hub || null;
+      onDisk = answer.extension;
+    } catch {}
     await note(String(r.status), hub);
   } catch (e) {
     // agent offline — drop it; the agent is the buffering layer, not us
     await note("agent offline");
   }
 }
+
+// The version of these files on disk, as the agent says. An update replaces them in the folder the
+// browser loaded, and the browser goes on with the old ones until its reload arrow is pressed. The
+// extension presses it itself, between two events: once for a version, since one loaded from some
+// other folder stays as old as it was.
+let onDisk = null;
+async function renew() {
+  const there = numbers(onDisk), here = numbers(chrome.runtime.getManifest().version);
+  const at = there.findIndex((n, i) => n !== (here[i] || 0));
+  if (at < 0 || !(there[at] > (here[at] || 0))) return;
+  const { reloadedFor } = await chrome.storage.local.get({ reloadedFor: null });
+  if (reloadedFor === onDisk) return;
+  await chrome.storage.local.set({ reloadedFor: onDisk });
+  chrome.runtime.reload();
+}
+function numbers(version) { return String(version || "").split(".").map(Number); }
 
 function now() { return Date.now() / 1000; }
 

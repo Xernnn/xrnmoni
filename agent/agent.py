@@ -151,6 +151,21 @@ def default_spool_path(platform=sys.platform, env=os.environ, home=os.path.expan
     return os.path.join(base, "xrnmoni", "spool.sqlite")
 
 
+def extension_version(platform=sys.platform, env=os.environ, home=os.path.expanduser("~")):
+    """The version of the extension in the folder the installers keep it in, where the browser
+    loads it from (windows/install.ps1, linux/install.sh), or None when there is none."""
+    if platform.startswith("win"):
+        base = env.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
+    else:
+        base = env.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
+    try:
+        with open(os.path.join(base, "xrnmoni", "extension", "manifest.json"), encoding="utf-8") as f:
+            version = json.load(f).get("version")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return version if isinstance(version, str) else None
+
+
 PROTECTED = "dpapi:"
 
 
@@ -563,8 +578,9 @@ class BrowserBridge(ThreadingHTTPServer):
     sleep interval of the agent is cut out (the tracker passed in knows them).
     """
 
-    def __init__(self, cfg, sender, tracker=None, watch=None):
+    def __init__(self, cfg, sender, tracker=None, watch=None, extension=None):
         self.cfg = cfg
+        self.extension = extension   # the version on disk: an older one in the browser reloads
         self.sender = sender
         self.tracker = tracker
         self.watch = watch   # an ExtensionWatch, told of each accepted post
@@ -757,7 +773,8 @@ class _BridgeHandler(BaseHTTPRequestHandler):
                 self.server.sender.put(piece)
                 n += 1
         body = json.dumps({"ok": True, "accepted": n,
-                           "hub": getattr(self.server.sender, "hub", None)}).encode()
+                           "hub": getattr(self.server.sender, "hub", None),
+                           "extension": self.server.extension}).encode()
         self.send_response(200)
         self._cors()
         self.send_header("Content-Length", str(len(body)))
@@ -1151,7 +1168,7 @@ def start_bridge(cfg, sender, tracker, watch, status, stop):
 
     def bind():
         try:
-            bridge = BrowserBridge(cfg, sender, tracker, watch)
+            bridge = BrowserBridge(cfg, sender, tracker, watch, extension_version())
         except OSError as e:
             return e
         holder.append(bridge)

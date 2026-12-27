@@ -4,6 +4,8 @@ import http.client
 import io
 import json
 import math
+import os
+import tempfile
 import threading
 import time
 import unittest
@@ -61,6 +63,28 @@ class BridgeCase(unittest.TestCase):
     def page(self, **kw):
         return dict({"url": "https://example.com/", "title": "Example", "ts_start": T,
                      "ts_end": T + 20}, **kw)
+
+
+class ExtensionOnDiskTest(BridgeCase):
+    """The answer to a post says which version of the extension lies in the installers' folder: an
+    older one in the browser then loads it (tests/test_background.mjs)."""
+
+    def test_the_answer_says_which_version_is_on_disk(self):
+        self.start()
+        self.assertIsNone(json.loads(self.post(self.page())[1])["extension"])
+        self.bridge.extension = "1.10.0"
+        self.assertEqual("1.10.0", json.loads(self.post(self.page())[1])["extension"])
+
+    def test_it_is_read_from_the_folder_the_installers_use(self):
+        for platform, var in (("win32", "LOCALAPPDATA"), ("linux", "XDG_DATA_HOME")):
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as base:
+                folder = os.path.join(base, "xrnmoni", "extension")
+                self.assertIsNone(agent.extension_version(platform, {var: base}, "/nowhere"))
+                os.makedirs(folder)
+                for text, want in (('{"version": "1.10.0"}', "1.10.0"), ("{", None), ("[]", None), ('{"version": 1}', None)):
+                    with open(os.path.join(folder, "manifest.json"), "w", encoding="utf-8") as f:
+                        f.write(text)
+                    self.assertEqual(want, agent.extension_version(platform, {var: base}, "/nowhere"))
 
 
 class ValidationTest(BridgeCase):

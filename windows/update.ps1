@@ -77,5 +77,5 @@ try {
 }
 if ($code -ne 0) { Fail 'The update is not finished: see the lines above.' }
 Write-Host "`nxrnmoni $there is on this PC." -ForegroundColor Green
-Write-Host 'Now press the reload arrow on xrnmoni in chrome://extensions (Edge: edge://extensions).' -ForegroundColor Cyan
+Write-Host "The browser takes the new extension by itself within a minute of use: chrome://extensions then says $there."
 exit 0

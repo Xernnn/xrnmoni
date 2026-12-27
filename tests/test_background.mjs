@@ -36,7 +36,10 @@ async function load(tab, { session: saved = {}, woken = null, api = 0, agent = 0
     },
     windows: { onFocusChanged: events.onFocusChanged, getLastFocused: () => after(api, { focused: state.focused }) },
     idle: { setDetectionInterval() {}, onStateChanged: events.onStateChanged },
-    runtime: { onStartup: events.onStartup, onInstalled: events.onInstalled, openOptionsPage: () => opened.push("options") },
+    runtime: {
+      onStartup: events.onStartup, onInstalled: events.onInstalled, openOptionsPage: () => opened.push("options"),
+      getManifest: () => ({ version: "1.9.0" }), reload: () => opened.push("reload"),
+    },
     action: { onClicked: events.onClicked },
     alarms: { create() {}, onAlarm: events.onAlarm },
     storage: {
@@ -51,7 +54,7 @@ async function load(tab, { session: saved = {}, woken = null, api = 0, agent = 0
     fetch: async (url, init) => {
       await after(agent);
       posts.push({ url, headers: init.headers, body: JSON.parse(init.body) });
-      return { status: 200, json: async () => ({ ok: true, accepted: 1, hub: state.hub }) };
+      return { status: 200, json: async () => ({ ok: true, accepted: 1, hub: state.hub, extension: state.onDisk }) };
     },
   };
   vm.runInNewContext(SOURCE, context);
@@ -282,3 +285,25 @@ for (const [what, wake] of [
     assert.ok(ext.posts.every((p) => p.body.ts_end - p.body.ts_start === p.body.duration));
   });
 }
+
+test("a newer copy of the extension on disk is loaded, once, after what was open is posted", async () => {
+  // An update replaces the files in the folder the browser loaded, and the browser runs the old ones
+  // until somebody presses the reload arrow, on the child's PC. The agent says what lies there.
+  const ext = await load({ url: "https://news.example.com/today", title: "Today", incognito: false });
+  const beat = async (onDisk) => {
+    ext.state.onDisk = onDisk;
+    ext.advance(30);
+    await ext.events.onAlarm.fire({ name: "heartbeat" });
+    await settle();
+  };
+  for (const same of [undefined, null, "1.9.0", "1.8.9", "nonsense"]) await beat(same);
+  assert.deepEqual(ext.opened, []);
+  await beat("1.10.0");
+  assert.deepEqual(ext.opened, ["reload"]);
+  assert.equal(ext.posts.length, 6);
+  // Loaded from some other folder, it is still the old one: it doesn't reload for ever.
+  await beat("1.10.0");
+  assert.deepEqual(ext.opened, ["reload"]);
+  await beat("1.11.0");
+  assert.deepEqual(ext.opened, ["reload", "reload"]);
+});
