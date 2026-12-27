@@ -226,7 +226,29 @@ class Spool:
         self._lock = threading.Lock()
         if path != ":memory:":
             os.makedirs(os.path.dirname(os.path.abspath(path)), mode=0o700, exist_ok=True)
-        self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        try:
+            self._open()
+        except sqlite3.OperationalError:
+            raise                        # in use, no room, no rights: not the file's fault
+        except sqlite3.DatabaseError as e:
+            self._put_aside(e)
+            self._open()
+
+    def _put_aside(self, why):
+        """A damaged file (a power cut) must not end every start from here on: it is kept beside a
+        new one as .damaged, in place of an earlier one."""
+        self._db.close()
+        for end in ("-wal", "-shm"):
+            if os.path.exists(self.path + end):
+                os.remove(self.path + end)
+        os.replace(self.path, self.path + ".damaged")
+        log(f"[spool] {self.path} is damaged ({why}): kept as {self.path}.damaged, a new one started")
+
+    def _open(self):
+        self._db = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
+        found = self._db.execute("PRAGMA quick_check(1)").fetchone()[0]
+        if found != "ok":
+            raise sqlite3.DatabaseError(found)
         self._db.execute("PRAGMA journal_mode=WAL")
         # WAL with NORMAL: a crash of the agent loses nothing committed; only a power cut can
         # lose the last commits. FULL synced every tick's state to disk, ~43,000 times a day.

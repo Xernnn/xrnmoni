@@ -1,8 +1,12 @@
 """The agent's outbox: events are kept on disk until the server has taken them."""
+import contextlib
+import io
 import os
+import sqlite3
 import tempfile
 import time
 import unittest
+import unittest.mock
 
 from agent_helpers import FakeServer, config
 
@@ -46,6 +50,43 @@ class SpoolTest(unittest.TestCase):
         spool.add([{"type": "boot", "ts_start": now - 40 * 86400}])
         self.assertEqual(spool.trim(now), 0)
         self.assertEqual(spool.trim(now + 31 * 86400), 1)  # 31 days unsent: dropped
+
+    def test_a_damaged_file_is_put_aside_and_a_new_one_started(self):
+        # A power cut left the file damaged: every start ended with "file is not a database" (or
+        # "malformed"), the logon task tried again every 5 minutes, and nothing was recorded.
+        spool = agent.Spool(self.path)
+        spool.add([ev(f"e{i}" + "x" * 500) for i in range(200)])
+        spool.close()
+        with open(self.path, "rb") as f:
+            whole = f.read()
+        pages = bytearray(whole)
+        pages[3 * 4096:5 * 4096] = b"\xa5" * 8192
+        for name, damaged in (("random", os.urandom(20000)), ("zeroed", bytes(len(whole))), ("a page", bytes(pages))):
+            with self.subTest(name):
+                with open(self.path, "wb") as f:
+                    f.write(damaged)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    spool = agent.Spool(self.path)
+                spool.add([ev("after")])
+                self.assertEqual([e["title"] for _, e in spool.peek(10)], ["after"])
+                self.assertIsNone(spool.get_state("last_tick"))
+                spool.close()
+                with open(self.path + ".damaged", "rb") as f:
+                    self.assertEqual(f.read(), damaged)          # kept, for whoever wants to look
+                self.assertIn("damaged", out.getvalue())
+                with contextlib.redirect_stdout(io.StringIO()):
+                    agent.Spool(self.path).close()               # and the next start is an ordinary one
+                self.assertEqual(sorted(n for n in os.listdir(os.path.dirname(self.path))),
+                                 ["spool.sqlite", "spool.sqlite.damaged"])
+
+    def test_a_file_that_is_only_in_use_is_not_put_aside(self):
+        agent.Spool(self.path).close()
+        with unittest.mock.patch.object(agent.sqlite3, "connect",
+                                        side_effect=sqlite3.OperationalError("database is locked")):
+            with self.assertRaises(sqlite3.OperationalError):
+                agent.Spool(self.path)
+        self.assertFalse(os.path.exists(self.path + ".damaged"))
 
     def test_default_path_follows_the_platform(self):
         self.assertEqual(agent.default_spool_path("linux", {"XDG_STATE_HOME": "/s"}, "/h"),
