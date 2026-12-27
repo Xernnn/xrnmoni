@@ -192,6 +192,20 @@ class TrackerTest {
         assertEquals(secs(at(11, 3) - at(10, 0) - 180_000), apps.filter { it.app == "Maps" }.sumOf { it.duration }, 1e-6)
     }
 
+    @Test fun ofTwoWindowsOfAnAppTheOneOpenedLastIsTheOneClosed() {
+        // The browser beside Chat, then a second window of it over both, closed after a minute.
+        val usage = listOf(
+            Usage(at(10, 0), ACTIVITY_RESUMED, "com.example.browser", "Tab"),
+            Usage(at(10, 10), ACTIVITY_RESUMED, "com.example.chat", "Main"),
+            Usage(at(10, 20), ACTIVITY_RESUMED, "com.example.browser", "Tab"),
+            Usage(at(10, 21), ACTIVITY_PAUSED, "com.example.browser", "Tab"),
+            Usage(at(10, 21, 1), ACTIVITY_STOPPED, "com.example.browser", "Tab"),
+            Usage(at(10, 40), SCREEN_NON_INTERACTIVE, "android"),
+        )
+        val apps = tracker.run(state(at(9, 59)), usage, at(9, 59), at(10, 45)).events.filter { it.type == "app" }
+        assertEquals(29 * 60.0, apps.filter { it.app == "Chat" }.sumOf { it.duration }, 1e-6)
+    }
+
     @Test fun afterTheScreenWasOffOnlyWhatResumesIsInFront() {
         // The pause of Maps never reached the history. It ends with the screen off at the latest, and
         // isn't taken for the app in front each time another one pauses.

@@ -261,9 +261,10 @@ class Tracker(
         // With two apps on the screen, the one left is still resumed, and no record says so again.
         UsageType.ACTIVITY_PAUSED -> {
             val act = Act(u.pkg, u.cls)
+            val newest = s.resumed.lastIndexOf(act)
             // One never seen in front (it opened another and was gone) was paused behind the last.
-            val paused = if (act in s.resumed) s.paused + act else listOf(act) + s.paused
-            s.copy(resumed = s.resumed - act, paused = paused.takeLast(ACTS))
+            val paused = if (newest >= 0) s.paused + act else listOf(act) + s.paused
+            s.copy(resumed = s.resumed.filterIndexed { i, _ -> i != newest }, paused = paused.takeLast(ACTS))
         }
         // Android 10 and later stop an activity some time after the next one resumes, and that may be
         // another of the same class (a product opened from a product): a stop is the paused one's. With
