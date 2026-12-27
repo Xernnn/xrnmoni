@@ -52,7 +52,30 @@ $ErrorActionPreference = 'Stop'
 $src = Split-Path $PSScriptRoot -Parent      # the xrnmoni folder this script came from
 
 function Step([string]$Text) { Write-Host "`n== $Text" -ForegroundColor Cyan }
-function Fail([string]$Text) { Write-Host $Text -ForegroundColor Red; exit 1 }
+
+# Once an update has turned the tasks off, whatever ends this script turns them on again and
+# starts what is there: a file held by an antivirus used to leave xrnmoni off for good.
+$script:tasksOff = $false
+function Restore-XrnTasks {
+    if (-not $script:tasksOff) { return }
+    $script:tasksOff = $false
+    foreach ($t in @(Get-XrnTasks)) {
+        try {
+            Enable-ScheduledTask -TaskName $t.TaskName | Out-Null
+            Start-ScheduledTask -TaskName $t.TaskName
+        } catch {
+            Write-Host "The task '$($t.TaskName)' could not be turned on again: $($_.Exception.Message)" -ForegroundColor Red
+        }
+    }
+}
+function Fail([string]$Text) { Write-Host $Text -ForegroundColor Red; Restore-XrnTasks; exit 1 }
+trap {
+    $was = $script:tasksOff
+    Write-Host "`nThe install stopped: $($_.Exception.Message)" -ForegroundColor Red
+    Restore-XrnTasks
+    if ($was -and $hadTasks) { Write-Host 'xrnmoni is on again. Close its other windows and double-click install.bat again.' -ForegroundColor Red }
+    exit 1
+}
 
 # "Run as administrator" in the child's standard account runs this as the administrator who
 # typed the password: everything would go to that account, and the child's would record nothing.
@@ -250,6 +273,7 @@ if ($UseExe) {
 Step 'Program'
 # An update: turn the tasks off (registering them again below turns them on), or their
 # 5-minute repetition could start the agent again while its files are being replaced.
+$script:tasksOff = $true
 foreach ($t in @(Get-XrnTasks)) { Disable-ScheduledTask -TaskName $t.TaskName | Out-Null }
 if (@(Get-XrnProcesses).Count -gt 0) {
     Write-Host 'Stopping the running copy first...'
@@ -262,24 +286,19 @@ if (-not $fromInstalled) {
     $dirs = @('windows')
     if (-not $UseExe) { $dirs += 'agent' }
     if (-not $UseExe -and -not (Test-Path (Join-Path $src 'agent\agent.py'))) { Fail "No agent\agent.py next to $PSScriptRoot." }
-    if (Test-Path $XrnApp) { Remove-Item -Recurse -Force $XrnApp }
     foreach ($d in $dirs) {   # their files only: not windows\build, windows\dist
-        New-Item -ItemType Directory -Force -Path (Join-Path $XrnApp $d) | Out-Null
-        Get-ChildItem -LiteralPath (Join-Path $src $d) -File |
-            Where-Object { $_.Name -ne 'config.toml' -and $_.Name -ne 'token.txt' } |
-            Copy-Item -Destination (Join-Path $XrnApp $d)
+        Copy-XrnFolder (Join-Path $src $d) (Join-Path $XrnApp $d) @('/LEV:1', '/XF', 'config.toml', 'token.txt')
     }
     # The administrator's steps (private-windows.bat and .ps1) go along, so they are on this PC
     # later too, whatever became of the folder this was installed from.
     $adminSrc = Join-Path $src 'windows\admin'
     if (Test-Path -LiteralPath $adminSrc) {
-        Copy-Item -Recurse -Path $adminSrc -Destination (Join-Path $XrnApp 'windows\admin')
+        Copy-XrnFolder $adminSrc (Join-Path $XrnApp 'windows\admin')
     }
     if ($WithHub -and (Test-Path (Join-Path $src 'server'))) {
-        Copy-Item -Recurse -Path (Join-Path $src 'server') -Destination (Join-Path $XrnApp 'server')
-        Get-ChildItem -LiteralPath (Join-Path $XrnApp 'server') -Recurse -Force -Directory -Filter '__pycache__' |
-            Remove-Item -Recurse -Force
+        Copy-XrnFolder (Join-Path $src 'server') (Join-Path $XrnApp 'server') @('/XD', '__pycache__')
     }
+    if ($UseExe -and (Test-Path (Join-Path $XrnApp 'agent'))) { Remove-Item -Recurse -Force (Join-Path $XrnApp 'agent') }
     Write-Host "Copied to $XrnApp"
 }
 # The extension gets a folder of its own that stays put across updates, so the browser
@@ -287,16 +306,14 @@ if (-not $fromInstalled) {
 $extSource = Join-Path $src 'extension'
 if ((Test-Path (Join-Path $extSource 'manifest.json')) -and
     (Resolve-Path $extSource).Path.TrimEnd('\') -ine $XrnExtension.TrimEnd('\')) {
-    if (Test-Path $XrnExtension) { Remove-Item -Recurse -Force $XrnExtension }
-    Copy-Item -Recurse -Path $extSource -Destination $XrnExtension
+    Copy-XrnFolder $extSource $XrnExtension
 }
 if ($WithHub -and -not (Test-Path $XrnHubScript)) { Fail "No server\xrnmoni.py in ${src}, so this copy has no hub." }
 
 if ($UseExe) {
     $exeDir = Split-Path $exeSource -Parent     # the exe and its _internal folder
     if ((Resolve-Path $exeDir).Path.TrimEnd('\') -ine $XrnBin.TrimEnd('\')) {
-        if (Test-Path $XrnBin) { Remove-Item -Recurse -Force $XrnBin }
-        Copy-Item -Recurse -Path $exeDir -Destination $XrnBin
+        Copy-XrnFolder $exeDir $XrnBin
     }
     Write-Host "Installed $XrnExe"
 } elseif (Test-Path $XrnBin) {
@@ -415,11 +432,13 @@ try {
         Register-XrnTask $XrnHubTask $XrnPythonw $hubCmd 'xrnmoni hub: keeps what the agents report.'
         $tasks += $XrnHubTask
     }
+    $script:tasksOff = $false   # registering them turned them on
     if (Test-Path -LiteralPath $XrnStartup) { Remove-Item -LiteralPath $XrnStartup -Force }
     Write-Host "Registered: $($tasks -join ', ') (at logon, no window, as $(Get-XrnUserId), not elevated)."
 } catch {
     # Some managed PCs don't let users make tasks. A Startup-folder shortcut still starts the
     # agent at logon, but nothing restarts it if it stops.
+    Restore-XrnTasks
     Write-Host "Could not register the logon task ($($_.Exception.Message)). Using a Startup-folder shortcut instead." -ForegroundColor Yellow
     $shell = New-Object -ComObject WScript.Shell
     $lnk = $shell.CreateShortcut($XrnStartup)
