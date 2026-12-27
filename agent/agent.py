@@ -1319,18 +1319,24 @@ def stop_reason(platform, signum):
 
 
 class TickState:
-    """The agent's last tick in the spool (every tick, so a kill loses at most that much),
-    and how it stopped. The next start reads it back (recover)."""
+    """The agent's last tick in the spool, and how it stopped. The next start reads it back
+    (recover). Written when what is open changes, else every SAVE_S: a kill loses at most that
+    much, and nothing already sent is sent again."""
 
     KEY = "last_tick"
+    SAVE_S = 10.0
 
     def __init__(self, spool, boot_id, boot_at):
         self.spool, self.boot_id, self.boot_at = spool, boot_id, boot_at
+        self.last = None   # (wall, open part) as last written
 
     def saved(self):
         return self.spool.get_state(self.KEY)
 
     def tick(self, now, elapsed, part, clean=None, awake=None):
+        if clean is None and self.last and part == self.last[1] and 0 <= now - self.last[0] < self.SAVE_S:
+            return
+        self.last = (now, part)
         self.spool.set_state(self.KEY, {"wall": now, "elapsed": elapsed, "awake": awake,
                                         "boot_id": self.boot_id, "boot_at": self.boot_at,
                                         "open": part, "clean": clean})
