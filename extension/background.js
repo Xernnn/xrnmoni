@@ -13,6 +13,7 @@ const DEFAULTS = { bridgePort: 8129, bridgeSecret: "" };
 const PRIVATE = "Private";
 const IDLE_SECONDS = 60;      // match the agent's afk_threshold-ish
 const HEARTBEAT_MIN = 0.5;    // 30s: chunk long sessions + keep SW warm
+const GAP_SECONDS = 90;       // a longer stretch than this without a heartbeat: the machine slept
 const POST_MS = 5000;         // an agent that takes the connection and never answers
 
 // In-memory current interval; mirrored to session storage so a service-worker
@@ -77,6 +78,10 @@ async function post(interval) {
 
 function now() { return Date.now() / 1000; }
 
+// Where the page's stretch ends at the time [t]. Each heartbeat begins a new one, so one longer than
+// GAP_SECONDS had the machine asleep in it, and only its first half minute is sure.
+function endAt(page, t) { return t - page.start > GAP_SECONDS ? page.start + HEARTBEAT_MIN * 60 : t; }
+
 // Each interval gets an id once, so the agent and the server can tell a resend
 // from a new interval.
 function newId() { return crypto.randomUUID().replaceAll("-", ""); }
@@ -92,7 +97,8 @@ function interval(page, startTs, endTs) {
 
 // The page leaves the front: its last stretch says it no longer plays sound, so the agent
 // stops counting it as somebody watching (it used to carry the page's last "audible: true").
-async function stop(endTs) {
+async function stop(t) {
+  const endTs = current ? endAt(current, t) : t;
   if (current && (endTs > current.start || (current.audible && endTs >= current.start))) {
     await post(interval(Object.assign({}, current, { audible: false }), current.start, endTs));
   }
@@ -153,7 +159,7 @@ async function heartbeat(changed = false) {
     const t = now();
     // a change of sound posts even a moment: that is how the agent hears it started or stopped
     if (t > current.start || ((current.audible || changed) && t >= current.start)) {
-      await post(interval(current, current.start, t));
+      await post(interval(current, current.start, endAt(current, t)));
       current.start = t;
       await saveCurrent();
     }
