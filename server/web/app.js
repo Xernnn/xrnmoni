@@ -1469,7 +1469,8 @@ async function watch() {
   try {
     while (signedIn) {
       try {
-        const doc = await getJSON(`api/changes?seq=${seq}&wait=25`);
+        // After a failure only whether it answers at all, so the banner doesn't stay for the long wait.
+        const doc = await getJSON(`api/changes?seq=${seq}&wait=${downSince ? 0 : 25}`);
         if (doc.seq !== seq) {
           seq = doc.seq;
           if (showsNow()) refreshSoon();

@@ -376,11 +376,11 @@ function onPage(hash, answers, code, down = false) {
       get isConnected() { return this === root || !!this.parent && this.parent.isConnected; }
     }
     const root = new El("div");
+    const listening = {};
     globalThis.document = { getElementById: () => root, createElement: (tag) => new El(tag), createElementNS: (_, tag) => new El(tag),
-      documentElement: { dataset: {} }, querySelectorAll: () => [], addEventListener() {}, hidden: false, baseURI: "https://hub.example/xrnmoni/" };
+      documentElement: { dataset: {} }, querySelectorAll: () => [], addEventListener: (type, fn) => (listening[type] = fn), hidden: false, baseURI: "https://hub.example/xrnmoni/" };
     globalThis.localStorage = { getItem: () => null, setItem() {} };
     globalThis.location = { hash: ${JSON.stringify(hash)} };
-    const listening = {};
     globalThis.window = { addEventListener: (type, fn) => (listening[type] = fn) };
     globalThis.history = { replaceState: (_state, _title, to) => (location.hash = to) };
     const every = [];
@@ -728,4 +728,15 @@ test("a sign-out that didn't happen says so, and leaves the page", () => {
     await button().listeners.click();
     return { full, later, away, out: at()[0] };`);
   assert.deepEqual(out, { full: [0, "Not signed out · Error 503"], later: [0], away: [0, "Not signed out · Server unreachable"], out: 1 });
+});
+
+test("Hub not answering goes as soon as the hub does answer", () => {
+  // The question after a failed one was the usual long wait, which the hub answers after 25 s: the
+  // banner stood half a minute over a hub that was there.
+  const out = onPage("#v=devices", DEVICES, `const waits = [];
+    const real = fetch;
+    globalThis.fetch = (url, opts) => { if (url.startsWith("api/changes")) waits.push(new URLSearchParams(url.split("?")[1]).get("wait")); return real(url, opts); };
+    await blip();
+    return { back: waits.at(-2), after: waits.at(-1), banner: byClass("banner")[0].hidden };`);
+  assert.deepEqual(out, { back: "0", after: "25", banner: true });
 });
