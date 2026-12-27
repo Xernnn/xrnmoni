@@ -850,6 +850,8 @@ class Day:
         for a, b, due in gaps:
             def in_time(got):
                 return got is None or got <= due
+            if not earlier and not bisect.bisect_right(times, a + 1):
+                continue  # before its first event ever: a boot then was before xrnmoni was there
             booted = [t for t, got in boots if a < t < b and in_time(got)]
             if booted:
                 # Off up to the boot; what comes after it is the device on, saying nothing yet.

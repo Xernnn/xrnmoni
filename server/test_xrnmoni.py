@@ -1939,6 +1939,22 @@ class GapTest(HubTest):
                      ev("app", T0 + 7800, T0 + 8400, app="code"), ev("shutdown", T0 + 8400)], T0 + 8400, device="pc")
         self.assertEqual([[T0 + 7200, T0 + 7800]], self.day(device="pc")["gaps"])
 
+    def test_nothing_is_missing_from_before_a_device_was_first_heard_from(self):
+        # The PC started at 7:00 and xrnmoni was put on it at 9:00. Its agent says when the PC
+        # started, and those two hours, before there was anything to record them, showed as No data;
+        # a PC left on for four days showed 16 hours of it on each.
+        nine = T0 + 9 * 3600
+        for name, boot in (("laptop", nine - 7200), ("pc", nine - 4 * 86400)):
+            self.stored([ev("boot", boot), ev("app", nine, nine + 600, app="game.exe"), ev("shutdown", nine + 600, title="system")],
+                        nine + 600, device=name)
+            for back in range(5):
+                since = T0 - back * 86400
+                self.assertEqual([], self.day(since, since + 86400, device=name)["gaps"], (name, back))
+        # The next morning the same quiet after a start is.
+        self.stored([ev("boot", nine + 79200), ev("app", nine + 86400, nine + 87000, app="game.exe"),
+                     ev("shutdown", nine + 87000, title="system")], nine + 87000)
+        self.assertEqual([[nine + 79200, nine + 86400]], self.day(T0 + 86400, T0 + 2 * 86400)["gaps"])
+
     def test_a_phone_asleep_overnight_is_neither_no_data_nor_silent(self):
         # Android holds a phone's posts back while its screen is off: its last word is a stretch
         # asleep, and nothing more comes until morning.
