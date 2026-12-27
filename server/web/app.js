@@ -1078,8 +1078,12 @@ async function devicesView() {
   const files = await getJSON("api/downloads").then((doc) => doc.files, () => []);
 
   const box = h("div", { class: "tokens" });
-  // A button that asks again before it acts: [ask] on the first click, then DELETE [path].
-  const twice = (label, ask, path, done) => {
+  const none = h("div", { class: "none", text: "—" });
+  const rows = new Map(); // device -> its row
+  const setups = new Map(); // device -> its setup card, each kept until the page is left
+  const made = h("div");
+  // A button that asks again before it acts: [ask] on the first click, then [send]; [done] gets the answer.
+  const twice = (label, ask, send, done) => {
     const button = h("button", { type: "button", text: label });
     button.addEventListener("click", async () => {
       if (button.textContent !== ask) {
@@ -1087,31 +1091,63 @@ async function devicesView() {
         return;
       }
       button.disabled = true;
-      const del = await fetch(path, { method: "DELETE", credentials: "same-origin", headers: CLIENT }).catch(() => null);
-      if (del && del.status === 401) return showSignIn();
-      if (!del || !del.ok) {
-        button.disabled = false;
-        button.textContent = del ? `Error ${del.status}` : "Server unreachable";
-        return;
-      }
-      done();
+      const res = await send().catch(() => null);
+      if (res && res.status === 401) return showSignIn();
+      button.disabled = false;
+      button.textContent = !res ? "Server unreachable" : res.ok ? label : `Error ${res.status}`;
+      if (res && res.ok) await done(res);
     });
     return button;
   };
-  // Removing a device takes its tokens and everything it sent: the parents' test devices go before
-  // the child's are set up.
-  const remove = (device) => twice("Remove", "Remove?", `api/devices/${encodeURIComponent(device)}`, () => {
-    devices = devices.filter((d) => d.device !== device);
-    for (const el of [...box.children]) if (el.dataset.device === device) el.remove();
-    setups.get(device)?.remove();
+  const end = (path) => fetch(path, { method: "DELETE", credentials: "same-origin", headers: CLIENT });
+  const make = (body) => fetch("api/tokens", {
+    method: "POST", credentials: "same-origin", headers: { ...CLIENT, "Content-Type": "application/json" }, body: JSON.stringify(body),
   });
+  const gone = (device) => {
+    rows.get(device)?.remove();
+    rows.delete(device);
+    none.hidden = rows.size > 0;
+  };
+  const put = (t) => {
+    const el = row(t);
+    if (rows.has(t.device)) rows.get(t.device).replaceWith(el);
+    else box.append(el);
+    rows.set(t.device, el);
+    none.hidden = true;
+  };
+  const known = (device) => devices.find((x) => x.device === device);
+  const setup = async (res) => {
+    const t = { ...(await res.json()), since: nowS() };
+    setups.get(t.device)?.remove();
+    const card = h("div", { class: "made" }, setupCard(t, put));
+    setups.set(t.device, card);
+    made.prepend(card);
+    card.scrollIntoView({ block: "nearest" }); // a phone's list is longer than its screen
+    return t;
+  };
   const row = (t) => {
-    const revoke = t.id ? twice("Revoke", "Revoke?", `api/tokens/${encodeURIComponent(t.id)}`, () => el.remove()) : null;
-    const info = devices.find((x) => x.device === t.device);
+    const info = known(t.device);
+    // The code is for this same device: it goes on with the token it has until the new one works.
+    const again = twice("New code", "New code?", () => make({ device: t.device, again: true }), async (res) => {
+      const { id } = await setup(res);
+      if (!t.id) put({ ...t, id }); // it had none
+    });
+    const revoke = t.id ? twice("Revoke", "Revoke?", () => end(`api/tokens/${encodeURIComponent(t.id)}`), () => {
+      setups.get(t.device)?.remove();
+      if (known(t.device)) put({ id: null, device: t.device, last_seen: known(t.device).last_seen });
+      else gone(t.device);
+    }) : null;
+    // Removing a device takes its tokens and everything it sent: the parents' test devices go before
+    // the child's are set up.
+    const remove = info ? twice("Remove", "Remove?", () => end(`api/devices/${encodeURIComponent(t.device)}`), () => {
+      devices = devices.filter((d) => d.device !== t.device);
+      setups.get(t.device)?.remove();
+      gone(t.device);
+    }) : null;
     const newer = update(info, files);
     const issues = [...(info && info.silent ? [`Not heard from since ${when(info.silent.since)}`] : []), ...problems(info),
       ...(newer ? [`Update · ${newer}`] : [])];
-    const el = h("div", { class: "token" },
+    return h("div", { class: "token" },
       h("span", { class: "dot" + (info && info.silent ? " warn" : t.last_seen && nowS() - t.last_seen < ONLINE_S ? " on" : "") }),
       h("div", { class: "n" },
         h("div", { class: "name", text: t.device, title: t.device }),
@@ -1122,22 +1158,17 @@ async function devicesView() {
       t.last_seen ? h("span", { class: "age", "data-seen": t.last_seen, text: ago(nowS() - t.last_seen) })
         : h("span", { class: "age", text: "—" }),
       h("code", { class: "id", text: t.id || "" }),
-      h("span", { class: "btns" }, revoke, info ? remove(t.device) : null));
-    el.dataset.device = t.device;
-    return el;
+      h("span", { class: "btns" }, again, revoke, remove));
   };
-  // Every token, then each device that posts without one of its own (its tokens revoked, or the
+  // Every device with a token, then each that posts without one of its own (its token revoked, or the
   // old shared token).
-  const tokenless = devices.filter((d) => !tokens.some((t) => t.device === d.device))
-    .map((d) => ({ id: null, device: d.device, last_seen: d.last_seen }));
-  const all = [...tokens, ...tokenless];
-  box.replaceChildren(...(all.length ? all.map(row) : [h("div", { class: "none", text: "—" })]));
+  box.append(none);
+  for (const t of tokens) put(t);
+  for (const d of devices) if (!rows.has(d.device)) put({ id: null, device: d.device, last_seen: d.last_seen });
 
   const name = h("input", { placeholder: "Name", "aria-label": "Device name", maxlength: "64", required: true });
   const add = h("button", { class: "primary", type: "submit", text: "Add" });
   const msg = h("span", { class: "msg" });
-  const setups = new Map(); // device -> its setup card, each kept until the page is left
-  const made = h("div");
   const form = h("form", {
     class: "actions",
     onsubmit: async (e) => {
@@ -1145,22 +1176,14 @@ async function devicesView() {
       add.disabled = true;
       msg.textContent = "";
       try {
-        const post = await fetch("api/tokens", {
-          method: "POST", credentials: "same-origin",
-          headers: { ...CLIENT, "Content-Type": "application/json" },
-          body: JSON.stringify({ device: name.value.trim() }),
-        });
+        const post = await make({ device: name.value.trim() });
         if (post.status === 401) return showSignIn();
         if (!post.ok) {
           msg.textContent = (await post.text()) || `Error ${post.status}`;
           return;
         }
-        const t = { ...(await post.json()), since: nowS() };
-        box.querySelector(".none")?.remove();
-        box.append(row({ id: t.id, device: t.device, last_seen: null }));
-        setups.get(t.device)?.remove();
-        setups.set(t.device, h("div", { class: "made" }, setupCard(t)));
-        made.prepend(setups.get(t.device));
+        const t = await setup(post);
+        put({ id: t.id, device: t.device, last_seen: null });
         name.value = "";
       } catch {
         msg.textContent = "Server unreachable";
@@ -1178,9 +1201,9 @@ async function devicesView() {
 }
 
 // What a new device needs: the Get page's address and the code to type there, which gives that page
-// the token, or for a phone the two as a QR code. Shown this once; the same name added again makes
-// another. It says Connected once the device has posted.
-function setupCard(t) {
+// the token, or for a phone the two as a QR code. Shown this once; New code on its row makes another.
+// It says Connected once the device has posted with that token, and gives its row to [connected].
+function setupCard(t, connected) {
   const code = `${t.code.slice(0, 4)}-${t.code.slice(4)}`;
   const address = new URL("get", document.baseURI).href;
   const link = `${address}#${code}`;
@@ -1200,10 +1223,13 @@ function setupCard(t) {
   const until = Date.now() + t.code_s * 1000;
   const look = async () => {
     if (!state.isConnected || !signedIn) return;
-    const found = await loadDevices().then((all) => all.find((d) => d.device === t.device), () => null);
-    if (found && found.last_seen >= t.since) {
+    const found = await getJSON("api/tokens").then((doc) => doc.tokens.find((d) => d.device === t.device), () => null);
+    // Not by its posts alone: with a new code it goes on posting with the token it had.
+    if (found && found.id === t.id && found.last_seen >= t.since) {
       state.textContent = "Connected";
       state.classList.add("ok");
+      await loadDevices().catch(() => null);
+      connected(found);
       return;
     }
     const left = Math.ceil((until - Date.now()) / 60000);

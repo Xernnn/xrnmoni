@@ -1124,6 +1124,111 @@ class DeviceTokenTest(HubTest):
         self.assertEqual(set(made), {t["id"] for t in self.app.tokens.read()} - {self.token[8:16], self.pc_token[8:16]})
 
 
+class NewCodeTest(HubTest):
+    """One device, one name, one token: Add refuses a name in use, and New code gives the device there
+    another token, its old one going on until the new one works."""
+
+    def make(self, device, **more):
+        status, raw, _ = self.call("POST", "/api/tokens", {"device": device, **more}, auth=("alex", RIGHT))
+        return status, (json.loads(raw) if raw.startswith(b"{") else raw.decode())
+
+    def tokens_of(self, device):
+        return [t["id"] for t in self.app.tokens.read() if t["device"] == device]
+
+    def row(self, device):
+        rows = [t for t in self.get("/api/tokens")["tokens"] if t["device"] == device]
+        self.assertEqual(1, len(rows), rows)
+        return rows[0]
+
+    def test_a_name_in_use_is_refused(self):
+        # Two phones both added as "sam" were one device on the hub: 120 minutes used showed as 112,
+        # and neither card said why.
+        self.assertEqual((409, "laptop is in use"), self.make("laptop"))
+        self.assertEqual((409, "laptop is in use"), self.make(" Laptop "))
+        self.assertEqual(1, len(self.tokens_of("laptop")))
+        # A device whose token was revoked still has its days here.
+        self.post([ev("app", T0, T0 + 60, app="code")], token=self.pc_token)
+        self.app.tokens.revoke(self.pc_token[8:16])
+        self.assertEqual((409, "pc is in use"), self.make("pc"))
+        self.assertEqual(200, self.make("pc", again=True)[0])
+        # Removed with everything it sent, the name is free.
+        self.assertEqual(200, self.call("DELETE", "/api/devices/pc")[0])
+        self.assertEqual(200, self.make("pc")[0])
+
+    def test_two_adds_of_a_name_at_once_make_one_device(self):
+        answers = []
+        threads = [threading.Thread(target=lambda: answers.append(self.make("sam")[0])) for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual([200, 409, 409, 409, 409, 409], sorted(answers))
+        self.assertEqual(1, len(self.tokens_of("sam")))
+
+    def test_the_old_token_works_until_the_new_one_posts(self):
+        status, made = self.make("laptop", again=True)
+        self.assertEqual((200, "laptop"), (status, made["device"]))
+        self.assertEqual(200, self.post([ev("app", T0, T0 + 60, app="code")])[0])
+        self.assertEqual(self.token[8:16], self.row("laptop")["id"])
+        # Typing the code and opening the Get page is not the device working yet.
+        self.assertEqual(200, self.call("POST", "/api/setup", auth="Code " + made["code"])[0])
+        self.assertEqual(200, self.call("GET", "/api/downloads", auth="Bearer " + made["token"])[0])
+        self.assertEqual(200, self.post([])[0])
+        # The empty post an installer checks a token with is.
+        self.assertEqual(200, self.post([], token=made["token"])[0])
+        self.assertEqual(401, self.post([ev("app", T0 + 60, T0 + 120, app="code")])[0])
+        self.assertEqual(made["id"], self.row("laptop")["id"])
+        self.assertEqual([made["id"]], self.tokens_of("laptop"))
+        self.assertEqual(200, self.post([], token=self.pc_token)[0])  # another device's stays
+
+    def test_a_code_not_used_goes_when_another_is_made(self):
+        first, second = self.make("laptop", again=True)[1], self.make("laptop", again=True)[1]
+        self.assertEqual([self.token[8:16], second["id"]], self.tokens_of("laptop"))
+        self.assertEqual(401, self.call("POST", "/api/setup", auth="Code " + first["code"])[0])
+        self.assertEqual(200, self.post([])[0])
+        self.assertEqual(200, self.post([], token=second["token"])[0])
+        self.assertEqual([second["id"]], self.tokens_of("laptop"))
+
+    def test_revoke_ends_the_one_waiting_too(self):
+        made = self.make("laptop", again=True)[1]
+        self.assertEqual(200, self.call("DELETE", "/api/tokens/" + self.row("laptop")["id"])[0])
+        for token in (self.token, made["token"]):
+            self.assertEqual(401, self.post([], token=token)[0])
+        self.assertEqual(401, self.call("POST", "/api/setup", auth="Code " + made["code"])[0])
+
+    def test_new_codes_and_posts_at_once_leave_one_token(self):
+        made, answers = [], []
+        def again():
+            made.append(self.make("laptop", again=True)[1])
+        def post(token):
+            answers.append(self.post([], token=token)[0])
+        for t in [threading.Thread(target=again) for _ in range(6)] + [threading.Thread(target=post, args=(self.token,)) for _ in range(6)]:
+            t.start()
+            self.addCleanup(t.join)
+        while len(made) < 6 or len(answers) < 6:
+            time.sleep(0.01)
+        self.assertEqual([200] * 6, answers)
+        self.assertEqual(2, len(self.tokens_of("laptop")))
+        newest = next(m["token"] for m in made if m["id"] == self.tokens_of("laptop")[1])
+        answers.clear()
+        threads = [threading.Thread(target=post, args=(newest,)) for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual([200] * 6, answers)
+        self.assertEqual([newest[8:16]], self.tokens_of("laptop"))
+        self.assertEqual(200, self.post([], token=self.pc_token)[0])
+
+    def test_a_full_disk_leaves_both_until_the_next_post(self):
+        made = self.make("laptop", again=True)[1]
+        with unittest.mock.patch.object(srv, "write_private", side_effect=OSError(28, "No space left on device")):
+            self.assertEqual(200, self.post([], token=made["token"])[0])
+        self.assertEqual(2, len(self.tokens_of("laptop")))
+        self.assertEqual(200, self.post([], token=made["token"])[0])
+        self.assertEqual([made["id"]], self.tokens_of("laptop"))
+
+
 class RemoveDeviceTest(HubTest):
     """The parents try xrnmoni on their own devices first, then remove those before the child's."""
 
@@ -2330,6 +2435,19 @@ class ProcessTest(unittest.TestCase):
         self.assertIn("laptop", listed)
         with open(os.path.join(self.tmp.name, "data", "tokens.json")) as f:
             self.assertNotIn(token[17:], f.read())
+        # The name is that device's: another token for it is asked for, and the first works until then.
+        r = self.cli("token", "add", "laptop")
+        self.assertNotEqual(0, r.returncode)
+        self.assertIn("laptop is in use", r.stderr)
+        self.assertEqual(listed, self.cli("token", "list").stdout)
+        again = self.cli("token", "add", "laptop", "--again").stdout.strip()
+        self.assertRegex(again, srv.TOKEN.pattern)
+        self.assertIn(token[8:16], self.cli("token", "list").stdout)
+        # So is one that only has data here, its token revoked.
+        store = srv.Store(os.path.join(self.tmp.name, "data", "xrnmoni.db"))
+        store.insert("old-pc", "windows", [], time.time())
+        store.db.close()
+        self.assertIn("old-pc is in use", self.cli("token", "add", "old-pc").stderr)
         self.assertEqual(0, self.cli("token", "revoke", token[8:16]).returncode)
         self.assertNotIn("laptop", self.cli("token", "list").stdout)
 

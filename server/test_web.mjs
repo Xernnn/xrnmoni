@@ -361,6 +361,7 @@ function onPage(hash, answers, code) {
       replaceWith(...kids) { const { parent } = this; const i = parent.children.indexOf(this); this.own(kids); parent.children.splice(i, 1, ...kids); this.parent = null; for (const kid of kids) kid.parent = parent; }
       remove() { if (this.parent) this.parent.children.splice(this.parent.children.indexOf(this), 1); this.parent = null; }
       querySelector(sel) { return [...this.walk()].slice(1).find((el) => el.className === sel.slice(1)) || null; }
+      scrollIntoView() {}
       get isConnected() { return this === root || !!this.parent && this.parent.isConnected; }
     }
     const root = new El("div");
@@ -589,4 +590,37 @@ test("a page that couldn't be read is read again once the hub answers", () => {
     await blip();
     return { failed, after: byClass("error").length, rules: all().filter((el) => el.tag === "h3").map(text) };`);
   assert.deepEqual(out, { failed: ["Server unreachable"], after: 0, rules: ["Targets", "Rules"] });
+});
+
+test("New code gives the device there another code, and Connected waits for the token it stands for", () => {
+  // The device goes on posting with the token it had, and "heard from since" alone said Connected at
+  // once, before the code was typed anywhere.
+  const out = onPage("#v=devices", DEVICES, `const card = () => byClass("made").map((el) => el.children[0].children); // name, address, code, its buttons
+    const said = () => [card().length, text(card()[0][0]), text(card()[0][2]), text(card()[0][3].children[1])];
+    const posted = [];
+    const real = fetch;
+    globalThis.fetch = (url, opts = {}) => { if (opts.method === "POST") posted.push(JSON.parse(opts.body)); return real(url, opts); };
+    const heard = (id) => [200, { tokens: [{ id, device: "sam-phone", created: 1, last_seen: 1794000100 }] }];
+    say["POST api/tokens"] = [200, { id: "0000000b", device: "sam-phone", token: "xrnmoni_t", code: "ABCD2345", code_s: 3600 }];
+    const again = button("New code");
+    await again.listeners.click();
+    const asked = [text(again), posted.length];
+    say["GET api/tokens"] = heard("00000001"); // the token it had
+    await again.listeners.click();
+    await settle(120);
+    const waiting = said();
+    say["GET api/tokens"] = heard("0000000b");
+    await settle(120);
+    const connected = said();
+    const labels = byClass("btns").at(-1).children.map(text);
+    say["POST api/tokens"] = [409, "sam-phone is in use"];
+    all().find((el) => el.attrs["aria-label"] === "Device name").value = "sam-phone";
+    const form = all().find((el) => el.tag === "form");
+    await form.listeners.submit({ preventDefault() {} });
+    return { asked, posted, waiting, connected, labels, refused: text(form.children.at(-1)) };`);
+  assert.deepEqual(out, {
+    asked: ["New code?", 0], posted: [{ device: "sam-phone", again: true }, { device: "sam-phone" }],
+    waiting: [1, "sam-phone", "ABCD-2345", "Waiting · 60 min"], connected: [1, "sam-phone", "ABCD-2345", "Connected"],
+    labels: ["New code", "Revoke", "Remove"], refused: "sam-phone is in use",
+  });
 });

@@ -35,8 +35,10 @@ may not strip that prefix. Standard library only, plus `bcrypt` to read the user
     PUT    /api/targets               replaces them (the owner only), as the rules are
     GET    /api/changes?seq=&wait=    {"seq"}, as soon as it isn't [seq] or [wait] seconds pass
     GET    /api/tokens                the device tokens (the owner only): id, device, made, last post
-    POST   /api/tokens                {"device"}: a new device token, answered once and never again
-    DELETE /api/tokens/<id>           revokes one
+    POST   /api/tokens                {"device"}: a new device token, answered once and never again; 409
+                                      for a name in use, unless "again": true, which gives the device
+                                      there another, its old one ending at the new one's first post
+    DELETE /api/tokens/<id>           revokes that device's, with one still waiting for its first post
     GET    /api/viewers               who can sign in (the owner only): the owner, then the monitors
     POST   /api/viewers               {"name", "password"}: adds a monitor who may watch, not manage
     DELETE /api/viewers/<name>        removes a monitor (the owner's own account stays)
@@ -55,7 +57,7 @@ monitor watches but manages nothing. Device tokens only post events.
 
     python3 xrnmoni.py --data DIR [--host 127.0.0.1] [--port 5240] [--users FILE] [--prefix /xrnmoni]
     python3 xrnmoni.py user add|remove|list [NAME] --data DIR [--users FILE]
-    python3 xrnmoni.py token add DEVICE|list|revoke ID --data DIR
+    python3 xrnmoni.py token add DEVICE [--again]|list|revoke ID --data DIR
 
 DIR holds the database, the device tokens, the category rules and targets, the downloads/ folder the Get page
 lists (the agents' installers, put there by hand) and, by default, the users file.
@@ -83,6 +85,7 @@ import time
 import zlib
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 try:
@@ -1099,11 +1102,18 @@ class Categories(Kept):
 
 # ---- device tokens ------------------------------------------------------------------------------
 
+class InUse(ValueError):
+    """A device of this name is here already."""
+
+
 class Tokens:
     """What an agent posts with in place of a password, shaped `xrnmoni_<id>_<secret>`, one per device, made
     and revoked with `xrnmoni.py token`. Only a SHA-256 of the secret is kept, in tokens.json, so a
     copy of that file posts nothing; the secret is 32 random bytes, which no guessing reaches, so a
     fast hash is enough. A token posts events under its own device's name and reads nothing.
+
+    A device has one, and while it is being given another, that one too, after it in the list: the
+    old goes on working until the new one's first post is taken (used()).
 
     The first server had one shared token in XRNMONI_TOKEN; it still posts, under the name the
     agent sends."""
@@ -1153,14 +1163,24 @@ class Tokens:
             return True, None
         return False, None
 
-    def add(self, device):
+    def add(self, device, again=False, heard=()):
+        """A new token for [device]. Raises InUse if the name has a token, or is one of [heard] (the
+        devices with data here), unless it is the device there that needs another ([again])."""
         if not isinstance(device, str) or not DEVICE_NAME.fullmatch(device.strip()):
             raise ValueError("a device name is 1 to 64 characters, with no control characters")
         with self.writing:
-            return self._add(device)
+            return self._add(device.strip(), again, heard)
 
-    def _add(self, device):
+    def _add(self, device, again, heard):
         found = self.read()
+        if again:
+            waiting = [t.get("id") for t in found if t.get("device") == device][1:]
+            found = [t for t in found if t.get("id") not in waiting]
+        else:
+            # Two devices added under one name were one on the dashboard, their time drawn over each other.
+            used = next((n for n in [*(t.get("device") for t in found), *heard] if str(n).lower() == device.lower()), None)
+            if used is not None:
+                raise InUse(f"{used} is in use")
         if len(found) >= MAX_TOKENS:
             raise ValueError(f"there are {MAX_TOKENS} tokens already; revoke one first")
         taken = {t.get("id") for t in found}
@@ -1168,12 +1188,31 @@ class Tokens:
         while token_id in taken:
             token_id = secrets.token_hex(4)
         secret = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip("=")
-        entry = {"id": token_id, "device": device.strip(), "sha256": hashlib.sha256(secret.encode()).hexdigest(),
+        entry = {"id": token_id, "device": device, "sha256": hashlib.sha256(secret.encode()).hexdigest(),
                  "created": int(time.time())}
         write_private(self.path, json.dumps({"tokens": [*found, entry]}, ensure_ascii=False, indent=1))
         return f"xrnmoni_{token_id}_{secret}"
 
+    @staticmethod
+    def older(found, token_id):
+        """The ids of the tokens token [token_id] came to replace."""
+        at = next((i for i, t in enumerate(found) if t.get("id") == token_id), 0)
+        return {t.get("id") for t in found[:at] if t.get("device") == found[at].get("device")}
+
+    def used(self, header):
+        """A post sent with this token was taken, so its device's older ones end."""
+        m = TOKEN.fullmatch(header[7:].strip())
+        if not m or not self.older(self.read(), m[1]):
+            return
+        with self.writing:
+            found = self.read()
+            older = self.older(found, m[1])
+            if older:
+                kept = [t for t in found if t.get("id") not in older]
+                write_private(self.path, json.dumps({"tokens": kept}, ensure_ascii=False, indent=1))
+
     def revoke(self, token_id):
+        """Revokes token [token_id] and its device's others; whether it was there."""
         with self.writing:
             return self._revoke(token_id)
 
@@ -1188,9 +1227,10 @@ class Tokens:
 
     def _revoke(self, token_id):
         found = self.read()
-        kept = [t for t in found if t.get("id") != token_id]
-        if len(kept) == len(found):
+        one = next((t for t in found if t.get("id") == token_id), None)
+        if not one:
             return False
+        kept = [t for t in found if t.get("device") != one.get("device")]
         write_private(self.path, json.dumps({"tokens": kept}, ensure_ascii=False, indent=1))
         return True
 
@@ -2282,6 +2322,11 @@ class Handler(BaseHTTPRequestHandler):
         except sqlite3.Error as e:
             log(f"database: {e}")
             return self.send(503, "the database can't be written")
+        if bound:
+            try:
+                self.app.tokens.used(self.headers.get("Authorization"))
+            except OSError as e:
+                log(f"tokens: {e}")  # the next post tries again
         self.app.changes.bump()
         # The device it posted as: an installer checking a token shows the name the dashboard will.
         return self.send_json({"ok": True, "inserted": inserted, "duplicates": len(rows) - inserted,
@@ -2316,15 +2361,22 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_json({"version": version, kept.key: items}, {"ETag": f'"{version}"'})
 
     def post_token(self):
-        """Makes a device token for a new device, for the owner: answered this once, kept only as a hash."""
+        """Makes a device token, for the owner: for a new device, or another for one that is here
+        ("again"). Answered this once, kept only as a hash."""
         if not self.owner():
             return None
         doc = self.body()
         if doc is None:
             return None
-        device = doc.get("device") if isinstance(doc, dict) else None
+        doc = doc if isinstance(doc, dict) else {}
+        device = doc.get("device")
         try:
-            token = self.app.tokens.add(device)
+            token = self.app.tokens.add(device, doc.get("again") is True, [d["device"] for d in self.app.store.devices()])
+        except InUse as e:
+            return self.send(409, str(e))
+        except sqlite3.Error as e:
+            log(f"database: {e}")
+            return self.send(503, "the database can't be read")
         except ValueError as e:
             return self.send(400, str(e))
         except OSError as e:
@@ -2642,9 +2694,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def get_tokens(self):
         heard = {d["device"]: d["last_seen"] for d in self.app.store.devices()}
-        return self.send_json({"tokens": [
-            {"id": t.get("id"), "device": t.get("device"), "created": t.get("created"),
-             "last_seen": heard.get(t.get("device"))} for t in self.app.tokens.read()]})
+        rows = {}
+        for t in self.app.tokens.read():  # one a device: the one it posts with
+            rows.setdefault(t.get("device"), {"id": t.get("id"), "device": t.get("device"), "created": t.get("created"),
+                                              "last_seen": heard.get(t.get("device"))})
+        return self.send_json({"tokens": list(rows.values())})
 
     def get_downloads(self):
         """The Get page's list: for a viewer, or a device token, so a child's device can be set up
@@ -2845,11 +2899,27 @@ def user_cli(argv):
           file=sys.stderr)
 
 
+def heard_from(data):
+    """The devices with data in the hub's folder [data], whether or not it is running."""
+    try:
+        db = sqlite3.connect(Path(data, "xrnmoni.db").as_uri() + "?mode=ro", uri=True)
+    except sqlite3.Error:  # none yet
+        return []
+    try:
+        return [r[0] for r in db.execute("SELECT device FROM devices")]
+    except sqlite3.Error:
+        return []
+    finally:
+        db.close()
+
+
 def token_cli(argv):
     p = argparse.ArgumentParser(prog="xrnmoni.py token", description="Device tokens, which agents post with.")
     p.add_argument("action", choices=("add", "list", "revoke"))
     p.add_argument("what", nargs="?", help="add: the device's name, as the dashboard shows it; revoke: the id")
     p.add_argument("--data", required=True)
+    p.add_argument("--again", action="store_true",
+                   help="add: another token for a device that is here; its old one ends when the new one first posts")
     args = p.parse_args(argv)
     data = os.path.abspath(os.path.expanduser(args.data))
     os.makedirs(data, mode=0o700, exist_ok=True)
@@ -2858,7 +2928,9 @@ def token_cli(argv):
         if not args.what:
             sys.exit("give the device a name, such as: token add laptop")
         try:
-            text = store.add(args.what)
+            text = store.add(args.what, args.again, heard_from(data))
+        except InUse as e:
+            sys.exit(f"{e}; for another token for that device: token add {args.what} --again")
         except ValueError as e:
             sys.exit(str(e))
         print(text)

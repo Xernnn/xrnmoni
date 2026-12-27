@@ -306,8 +306,9 @@ button.drow:hover { background: var(--surface-2); }
   .uncat:not(:has(input)) { grid-template-columns: minmax(0, 1fr) auto; }
   .week { height: 200px; }
   .cap { font-size: 10px; }
-  .token { grid-template-columns: 8px minmax(0, 1fr) auto auto; }
+  .token { grid-template-columns: 8px minmax(0, 1fr) auto auto; padding: 4px 0; }
   .token .id { display: none; }
+  .token .btns { grid-column: 2 / -1; justify-content: flex-start; }
 }
 
 .get { max-width: 640px; }
