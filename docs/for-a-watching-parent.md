@@ -34,7 +34,9 @@ Next time, just tap that button and sign in.
 
 - **Day** — the child's day so far: which apps and websites, and how long on each.
 - **Week** — the same, for the whole week.
-- A green dot means a device is being used right now.
+- A green dot means a device was heard from in the last two minutes.
+- **Asleep since** or **Off since** means what it says: the device is resting, and nothing is
+  missing.
 - **Targets** (if they were set): the time agreed with the child for, say, games, with a line
   where the target is. The bar turns amber once the child is past it. Nothing is blocked; it's
   there to talk about.
@@ -57,6 +59,7 @@ Next time, just tap that button and sign in.
     stayed on.
 - Time in a **private** or **incognito** window shows only as "Private" — you see that it
   happened and for how long, never which pages.
+- For **Chrome**, the list of window titles is always empty: its pages are under the sites.
 
 If there's more than one device (say a laptop and a phone), you can pick which one to look at, or
 see them together.
