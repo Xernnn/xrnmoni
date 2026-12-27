@@ -161,6 +161,17 @@ test("a device's card draws the child's whole day against each target, its own p
   assert.deepEqual(targets.targetRows([], [["Games", 60]], [["Games", 60]], "2026-12-02"), []);
 });
 
+test("a target typed in small letters is still its category's", () => {
+  // "games" beside rules that say "Games" stood at 0m all day, and its bar opened nothing.
+  const day = [["Games", 9000], ["", 60]];
+  assert.deepEqual(targets.targetRows([{ category: "games", seconds: 3600 }], day, day, "2026-12-02"),
+    [{ category: "Games", target: 3600, mine: 9000, total: 9000, over: true }]);
+  // Rules that spell it both ways make one category of it here.
+  const both = [["Games", 600], ["games", 300]];
+  assert.deepEqual(targets.targetRows([{ category: "GAMES", seconds: 3600 }], [["games", 300]], both, "2026-12-02"),
+    [{ category: "Games", target: 3600, mine: 300, total: 900, over: false }]);
+});
+
 test("school days and the weekend each have their own target", () => {
   const set = [{ category: "Games", seconds: 1800, weekend: 7200 }, { category: "School", seconds: null, weekend: 0 },
     { category: "Video", seconds: 5400, weekend: null }, { category: "Social", seconds: 600 }];
