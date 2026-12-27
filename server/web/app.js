@@ -431,7 +431,7 @@ async function render(live = false) {
 
 function refreshSoon() {
   clearTimeout(refreshTimer);
-  refreshTimer = setTimeout(() => render(true), 1500);
+  refreshTimer = setTimeout(() => document.hidden || render(true), 1500);
 }
 
 // ---- the day -----------------------------------------------------------------------------------
@@ -1507,6 +1507,11 @@ setInterval(() => {
 setInterval(() => {
   if (signedIn && showsNow() && !document.hidden) render(true);
 }, 60000);
+
+// Drawn for nobody, a tab left behind asked for the whole day at each post. It is caught up when seen.
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && (showsNow() || failed)) render(true);
+});
 
 async function start() {
   applyTheme();

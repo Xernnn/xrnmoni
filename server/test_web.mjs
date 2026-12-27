@@ -740,3 +740,17 @@ test("Hub not answering goes as soon as the hub does answer", () => {
     return { back: waits.at(-2), after: waits.at(-1), banner: byClass("banner")[0].hidden };`);
   assert.deepEqual(out, { back: "0", after: "25", banner: true });
 });
+
+test("a page nobody is looking at is drawn when it is looked at again, not each time a device posts", () => {
+  const out = onPage("", { "api/devices": HUB, "api/targets": { targets: [] }, "api/day": { active: 0, categories: [], devices: [] } }, `let drawn = 0;
+    const real = fetch;
+    globalThis.fetch = (url, opts) => { if (url.startsWith("api/day")) drawn += 1; return real(url, opts); };
+    document.hidden = true;
+    await blip();
+    const hidden = drawn;
+    document.hidden = false;
+    listening.visibilitychange();
+    await settle();
+    return { hidden, seen: drawn };`);
+  assert.deepEqual(out, { hidden: 0, seen: 1 });
+});
