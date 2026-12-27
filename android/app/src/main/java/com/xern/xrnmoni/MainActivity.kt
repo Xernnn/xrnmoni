@@ -19,8 +19,10 @@ import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.xern.xrnmoni.data.Checks
 import com.xern.xrnmoni.data.OemAutostart
+import com.xern.xrnmoni.data.SetupLink
 import com.xern.xrnmoni.data.hubAddress
 import com.xern.xrnmoni.data.isDeviceToken
+import com.xern.xrnmoni.data.setupLink
 import com.xern.xrnmoni.ui.Access
 import com.xern.xrnmoni.ui.MoniTheme
 import com.xern.xrnmoni.ui.SetupActions
@@ -33,6 +35,7 @@ class MainActivity : ComponentActivity(), SetupActions {
     private val app get() = application as MoniApp
     private var access by mutableStateOf(Access(usage = false, notifications = null, battery = false, autostart = null, autostartOpened = false))
     private var recording by mutableStateOf(false)
+    private var given by mutableStateOf<SetupLink?>(null)
     private val notifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         refresh()
         // Refused for good, Android asks no more: its settings are where it is turned on.
@@ -42,14 +45,25 @@ class MainActivity : ComponentActivity(), SetupActions {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        // Not again when the screen is turned: what was typed over it since would go.
+        if (savedInstanceState == null) take(intent)
         CollectWorker.schedule(this)
         RecorderService.start(this)
         setContent {
             MoniTheme {
                 val status by app.prefs.status.collectAsStateWithLifecycle()
-                SetupScreen(status, access, recording, this)
+                SetupScreen(status, access, recording, this, given)
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        take(intent)
+    }
+
+    private fun take(intent: Intent) {
+        if (intent.action == Intent.ACTION_VIEW) setupLink(intent.dataString, local = BuildConfig.DEBUG)?.let { given = it }
     }
 
     override fun onResume() {
@@ -79,6 +93,7 @@ class MainActivity : ComponentActivity(), SetupActions {
         if (token.isNotEmpty() && !isDeviceToken(token)) return "Not a token"
         if (token.isEmpty() && !app.prefs.status.value.hasToken) return "No token"
         app.prefs.save(address, token.ifEmpty { null })
+        given = null
         app.recorder.reset()
         app.scope.launch { app.recorder.check() }
         return null
