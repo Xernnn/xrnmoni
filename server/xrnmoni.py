@@ -117,6 +117,9 @@ WORDS = ("sleep", "shutdown", WAKE)  # the points that say whether the quiet aft
 NO_DATA_S = 300  # time no event covers shows as "No data" once it is this long
 SILENT_S = 600  # a device not heard from this long, and not asleep, locked or shut down, is silent
 SILENT_PHONE_S = 2700  # a phone posts at least every 15 minutes, and later when Android holds it back
+# A phone's stretch asleep or locked explains a night. Longer than this, a phone switched off or
+# without xrnmoni looks the same, and one that was only asleep sends the rest when it wakes.
+PHONE_REST_S = 12 * 3600
 PRIVATE = "Private"  # what agents send for a private window's title and a private tab's page
 DEVICE_NAME = re.compile(r"[^\x00-\x1f\x7f]{1,64}")
 MERGE_GAP_S = 5  # pieces of the same thing this close are one stretch on the timeline
@@ -656,13 +659,14 @@ def without(start, end, cuts):
     return out
 
 
-def excuses(kind, title, point, android):
+def excuses(kind, title, point, android, quiet=0.0):
     """Whether a device saying nothing after this event of its ([point]: a moment, not a stretch) is
     what anyone would expect, so the quiet is neither "No data" nor "Not heard from": the machine
     shutting down or restarting (titled "system", or nothing by an older agent; not "logoff", the
     child signing out, nor "stopped", by hand), the desktop agent's word, sent as a point just
     before the machine sleeps, that it is going to sleep, and on a phone a stretch asleep or locked,
-    since Android holds a phone's posts back while its screen is off. A desktop's sleep or locked
+    since Android holds a phone's posts back while its screen is off, for PHONE_REST_S of [quiet]
+    (seconds since that event) and no longer. A desktop's sleep or locked
     stretch doesn't: its agent sends one when the machine wakes or while it is locked, so the
     device was there after it. Nor does a wake, the display coming on or the machine resuming: the
     device is there again."""
@@ -670,7 +674,7 @@ def excuses(kind, title, point, android):
         return title in (None, "", "system")
     if kind == "sleep" and point:
         return True
-    return bool(android) and kind in ("sleep", "locked")
+    return bool(android) and kind in ("sleep", "locked") and quiet < PHONE_REST_S
 
 
 def blind_since(statuses):
@@ -860,7 +864,7 @@ class Day:
                 continue
 
             def holds(m, t):
-                return excuses(*m[1:4], android and (blind is None or t < blind)) and in_time(m[4])
+                return excuses(*m[1:4], android and (blind is None or t < blind), t - m[0]) and in_time(m[4])
             # An agent closes its stretch and says it stops or sleeps at about the same moment, so
             # that point may come just before the stretch's end; a wake after it takes it back.
             said = None
@@ -872,10 +876,11 @@ class Day:
             if said and not holds(word, a):
                 word = said
             # The words said during the gap each hold from then on, and a phone's stretch asleep or
-            # locked holds only until its usage access went off.
+            # locked holds only until its usage access went off, or PHONE_REST_S.
             turns = [m for m in marks[i:bisect.bisect_left(times, b)] if m[3] and m[1] in WORDS]
-            if blind is not None and a < blind < b:
-                turns = sorted(turns + [(blind, None, None, None, None)], key=lambda m: m[0])
+            ends = [t for t in (blind, word[0] + PHONE_REST_S if android else None) if t is not None and a < t < b]
+            if ends:
+                turns = sorted(turns + [(t, None, None, None, None) for t in ends], key=lambda m: m[0])
             excused, start, missing = holds(word, a), a, []
             for m in turns:
                 word = m if m[1] is not None else word
@@ -1969,8 +1974,8 @@ class App:
         and its last word doesn't explain the quiet (excuses). A killed
         agent, a removed one, a revoked token and a phone whose usage access was turned off all
         look like this; a laptop with its lid shut doesn't, once its agent says so, even when idle
-        or locked minutes come after that, nor does a phone asleep until its usage access goes
-        off. None otherwise."""
+        or locked minutes come after that, nor does a phone asleep, for PHONE_REST_S or until its
+        usage access goes off. None otherwise."""
         now = time.time() if now is None else now
         android = (d.get("os") or "").lower() == "android"
         limit = SILENT_PHONE_S if android else SILENT_S
@@ -1979,7 +1984,7 @@ class App:
         newest = self.store.before(d["device"], now + AHEAD_S, skip=after_word(android))
         blind = android and blind_since(self.store.statuses(d["device"])) is not None
         # A boot after the word: the device is on again, and has said nothing since it started.
-        if newest and excuses(newest[0], newest[1], newest[2] <= newest[3], android and not blind) \
+        if newest and excuses(newest[0], newest[1], newest[2] <= newest[3], android and not blind, now - d["last_seen"]) \
                 and not self.store.booted(d["device"], newest[2], now + AHEAD_S):
             return None
         return {"since": d["last_seen"]}

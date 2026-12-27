@@ -1953,6 +1953,33 @@ class GapTest(HubTest):
                     device="tablet", os_name="android")
         self.assertIsNone(self.device("tablet")["silent"])
 
+    def test_a_phones_sleep_explains_half_a_day_and_no_more(self):
+        # xrnmoni was uninstalled with the screen off: the phone's last word was a stretch asleep, and
+        # nearly 59 hours later the card was still quiet and its days showed no No data.
+        phone = {"device": "phone", "os_name": "android"}
+        now = time.time()
+        for hours, silent in ((11.9, False), (12.1, True), (58.7, True)):
+            for kind in ("sleep", "locked"):
+                name = f"{kind}-{hours}"
+                at = now - hours * 3600
+                self.stored([ev("app", at - 600, at - 60, app="com.example.game"), ev(kind, at - 60, at)], at, device=name, os_name="android")
+                self.assertEqual(silent, self.device(name)["silent"] is not None, name)
+        # Asleep from 21:00: a night, and No data from 9:00 until it is heard from again.
+        night = T0 + 21 * 3600
+        self.stored([ev("app", night - 600, night, app="com.example.game"), ev("sleep", night, night + 60)], night + 60, **phone)
+        day = 86400
+        self.assertEqual([], self.day(device="phone")["gaps"])
+        self.assertEqual([[night + 60 + 12 * 3600, T0 + 2 * day]], self.day(T0 + day, T0 + 2 * day, device="phone")["gaps"])
+        self.assertEqual([[T0 + 2 * day, T0 + 3 * day]], self.day(T0 + 2 * day, T0 + 3 * day, device="phone")["gaps"])
+        # Inside one day too. A shutdown, or a boot after it (the battery ran out), explains any length.
+        self.stored([ev("sleep", T0, T0 + 60), ev("app", T0 + 50000, T0 + 50060, app="com.example.game"),
+                     ev("shutdown", T0 + 50060, title="system")], T0 + 50060, device="tablet", os_name="android")
+        self.assertEqual([[T0 + 60 + 12 * 3600, T0 + 50000]], self.day(device="tablet")["gaps"])
+        self.stored([ev("sleep", T0, T0 + 60), ev("boot", T0 + 49900), ev("app", T0 + 50000, T0 + 50060, app="com.example.game"),
+                     ev("shutdown", T0 + 50060, title="system")], T0 + 50060, device="flat", os_name="android")
+        self.assertEqual([], self.day(device="flat")["gaps"])
+        self.assertEqual([], self.day(T0 + day, T0 + 2 * day, device="flat")["gaps"])
+
     def test_a_phone_that_cant_read_its_history_isnt_excused_by_its_last_stretch(self):
         # Usage access turned off: the phone reads nothing more of what it does, so it posts nothing
         # more, and its last word was a stretch locked or asleep. 46 minutes on, the card showed no
