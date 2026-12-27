@@ -42,14 +42,17 @@ sealed interface Sent {
 }
 
 /**
- * The hub's address as kept: https only, without a trailing slash, or null. Plain http only to this
+ * The hub's address as kept, from what was typed or copied from the browser: https only, without a
+ * trailing slash, the Get page's own name or what follows a ? or #; or null. Plain http only to this
  * phone itself or to an emulator's host, and only where [local] allows it (debug builds, tests).
  */
 fun hubAddress(text: String, local: Boolean): String? {
-    val t = text.trim().trimEnd('/')
+    val typed = text.trim().substringBefore('#').substringBefore('?').trimEnd('/').removeSuffix("/get").trimEnd('/')
+    val named = "://" in typed
+    val t = if (named) typed else "https://$typed"
     val uri = runCatching { URI(t) }.getOrNull() ?: return null
     val host = uri.host ?: return null
-    if (uri.userInfo != null || uri.query != null || uri.fragment != null) return null
+    if (uri.userInfo != null || !named && '.' !in host) return null
     return when (uri.scheme?.lowercase()) {
         "https" -> t
         "http" -> t.takeIf { local && host in LOCAL_HOSTS }

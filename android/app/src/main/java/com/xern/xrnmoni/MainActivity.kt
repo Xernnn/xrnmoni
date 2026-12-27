@@ -90,7 +90,8 @@ class MainActivity : ComponentActivity(), SetupActions {
     }
 
     override fun save(hub: String, token: String): String? {
-        val address = hubAddress(hub, local = BuildConfig.DEBUG) ?: return "https only"
+        val address = hubAddress(hub, local = BuildConfig.DEBUG)
+            ?: return if (hub.isBlank()) "No hub" else if (hub.trim().startsWith("http://", ignoreCase = true)) "https only" else "Not an address"
         if (token.isNotEmpty() && !isDeviceToken(token)) return "Not a token"
         if (token.isEmpty() && !app.prefs.status.value.hasToken) return "No token"
         app.prefs.save(address, token.ifEmpty { null })
