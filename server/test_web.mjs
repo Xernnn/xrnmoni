@@ -359,8 +359,8 @@ test("the code after the # opens the Get page with the device's name, and leaves
 // Opens the dashboard at [hash] with [answers] by path and runs [code]; what that returns. [code] has
 // text(el), byClass(name), button(label) (the last with it), settle() (20 ms), blip() (the hub gone and
 // back) and midnight(); say["PUT api/x"] = [status, body] answers that request so. Each other PUT is
-// answered as saved. The page's own timers run a hundred times as fast.
-function onPage(hash, answers, code) {
+// answered as saved. The page's own timers run a hundred times as fast. [down]: the hub is gone at first.
+function onPage(hash, answers, code, down = false) {
   const script = `const FakeElement = ${FakeElement};
     class El extends FakeElement {
       constructor(tag) { super(tag); this.dataset = {}; this.hidden = false; this.classList = { add() {}, remove() {}, toggle() {} }; }
@@ -395,7 +395,7 @@ function onPage(hash, answers, code) {
     };
     const answers = ${JSON.stringify(answers)};
     const say = {};
-    let down = false;
+    let down = ${down};
     let back = false;
     const polls = [];
     globalThis.fetch = async (url, opts = {}) => {
@@ -680,4 +680,14 @@ test("a target's bar, and a week by category, have an hour on two devices at onc
   assert.deepEqual(onPage("#v=week&d=2026-11-04&c=cat", answers, `const rows = all().filter((el) => el.tag === "tr").map((row) => row.children.map(text));
     return { wednesday: rows[3].slice(1), week: rows.at(-1).slice(1), category: byClass("row cat").map(text) };`),
   { wednesday: ["1h 0m", "1h 0m"], week: ["1h 0m", "1h 0m"], category: ["Video100%1h 0m"] });
+});
+
+test("a page opened while the hub is down opens once it answers", () => {
+  // It said Server unreachable for good: a phone's browser reopening the page before the Wi-Fi was
+  // back stayed so until somebody reloaded it.
+  const out = onPage("#v=devices", DEVICES, `const first = byClass("error").map(text);
+    down = false;
+    await settle(120);
+    return { first, after: byClass("error").length, devices: byClass("name").map(text) };`, true);
+  assert.deepEqual(out, { first: ["Server unreachable"], after: 0, devices: ["old-pc", "sam-phone"] });
 });

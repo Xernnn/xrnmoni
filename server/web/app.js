@@ -1505,7 +1505,9 @@ async function start() {
   try {
     await loadDevices();
   } catch (e) {
-    if (!(e instanceof Unauthorized)) $app.replaceChildren(h("div", { class: "error", text: "Server unreachable" }));
+    if (e instanceof Unauthorized) return;
+    $app.replaceChildren(h("div", { class: "error", text: "Server unreachable" }));
+    setTimeout(start, 5000);
     return;
   }
   signedIn = true;
