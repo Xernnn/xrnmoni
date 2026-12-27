@@ -1235,6 +1235,8 @@ function setupCard(t, connected) {
   const address = new URL("get", document.baseURI).href;
   const link = `${address}#${code}`;
   const at = h("code", { class: "address", text: address });
+  const typed = h("code", { class: "code", text: code });
+  const image = qrImage(link);
   const copy = h("button", {
     type: "button", text: "Copy link",
     onclick: async () => {
@@ -1261,6 +1263,7 @@ function setupCard(t, connected) {
     }
     const left = Math.ceil((until - Date.now()) / 60000);
     state.textContent = left > 0 ? `Waiting · ${left} min` : "Code expired";
+    if (left <= 0) for (const el of [at, typed, copy, image]) el?.remove(); // no use now; New code makes another
     setTimeout(look, 5000);
   };
   setTimeout(look, 5000);
@@ -1268,9 +1271,9 @@ function setupCard(t, connected) {
     h("div", { class: "how" },
       h("div", { class: "k", text: t.device }),
       at,
-      h("code", { class: "code", text: code }),
+      typed,
       h("div", { class: "actions" }, copy, state)),
-    qrImage(link),
+    image,
   ];
 }
 

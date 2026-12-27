@@ -526,7 +526,7 @@ test("a setup card stays until its page is left: past a dropped network, midnigh
   // shown only once, was gone.
   const out = onPage("#v=devices", DEVICES, `const codes = () => byClass("code").map(text);
     const add = async (device, code) => {
-      say["POST api/tokens"] = [200, { id: code, device, token: "xrnmoni_t", code, code_s: 3600 }];
+      say["POST api/tokens"] = [200, { id: code, device, token: "xrnmoni_t", code, code_s: 172800 }]; // midnight() is a day later
       await all().find((el) => el.tag === "form").listeners.submit({ preventDefault() {} });
     };
     await add("sam-laptop", "ABCD2345");
@@ -753,4 +753,20 @@ test("a page nobody is looking at is drawn when it is looked at again, not each 
     await settle();
     return { hidden, seen: drawn };`);
   assert.deepEqual(out, { hidden: 0, seen: 1 });
+});
+
+test("a code that ran out leaves its card, and the device can still connect", () => {
+  // The card said Code expired under a code and a QR code as good to look at as before.
+  const out = onPage("#v=devices", DEVICES, `const card = () => [byClass("code").length, byClass("qr").length + all().filter((el) => el.attrs.class === "qr").length, byClass("made").map(text)];
+    say["POST api/tokens"] = [200, { id: "0000000b", device: "sam-tablet", token: "xrnmoni_t", code: "ABCD2345", code_s: 3600 }];
+    await all().find((el) => el.tag === "form").listeners.submit({ preventDefault() {} });
+    const first = card().slice(0, 2);
+    ahead += 3601000;
+    await settle(120);
+    const expired = card();
+    // It was typed in its last minute, and the installer ran after it.
+    say["GET api/tokens"] = [200, { tokens: [{ id: "0000000b", device: "sam-tablet", created: 1, last_seen: 1794003700 }] }];
+    await settle(120);
+    return { first, expired, then: card() };`);
+  assert.deepEqual(out, { first: [1, 1], expired: [0, 0, ["sam-tabletCode expired"]], then: [0, 0, ["sam-tabletConnected"]] });
 });
