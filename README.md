@@ -82,9 +82,10 @@ files (`server/put-downloads.sh FILE...`).
 5. Within a minute the device shows on the dashboard; the extension's **Last post** says
    `200 · hub ok`. `windows\status.bat` checks it all again later: the token, and how the
    hub last answered the agent itself (**agent posts**).
-6. To close private windows: double-click `windows\admin\private-windows.bat` (also in
-   `%LOCALAPPDATA%\xrnmoni\app\windows\admin\`) and type your administrator password when
-   Windows asks. It covers Chrome, Edge, Brave and Firefox (`private-windows.bat -Undo`
+6. To close private windows: sign in to your own administrator account on that PC, download
+   **Windows** from `<hub>/get` there, **Extract All**, and double-click
+   `windows\admin\private-windows.bat`. Never run a copy from the child's account: the child
+   could have changed it. It covers Chrome, Edge, Brave and Firefox (`private-windows.bat -Undo`
    reverses it); the browsers then say they are "managed by your organization". The child's
    own account should be a standard one. Opera and Vivaldi have no such switch and install
    without an administrator.

@@ -840,10 +840,10 @@ class ExeTest(unittest.TestCase):
         self.assertRegex(text, r"Join-Path \$PSScriptRoot 'admin'")
         self.assertRegex(text, r"Copy-Item -Recurse \$admin")
 
-    def test_the_private_windows_step_raises_itself_and_is_installed(self):
+    def test_the_private_windows_step_raises_itself_and_is_not_installed(self):
         # The step needs an administrator, and the guide said to open PowerShell with Run as
-        # administrator and type a path into the package: on the child's PC, where the parent
-        # isn't signed in, and after the package folder was gone, nobody could find it.
+        # administrator and type a path into the package. A double-click does it; but installed
+        # in the child's folder, as it was, it could be changed there before a parent ran it.
         path = os.path.join(WINDOWS, "admin", "private-windows.bat")
         with open(path, "rb") as f:
             raw = f.read()
@@ -864,9 +864,64 @@ class ExeTest(unittest.TestCase):
         self.assertNotRegex(bat, r"(?im)^\s*(goto|:\w)")   # LF line endings: no labels to miss
         ps1 = read(os.path.join("admin", "private-windows.ps1"))
         self.assertIn("private-windows.bat", ps1)
+        text = "".join(line for _, line in code_lines(os.path.join(WINDOWS, "install.ps1")))
+        self.assertIn(self.leftovers(), text)                  # the only place it is named in:
+        self.assertNotRegex(text.replace(self.leftovers(), ""), r"windows\\admin|private-windows")
+        # and the folder it lies in is copied without the folders in it
+        self.assertIn("Copy-XrnFolder (Join-Path $src $d) (Join-Path $XrnApp $d) @('/LEV:1',", text)
+
+    @staticmethod
+    def leftovers():
+        """install.ps1's part that takes away what an earlier installer left."""
         text = read("install.ps1")
-        self.assertIn("$adminSrc = Join-Path $src 'windows\\admin'", text)
-        self.assertIn("Copy-XrnFolder $adminSrc (Join-Path $XrnApp 'windows\\admin')", text)
+        start = text.index("foreach ($name in 'private-windows.bat', 'private-windows.ps1') {")
+        return text[start:text.index("\n}\n", start) + 3]
+
+    @unittest.skipUnless(PWSH, "pwsh is not installed")
+    def test_an_update_takes_away_the_private_windows_step_an_earlier_one_left(self):
+        app = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, app, True)
+        admin = os.path.join(app, "windows", "admin")
+        run = [PWSH, "-NoProfile", "-NonInteractive", "-Command",
+               "$ErrorActionPreference = 'Stop'; $XrnApp = $env:CASE_APP\n" + self.leftovers()]
+        for left in (("private-windows.bat", "private-windows.ps1", "mine.txt"), ("private-windows.ps1",), (), None):
+            shutil.rmtree(admin, True)
+            if left is not None:      # None: not even the folder
+                os.makedirs(admin)
+            for name in left or ():
+                with open(os.path.join(admin, name), "w", encoding="utf-8") as f:
+                    f.write("changed\n")
+            r = subprocess.run(run, env=dict(os.environ, CASE_APP=app), capture_output=True, text=True, timeout=60)
+            self.assertEqual((0, "", ""), (r.returncode, r.stdout, r.stderr), left)
+            there = os.listdir(admin) if os.path.isdir(admin) else None
+            self.assertEqual(None if left is None else [n for n in left if n == "mine.txt"], there)
+
+    def test_nothing_the_childs_account_can_write_is_ever_told_to_be_run_as_administrator(self):
+        # Whatever lies in the child's profile may have been changed by the child, and is run with
+        # an administrator's rights by whoever does as they are told.
+        childs = r"(?i)%LOCALAPPDATA%|%APPDATA%|\$env:(LOCAL)?APPDATA|\$Xrn(Home|App|Bin|Extension)\b|\$privateBat"
+        raised = r"(?i)administrator|elevat|\bRunAs\b"
+        # The guides: no step or paragraph that has something run names such a folder and an
+        # administrator's rights together, but to say never to, or that none is needed.
+        for path in (os.path.join(ROOT, "README.md"), os.path.join(WINDOWS, "README-WINDOWS.md")):
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            for part in re.split(r"\n\s*\n|\n(?=\d+\. |- |\|)", text):
+                said = re.sub(r"(?i)never \*\*Run as administrator\*\*|needs no administrator", "", part)
+                if re.search(raised, said) and re.search(r"(?i)double-click|\.bat\b|\.ps1\b", said):
+                    self.assertNotRegex(said, childs, os.path.basename(path))
+                if re.search(r"double-click\s+`windows\\admin", part):
+                    self.assertRegex(part, r"your own\s+administrator account")
+                    self.assertRegex(part, r"Never run a copy from the child's\s+account")
+        # The scripts: none says it, and only the parent's own step asks Windows for those rights.
+        asks = []
+        for path in scripts("*.ps1", "*.bat", "admin/*"):
+            for n, line in code_lines(path):
+                if re.search(r"(?i)-Verb\s+RunAs", line):
+                    asks.append(os.path.basename(path))
+                if re.search(r"Write-Host|echo|Fail ", line) and re.search(raised, line):
+                    self.assertNotRegex(line, childs, f"{os.path.basename(path)}:{n}")
+        self.assertEqual(["private-windows.bat"], asks)
 
     def test_installer_can_use_the_exe_instead_of_python(self):
         text = read("install.ps1")

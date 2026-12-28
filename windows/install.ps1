@@ -289,17 +289,17 @@ if (-not $fromInstalled) {
     foreach ($d in $dirs) {   # their files only: not windows\build, windows\dist
         Copy-XrnFolder (Join-Path $src $d) (Join-Path $XrnApp $d) @('/LEV:1', '/XF', 'config.toml', 'token.txt')
     }
-    # The administrator's steps (private-windows.bat and .ps1) go along, so they are on this PC
-    # later too, whatever became of the folder this was installed from.
-    $adminSrc = Join-Path $src 'windows\admin'
-    if (Test-Path -LiteralPath $adminSrc) {
-        Copy-XrnFolder $adminSrc (Join-Path $XrnApp 'windows\admin')
-    }
     if ($WithHub -and (Test-Path (Join-Path $src 'server'))) {
         Copy-XrnFolder (Join-Path $src 'server') (Join-Path $XrnApp 'server') @('/XD', '__pycache__')
     }
     if ($UseExe -and (Test-Path (Join-Path $XrnApp 'agent'))) { Remove-Item -Recurse -Force (Join-Path $XrnApp 'agent') }
     Write-Host "Copied to $XrnApp"
+}
+# The administrator's step isn't copied: this account could change it here, and a parent would then
+# run whatever it had become as administrator. Earlier installers did copy it.
+foreach ($name in 'private-windows.bat', 'private-windows.ps1') {
+    $old = Join-Path $XrnApp "windows\admin\$name"
+    if (Test-Path -LiteralPath $old -PathType Leaf) { Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue }
 }
 # The extension gets a folder of its own that stays put across updates, so the browser
 # keeps loading it from the same place.
@@ -502,10 +502,6 @@ Write-Host "  then paste this into its options page as the Secret:  $secret" -Fo
 if ($WithHub) {
     Write-Host "  Hub log: $(Join-Path $XrnHubData 'xrnmoni.log')"
     Write-Host "  Sign-in for the dashboard (once):  & `"$XrnVenvPy`" `"$XrnHubScript`" user add <name> --data `"$XrnHubData`""
-}
-$privateBat = Join-Path $XrnApp 'windows\admin\private-windows.bat'
-if (Test-Path -LiteralPath $privateBat) {
-    Write-Host "  To close private windows (it asks for an administrator's password): $privateBat"
 }
 Write-Host "  Check on it: status.bat; a newer version: update.bat; both in $(Join-Path $XrnApp 'windows')"
 if (-not $done) { exit 1 }

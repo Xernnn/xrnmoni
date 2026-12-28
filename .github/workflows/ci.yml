@@ -212,8 +212,12 @@ jobs:
       - name: The token and the extension's secret are sealed with DPAPI in config.toml, and the agent's code unseals them
         run: python windows\ci\check.py sealed "$env:APPDATA\xrnmoni\config.toml" --token-env XRN_TOKEN
 
-      - name: The private-windows step is installed with the program, its self-elevating .bat beside the script
-        run: python windows\ci\check.py files "$env:LOCALAPPDATA\xrnmoni\app\windows\admin" private-windows.bat private-windows.ps1
+      - name: The administrator's private-windows step isn't left where the child's account can change it
+        shell: powershell
+        run: |
+          . .\windows\common.ps1
+          if (Test-Path (Join-Path $XrnApp 'windows\admin\private-windows.*')) { Write-Host '::error::it was installed'; exit 1 }
+          exit 0
 
       - name: The agent's events reach the hub through the /xrnmoni prefix, and the browser bridge feeds it
         run: |
@@ -297,6 +301,9 @@ jobs:
           Remove-Item -LiteralPath $XrnConfig      # as on a first install
           $pkg = "$PWD\windows\dist\xrnmoni-windows"
           Set-Content -LiteralPath "$pkg\windows\status.bat" -Stream Zone.Identifier -Value "[ZoneTransfer]`r`nZoneId=3"
+          $admin = Join-Path $XrnApp 'windows\admin'      # as an earlier installer left it
+          New-Item -ItemType Directory -Force -Path $admin | Out-Null
+          Copy-Item "$pkg\windows\admin\*" $admin
           $before = [int](python windows\ci\check.py lines "$env:RUNNER_TEMP\hub-requests.jsonl")
           $global:answers = New-Object System.Collections.Queue
           foreach ($a in @('http://127.0.0.1:5999/xrnmoni', ('xrnmoni_' + ('x' * 43)), $env:HUB, $env:XRN_TOKEN_EXE)) { $global:answers.Enqueue($a) }
@@ -315,8 +322,9 @@ jobs:
           if ($LASTEXITCODE) { exit 1 }
           python windows\ci\check.py sealed $XrnConfig --token-env XRN_TOKEN_EXE
           if ($LASTEXITCODE) { exit 1 }
-          python windows\ci\check.py files (Join-Path $XrnApp 'windows') admin\private-windows.bat admin\private-windows.ps1 update.bat update.ps1
+          python windows\ci\check.py files (Join-Path $XrnApp 'windows') update.bat update.ps1
           if ($LASTEXITCODE) { exit 1 }
+          if (Test-Path "$admin\private-windows.*") { Write-Host "::error::the administrator's step an earlier installer left is still there"; exit 1 }
           python windows\ci\check.py events "$env:RUNNER_TEMP\hub-requests.jsonl" --device ci-exe --type boot --timeout 60 --after $before
 
       - name: An install that fails halfway (a file in use) leaves the task on and the agent running

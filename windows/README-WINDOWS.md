@@ -149,11 +149,11 @@ every Firefox profile) into `windows\install.bat -BridgeOrigin moz-extension://.
 
 A private window is where xrnmoni records only "Private" and its time. On a child's PC you can
 close them in Chrome, Chromium, Edge, Brave and Firefox at once, for every account, as machine
-policy that a standard (not administrator) account can't change. Double-click
-`windows\admin\private-windows.bat` (the installer also puts it in
-`%LOCALAPPDATA%\xrnmoni\app\windows\admin\`), in any account, and type the administrator's
-password when Windows asks; it runs `private-windows.ps1` as administrator and shows the
-result. From an administrator PowerShell instead:
+policy that a standard (not administrator) account can't change. Sign in to your own
+administrator account on that PC, download **Windows** from `<hub>/get` there, and double-click
+`windows\admin\private-windows.bat` in the extracted folder. Never run a copy from the child's
+account: the child could have changed it. It runs `private-windows.ps1` as administrator and
+shows the result. From an administrator PowerShell in your own account instead:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File <folder>\windows\admin\private-windows.ps1
