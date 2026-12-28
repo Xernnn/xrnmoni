@@ -755,6 +755,30 @@ test("a page nobody is looking at is drawn when it is looked at again, not each 
   assert.deepEqual(out, { hidden: 0, seen: 1 });
 });
 
+test("today is drawn again as a device posts, this week only once a minute", () => {
+  // Seven days of every device were added up again at each post, a second or more of work on the
+  // phone that is the hub, for figures shown in whole minutes.
+  const week = { "api/devices": HUB, "api/targets": { targets: [] }, "api/day": { active: 0, categories: [], devices: [] },
+    "api/days": { days: Array.from({ length: 7 }, () => ({ active: 0, categories: [], devices: {} })) } };
+  const drawn = (hash) => onPage(hash, week, `const real = fetch;
+    let drawn = 0, seq = 1, post;
+    globalThis.fetch = async (url, opts) => {
+      if (!url.startsWith("api/changes")) { if (url.startsWith("api/day?")) drawn += 1; return real(url, opts); }
+      await new Promise((r) => (post = r));
+      return { ok: true, status: 200, json: async () => ({ seq: (seq += 1) }) };
+    };
+    await blip(); // the wait already begun ends; the next is the one above, whose first answer says the hub is back
+    post();
+    await settle(60);
+    const at = [drawn = 0];
+    for (let i = 0; i < 3; i += 1) { post(); await settle(60); }
+    at.push(drawn);
+    every[1](); // the minute's
+    await settle();
+    return [...at, drawn];`);
+  assert.deepEqual({ day: drawn(""), week: drawn("#v=week") }, { day: [0, 3, 4], week: [0, 0, 1] });
+});
+
 test("a code that ran out leaves its card, and the device can still connect", () => {
   // The card said Code expired under a code and a QR code as good to look at as before.
   const out = onPage("#v=devices", DEVICES, `const card = () => [byClass("code").length, byClass("qr").length + all().filter((el) => el.attrs.class === "qr").length, byClass("made").map(text)];

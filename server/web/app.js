@@ -1476,7 +1476,8 @@ async function watch() {
         const doc = await getJSON(`api/changes?seq=${seq}&wait=${downSince ? 0 : 25}`);
         if (doc.seq !== seq) {
           seq = doc.seq;
-          if (showsNow()) refreshSoon();
+          // A week is whole minutes to look at and seconds of work for the hub: once a minute (below) does.
+          if (showsNow() && state.view === "day") refreshSoon();
         }
       } catch (e) {
         if (e instanceof Unauthorized) return;
@@ -1506,7 +1507,7 @@ setInterval(() => {
   }
 }, 1000);
 
-// The now line and the online dots move on even when no agent posts.
+// The now line and the online dots move on even when no agent posts, and this week with them.
 setInterval(() => {
   if (signedIn && showsNow() && !document.hidden) render(true);
 }, 60000);
