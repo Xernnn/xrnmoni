@@ -755,6 +755,33 @@ test("a page nobody is looking at is drawn when it is looked at again, not each 
   assert.deepEqual(out, { hidden: 0, seen: 1 });
 });
 
+test("a page nobody is looking at asks the hub nothing until it is looked at again", () => {
+  // Each post answered its question and it asked the next, all day long.
+  const out = onPage("", { "api/devices": HUB, "api/targets": { targets: [] }, "api/day": { active: 0, categories: [], devices: [] } }, `const real = fetch;
+    let asked = 0, drawn = 0, seq = 1, post;
+    globalThis.fetch = async (url, opts) => {
+      if (url.startsWith("api/day?")) drawn += 1;
+      if (!url.startsWith("api/changes")) return real(url, opts);
+      asked += 1;
+      await new Promise((r) => (post = r));
+      return { ok: true, status: 200, json: async () => ({ seq: (seq += 1) }) };
+    };
+    await blip();
+    post(); // the hub is back
+    await settle(60);
+    document.hidden = true;
+    const before = [asked, drawn];
+    for (let i = 0; i < 3; i += 1) { post(); await settle(); }
+    const hidden = [asked - before[0], drawn - before[1]];
+    document.hidden = false;
+    listening.visibilitychange();
+    await settle();
+    post();
+    await settle(60);
+    return { hidden, seen: [asked - before[0], drawn - before[1]] };`);
+  assert.deepEqual(out, { hidden: [0, 0], seen: [2, 1] }); // drawn at once, and not again for what it missed
+});
+
 test("today is drawn again as a device posts, this week only once a minute", () => {
   // Seven days of every device were added up again at each post, a second or more of work on the
   // phone that is the hub, for figures shown in whole minutes.

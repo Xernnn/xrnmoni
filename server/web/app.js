@@ -1465,20 +1465,29 @@ function hideTip() {
   $tip.hidden = true;
 }
 
+let seen = null; // ends watch()'s rest, once someone looks at the page again
+
 // The server answers when an agent posts (or after 25 s), and the view is drawn again if it shows now.
 async function watch() {
   if (watching) return;
   watching = true;
+  let rested = false;
   try {
     while (signedIn) {
+      if (document.hidden) { // each post would answer, and it would ask again, for nobody
+        await new Promise((resolve) => (seen = resolve));
+        rested = true;
+        continue;
+      }
       try {
         // After a failure only whether it answers at all, so the banner doesn't stay for the long wait.
         const doc = await getJSON(`api/changes?seq=${seq}&wait=${downSince ? 0 : 25}`);
         if (doc.seq !== seq) {
           seq = doc.seq;
           // A week is whole minutes to look at and seconds of work for the hub: once a minute (below) does.
-          if (showsNow() && state.view === "day") refreshSoon();
+          if (showsNow() && state.view === "day" && !rested) refreshSoon(); // drawn as it was looked at
         }
+        rested = false;
       } catch (e) {
         if (e instanceof Unauthorized) return;
         await sleep(5000);
@@ -1514,7 +1523,10 @@ setInterval(() => {
 
 // Drawn for nobody, a tab left behind asked for the whole day at each post. It is caught up when seen.
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && (showsNow() || failed)) render(true);
+  if (document.hidden) return;
+  if (seen) seen();
+  // Of a hub that wasn't there, watch() asks first, and draws once it answers.
+  if (!downSince && (showsNow() || failed)) render(true);
 });
 
 async function start() {
