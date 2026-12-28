@@ -306,6 +306,12 @@ class IngestTest(HubTest):
         self.assertEqual(200, status)
         self.assertEqual([("x\ufffdy",)], self.rows("SELECT app FROM events WHERE ts_start = %f" % (T0 + 20)))
 
+    def test_a_time_too_large_for_a_float_is_refused_like_any_bad_one(self):
+        good = ev("app", T0, T0 + 10, app="code")
+        status, answer = self.post([ev("app", 10 ** 400), good])
+        self.assertEqual((200, 1, ["ts_start must be a number"]),
+                         (status, answer["inserted"], [r["error"] for r in answer["rejected"]]))
+
     def test_an_oversized_body_is_refused(self):
         with unittest.mock.patch.object(srv, "MAX_BODY", 2000):
             status, _ = self.post([ev("app", T0, T0 + 1, title="x" * 3000)])

@@ -340,9 +340,12 @@ class Untimely(BadEvent):
 
 
 def number(value, name):
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-        raise BadEvent(f"{name} must be a number")
-    return float(value)
+    try:
+        if not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value):
+            return float(value)
+    except OverflowError:  # a whole number of 400 digits
+        pass
+    raise BadEvent(f"{name} must be a number")
 
 
 # Half of a surrogate pair, written out or escaped: JSON can hold one, UTF-8 can't.
