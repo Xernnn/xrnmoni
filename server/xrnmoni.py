@@ -71,6 +71,7 @@ import contextlib
 import csv
 import fnmatch
 import functools
+import gzip
 import hashlib
 import hmac
 import io
@@ -199,6 +200,8 @@ WEB_TYPES = {
 }
 WEB_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,80}")
 JSON = "application/json; charset=utf-8"
+PACKED = ("text/", "application/json", "application/manifest", "image/svg")  # what is worth packing
+PACK_FROM = 1024
 # The page's own files and requests to this server, nothing else: a window title that slipped
 # past the page's escaping still couldn't run or send anything anywhere.
 BASE_HEADERS = {
@@ -2003,7 +2006,7 @@ class App:
         self.monitors = Monitors(os.path.join(data, "viewers.json"))
         self.changes = Changes()
         self.quota = Quota()
-        self.pages = {}  # web file -> (stamp, ETag, bytes)
+        self.pages = {}  # web file -> (stamp, ETag, bytes, the bytes gzipped or None)
 
     def close(self):
         """Closes the database. An App dropped without this is held in a reference cycle until the
@@ -2194,13 +2197,21 @@ class Handler(BaseHTTPRequestHandler):
             q.pop("device", None)
         return q
 
-    def send(self, code, body=b"", ctype="text/plain; charset=utf-8", headers=None, cache="no-store"):
+    def send(self, code, body=b"", ctype="text/plain; charset=utf-8", headers=None, cache="no-store", packed=None):
+        """Answers with [body], gzipped for a caller that takes it: the day is sent again after each
+        post while the page is open, often to a phone. [packed]: [body] gzipped already."""
         if isinstance(body, str):
             body = body.encode()
+        packs = ctype.startswith(PACKED) and code != 304
+        if packs and len(body) > PACK_FROM and "gzip" in (self.headers.get("Accept-Encoding") or ""):
+            body = packed or gzip.compress(body, 6)
+            headers = {**(headers or {}), "Content-Encoding": "gzip"}
         self.send_response(code)
         self.send_header("Cache-Control", cache)
         for k, v in BASE_HEADERS.items():
             self.send_header(k, v)
+        if packs:
+            self.send_header("Vary", "Accept-Encoding")
         if code != 304:
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
@@ -2926,11 +2937,12 @@ class Handler(BaseHTTPRequestHandler):
             if name.endswith(".html"):
                 # Every path the page uses is relative to this, so it works under any prefix.
                 body = body.replace(b'<base href="/xrnmoni/">', f'<base href="{self.app.prefix}/">'.encode())
-            hit = (stamp, '"' + hashlib.sha256(body).hexdigest()[:16] + '"', body)
+            hit = (stamp, '"' + hashlib.sha256(body).hexdigest()[:16] + '"', body,
+                   gzip.compress(body, 9) if ctype.startswith(PACKED) else None)
             self.app.pages[name] = hit
         if self.headers.get("If-None-Match") == hit[1]:
             return self.send(304, headers={"ETag": hit[1]}, cache="no-cache")
-        return self.send(200, hit[2], ctype, {"ETag": hit[1]}, cache="no-cache")
+        return self.send(200, hit[2], ctype, {"ETag": hit[1]}, cache="no-cache", packed=hit[3])
 
 
 class BadQuery(ValueError):

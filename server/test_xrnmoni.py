@@ -2601,6 +2601,23 @@ class WebTest(HubTest):
         status, _, _ = self.call("GET", "/app.js", auth=None, headers={"If-None-Match": headers["ETag"]})
         self.assertEqual(304, status)
 
+    def test_answers_are_gzipped_for_a_caller_that_takes_it(self):
+        self.post([ev("app", T0 + 60 * i, T0 + 60 * i + 50, app="code", title=f"file {i}.py") for i in range(200)])
+        takes = {"Accept-Encoding": "gzip, deflate, br"}
+        font = next(n for n in sorted(os.listdir(self.app.web)) if n.endswith(".woff2"))
+        for path in (f"/api/day?since={T0 - 60}&until={T0 + 86400}", "/app.js", "/style.css"):
+            plain, packed = self.call("GET", path)[1:], self.call("GET", path, headers=takes)[1:]
+            self.assertEqual((None, "gzip"), (plain[1]["Content-Encoding"], packed[1]["Content-Encoding"]), path)
+            self.assertEqual(plain[0], gzip.decompress(packed[0]), path)
+            self.assertLess(len(packed[0]) * 2, len(plain[0]), path)
+            self.assertEqual("Accept-Encoding", packed[1]["Vary"], path)
+            _, nothing, head = self.call("HEAD", path, headers=takes)
+            self.assertEqual((b"", str(len(packed[0]))), (nothing, head["Content-Length"]), path)
+        for path in ("/" + font, "/api/health"):  # packed already, and too small to be worth it
+            self.assertIsNone(self.call("GET", path, headers=takes)[2]["Content-Encoding"], path)
+        tag = self.call("GET", "/app.js", headers=takes)[2]["ETag"]
+        self.assertEqual(304, self.call("GET", "/app.js", headers={**takes, "If-None-Match": tag})[0])
+
     def test_nothing_outside_the_page_is_served(self):
         for path in ("/../xrnmoni.py", "/%2e%2e/xrnmoni.py", "/xrnmoni.py", "/.hidden.js", "/test/x.js",
                      "/users", "/xrnmoni.db", "/tokens.json", "/app.js.map"):
