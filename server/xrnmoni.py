@@ -345,6 +345,21 @@ def number(value, name):
     return float(value)
 
 
+# Half of a surrogate pair, written out or escaped: JSON can hold one, UTF-8 can't.
+HALF_PAIR = re.compile(r"\\u[dD][89a-fA-F]|[\ud800-\udfff]")
+
+
+def read_json(raw):
+    """What a request's body says. A page that cuts its title in the middle of an emoji leaves half
+    a character, which can be neither stored nor sent back: it is read as U+FFFD."""
+    text = raw.decode(json.detect_encoding(raw), "surrogatepass")
+    doc = json.loads(text)
+    if HALF_PAIR.search(text):
+        text = json.dumps(doc, ensure_ascii=False)
+        doc = json.loads(text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace"))
+    return doc
+
+
 def text_field(e, key):
     value = e.get(key)
     if value is None:
@@ -2230,7 +2245,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send(415, "send it plain or gzip")
             return None
         try:
-            return json.loads(raw)
+            return read_json(raw)
         except (ValueError, RecursionError):
             self.send(400, "body must be JSON")
             return None

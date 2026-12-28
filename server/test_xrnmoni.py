@@ -286,6 +286,26 @@ class IngestTest(HubTest):
         self.post([ev("app", T0, T0 + 1, app="a" * 500, title="t" * 5000)])
         self.assertEqual([(200, 1000)], self.rows("SELECT length(app), length(title) FROM events"))
 
+    def test_half_a_character_is_stored_as_a_mark_and_holds_nothing_up(self):
+        # A page that cut its title in the middle of an emoji: the post went unanswered, and the
+        # agent sent the same batch again forever.
+        half = "Holiday \ud83d"
+        batch = [ev("web", T0, T0 + 5, title=half, url="https://a.example/\udc4b", domain="a.example"),
+                 ev("app", T0 + 5, T0 + 10, app="code", title="whole \U0001f44b"),
+                 ev("app", T0 + 10, T0 + 20, app="code", id=half)]
+        status, answer = self.post(batch, os_name="linux\ud83d", version="1.2\ud83d")
+        self.assertEqual((200, 2, ["Holiday \ufffd"]),
+                         (status, answer["inserted"], [r["id"] for r in answer["rejected"]]))
+        self.assertEqual([("Holiday \ufffd", "https://a.example/\ufffd"), ("whole \U0001f44b", None)],
+                         self.rows("SELECT title, url FROM events ORDER BY ts_start"))
+        self.assertEqual(["linux\ufffd"], [d["os"] for d in self.get("/api/devices")["devices"]])
+        # Not escaped, as a client writing UTF-8 itself would send it.
+        raw = json.dumps({"events": [ev("app", T0 + 20, T0 + 30, app="x\ud83dy")]}, ensure_ascii=False)
+        status, _, _ = self.call("POST", "/api/events", raw.encode("utf-8", "surrogatepass"), raw=True,
+                                 auth="Bearer " + self.token)
+        self.assertEqual(200, status)
+        self.assertEqual([("x\ufffdy",)], self.rows("SELECT app FROM events WHERE ts_start = %f" % (T0 + 20)))
+
     def test_an_oversized_body_is_refused(self):
         with unittest.mock.patch.object(srv, "MAX_BODY", 2000):
             status, _ = self.post([ev("app", T0, T0 + 1, title="x" * 3000)])
