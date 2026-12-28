@@ -43,6 +43,25 @@ class SpoolTest(unittest.TestCase):
         self.assertEqual(dropped, 3)
         self.assertEqual([e["title"] for _, e in spool.peek(10)], ["e2", "e3", "e4"])
 
+    def test_a_batch_goes_in_and_comes_out_in_one_write(self):
+        # Each row was a commit of its own: taking out the 250 events of one post wrote 1.7 MB,
+        # and sending a week of waiting events half a gigabyte.
+        spool = agent.Spool(self.path)
+        self.addCleanup(spool.close)
+        spool.add([ev(f"a title of the usual length {i}") for i in range(250)])
+        spool.remove([seq for seq, _ in spool.peek(250)])
+        self.assertEqual(0, len(spool))
+        self.assertLess(os.path.getsize(self.path + "-wal"), 400_000)   # every page written is in there
+
+    def test_a_batch_that_fails_half_way_changes_nothing_and_the_next_goes_through(self):
+        spool = agent.Spool(self.path)
+        self.addCleanup(spool.close)
+        spool.add([ev("one")])
+        with self.assertRaises(sqlite3.Error):
+            spool.remove([spool.peek(1)[0][0], {"not": "a number"}])
+        spool.add([ev("two")])
+        self.assertEqual(["one", "two"], [e["title"] for _, e in spool.peek(10)])
+
     def test_the_age_cap_counts_time_waited_not_event_time(self):
         spool = agent.Spool(self.path, max_rows=100, max_days=30)
         self.addCleanup(spool.close)

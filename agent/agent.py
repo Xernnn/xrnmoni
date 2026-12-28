@@ -271,9 +271,13 @@ class Spool:
     def add(self, events, now=None):
         # the age cap counts from here: how long an event has waited, not how old it is
         now = time.time() if now is None else now
-        rows = [(now, json.dumps(e)) for e in events]
-        with self._lock:
-            self._db.executemany("INSERT INTO outbox (ts, event) VALUES (?, ?)", rows)
+        self._at_once("INSERT INTO outbox (ts, event) VALUES (?, ?)", [(now, json.dumps(e)) for e in events])
+
+    def _at_once(self, sql, rows):
+        """[sql] for each of [rows] as one commit: each on its own writes its pages again."""
+        with self._lock, self._db:   # commits, or takes all of it back
+            self._db.execute("BEGIN")
+            self._db.executemany(sql, rows)
 
     def peek(self, n):
         with self._lock:
@@ -282,8 +286,7 @@ class Spool:
         return [(seq, json.loads(event)) for seq, event in rows]
 
     def remove(self, seqs):
-        with self._lock:
-            self._db.executemany("DELETE FROM outbox WHERE seq = ?", [(s,) for s in seqs])
+        self._at_once("DELETE FROM outbox WHERE seq = ?", [(s,) for s in seqs])
 
     def trim(self, now=None):
         """Apply the cap (spool_max_days unsent, spool_max_rows); returns how many events
