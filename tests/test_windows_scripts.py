@@ -598,7 +598,8 @@ class UpdateBatTest(unittest.TestCase):
         # cmd reads a .bat on from where it was after each command, and this one is replaced meanwhile
         lines = [line.strip() for _, line in code_lines(os.path.join(WINDOWS, "update.bat"))]
         self.assertEqual(2, len(lines))
-        self.assertTrue(lines[1].startswith('cd /d "%TEMP%" & powershell '))
+        # and it looks for a bare "powershell" in the folder it is in first: %TEMP%, where anything lands
+        self.assertTrue(lines[1].startswith('cd /d "%TEMP%" & "%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" '))
         self.assertTrue(lines[1].endswith('-File "%~dp0update.ps1" & pause & exit /b'))
 
 
