@@ -394,6 +394,16 @@ class QuotaTest(HubTest):
             long = [ev("web", T0, T0 + 1, domain="a.example", url="https://a.example/" + "x" * 3000) for _ in range(5)]
             self.assertEqual([200, 429], [self.post(long)[0], self.post(long[:3])[0]])
 
+    def test_a_packed_post_counts_as_what_it_unpacks_to(self):
+        # The size on the wire was counted: 7.5 MB of titles, all alike, packed to 47 KB, so what a
+        # device could put on the disk in a day was a hundred times the limit.
+        with unittest.mock.patch.object(srv, "DAY_BYTES", 20000):
+            long = [ev("web", T0, T0 + 1, domain="a.example", url="https://a.example/" + "x" * 3000) for _ in range(5)]
+            packed = [gzip.compress(json.dumps({"events": e}).encode()) for e in (long, long[:3])]
+            self.assertLess(sum(map(len, packed)), 2000)
+            self.assertEqual([200, 429], [self.call("POST", "/api/events", p, {"Content-Encoding": "gzip"}, raw=True,
+                                                    auth="Bearer " + self.token)[0] for p in packed])
+
     def test_a_post_the_database_couldnt_take_isnt_counted(self):
         # A full disk is answered 503 and tried again for hours; it would use up the day.
         with unittest.mock.patch.object(srv, "DAY_EVENTS", 100):

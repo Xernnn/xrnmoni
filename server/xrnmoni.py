@@ -2109,7 +2109,8 @@ class App:
 
 
 class Quota:
-    """What each device has sent today, in this process's memory, held to DAY_EVENTS and DAY_BYTES."""
+    """What each device has sent today, in this process's memory, held to DAY_EVENTS and DAY_BYTES
+    (of what it unpacks to, which is what the disk has to hold)."""
 
     def __init__(self):
         self.lock = threading.Lock()
@@ -2248,6 +2249,7 @@ class Handler(BaseHTTPRequestHandler):
         elif encoding not in ("", "identity"):
             self.send(415, "send it plain or gzip")
             return None
+        self.body_size = len(raw)  # unpacked: what a device's day is counted in
         try:
             return read_json(raw)
         except (ValueError, RecursionError):
@@ -2433,7 +2435,7 @@ class Handler(BaseHTTPRequestHandler):
         version = doc.get("version")
         version = version.strip()[:FIELD_MAX["version"]] or None if isinstance(version, str) else None
         now = time.time()
-        sent = bound, len(events), int(self.headers["Content-Length"])  # the old shared token is one device
+        sent = bound, len(events), self.body_size  # the old shared token is one device
         wait = self.app.quota.take(*sent, now)
         if wait:
             return self.send(429, "that is all this device can send today", headers={"Retry-After": str(wait)})
