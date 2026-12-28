@@ -83,6 +83,15 @@ def valid_id(value):
     return isinstance(value, str) and bool(_ID.fullmatch(value))
 
 
+def whole(value):
+    """Text without halves of a character: a page that cuts its title in the middle of an emoji
+    leaves one, and an older hub never answers a post that holds it, so the same batch would be
+    sent again for ever."""
+    if not isinstance(value, str) or value.isascii():
+        return value
+    return value.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+
+
 BOOT_ROUND_S = 10
 
 
@@ -403,6 +412,7 @@ class Sender(threading.Thread):
 
     def _post(self, events, timeout=None):
         """POST events; returns "ok", "keep" or "refused"."""
+        events = [{key: whole(value) for key, value in e.items()} for e in events]
         body = {"device": self.cfg.device, "os": OS_NAME, "version": VERSION, "events": events}
         try:
             r = self.session.post(self.url, json=body, headers=self.headers,

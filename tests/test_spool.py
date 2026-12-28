@@ -130,6 +130,18 @@ class SenderTest(unittest.TestCase):
         self.assertEqual(len(self.spool), 0)
         self.assertEqual([e["title"] for e in server.events()], ["kept", "kept"])
 
+    def test_half_a_character_is_never_sent(self):
+        # A page that cut its title in the middle of an emoji: the hub couldn't write it, never
+        # answered, and the batch stayed at the head of the spool for ever.
+        server = FakeServer()
+        self.addCleanup(server.close)
+        s = self.sender(server)
+        s.put({**ev("Holiday \ud83d"), "url": "https://a.example/\udc4b"})
+        s.put(ev("whole \U0001f44b"))
+        self.assertEqual("sent", s.send_once())
+        self.assertEqual([("Holiday \ufffd", "https://a.example/\ufffd"), ("whole \U0001f44b", None)],
+                         [(e["title"], e.get("url")) for e in server.events()])
+
     def test_one_bad_event_does_not_stall_the_rest(self):
         def reply(body):
             if any(e["title"] == "bad" for e in body["events"]):
