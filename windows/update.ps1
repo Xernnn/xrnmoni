@@ -27,6 +27,11 @@ $url = "$(Read-XrnConfigValue 'server_url')".TrimEnd('/')
 $have = Get-XrnVersion $XrnExtension      # the package's one version: the agent's and the extension's
 if (-not $url -or -not $have) { Fail 'xrnmoni is not installed for this user: use the Windows file on the Get page.' }
 if (Test-Path -LiteralPath $XrnHubScript) { Fail 'This PC runs the hub too: update it from a newer copy of the folder.' }
+# Over plain HTTP anyone on the way could swap the package and the SHA-256 it is checked against.
+# What counts as this PC is install.ps1's rule; an https:// address never gets as far as asking.
+if ($url -match '^\s*http:' -and -not ([Uri]$url).IsLoopback) {
+    Fail "Not updated: $url is plain HTTP, where an update could be swapped on the way. Use the hub's https:// address (install.bat -Reconfigure asks for it)."
+}
 $token = Read-XrnConfigSecret 'token'
 if (-not $token) { Fail 'The token cannot be read by this account: double-click install.bat, beside this file.' }
 

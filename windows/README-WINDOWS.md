@@ -193,8 +193,9 @@ their pages come from the extension, which knows.
 
 Double-click `%LOCALAPPDATA%\xrnmoni\app\windows\update.bat`. It asks this PC's own hub for
 its **Windows** file and, if that is newer, downloads it, checks its SHA-256 and installs it.
-Otherwise it says **Up to date**. The settings and unsent events stay. Under **Devices** the
-dashboard shows **Update** and the version when a newer one waits.
+Otherwise it says **Up to date**. It takes nothing over plain `http://`, except from a hub on
+this PC. The settings and unsent events stay. Under **Devices** the dashboard shows **Update**
+and the version when a newer one waits.
 
 Without `update.bat` (1.2.3 and older), or with a newer copy of the folder: run its
 `windows\install.bat`.

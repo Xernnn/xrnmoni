@@ -579,6 +579,15 @@ class UpdaterTest(unittest.TestCase):
             self.assertIn("not one this version understands", out)
         self.assertEqual({"/xrnmoni/api/downloads"}, set(self.seen))
 
+    def test_a_plain_http_hub_that_isnt_this_pc_is_asked_nothing(self):
+        for url in ("http://192.0.2.7:5240/xrnmoni", "HTTP://hub.invalid/xrnmoni", "http://localhost.hub.invalid"):
+            code, out = self.update(url=url)
+            self.assertEqual((1, 1), (code, len(out.strip().splitlines())), out)
+            self.assertIn("is plain HTTP", out)
+        # https is never held up by it, whatever the address; nor is a hub on this PC
+        for url in ("https://hub.invalid/xrnmoni", "HTTPS://127.0.0.1:9/xrnmoni", "http://localhost:9", "http://[::1]:9"):
+            self.assertNotIn("plain HTTP", self.update(url=url)[1])
+
     def test_what_it_says_when_it_cannot(self):
         self.assertIn("refuses this PC's token", self.update(token="xrnmoni_old")[1])
         self.assertIn("No answer from the hub", self.update(url="http://127.0.0.1:9/xrnmoni")[1])
@@ -591,6 +600,19 @@ class UpdaterTest(unittest.TestCase):
         self.assertIn("no Windows file", self.update()[1])
         self.files = {"hello": "a page of something else"}
         self.assertIn("not as an xrnmoni hub", self.update()[1])
+
+
+class PlainHttpTest(unittest.TestCase):
+    def test_the_updater_refuses_plain_http_before_it_asks_anything(self):
+        # The package and the SHA-256 it is checked against came over the same plain connection:
+        # anyone on the way could swap both, and the update ran.
+        code = "".join(line for _, line in code_lines(os.path.join(WINDOWS, "update.ps1")))
+        rule = "if ($url -match '^\\s*http:' -and -not ([Uri]$url).IsLoopback) {\n    Fail "
+        self.assertIn(rule, code)
+        for later in ("Read-XrnConfigSecret", "Invoke-WebRequest"):
+            self.assertLess(code.index(rule), code.index(later))
+        self.assertNotRegex("https://hub.example/xrnmoni", r"(?i)^\s*http:")   # an https hub never meets the rest
+        self.assertIn("if ($uri.Scheme -eq 'http' -and -not $uri.IsLoopback)", read("install.ps1"))   # the same rule
 
 
 class UpdateBatTest(unittest.TestCase):
