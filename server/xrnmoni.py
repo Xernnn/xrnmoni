@@ -166,6 +166,7 @@ CODE_LETTERS = "23456789ABCDEFGHJKMNPQRSTVWXYZ"
 CODE = re.compile(f"[{CODE_LETTERS}]{{8}}")
 CODE_S = 3600  # how long one works: time to set the device up in
 DOWNLOAD_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,120}")
+LINK_KEY = re.compile(r"([0-9]{1,12})\.([0-9a-f]{32})")  # until when, and the hub's word for it
 DOWNLOAD_TYPES = {
     ".apk": "application/vnd.android.package-archive",
     ".zip": "application/zip",
@@ -1471,10 +1472,10 @@ class Downloads:
         """The file a signed link names, or None: a made-up, changed or run-out link opens nothing."""
         if not DOWNLOAD_NAME.fullmatch(name) or not self.kind(name):
             return None
-        expires, _, mac = (key or "").partition(".")
-        if not expires.isdigit() or int(expires) < (now or time.time()):
+        key = LINK_KEY.fullmatch(key or "")
+        if not key or int(key[1]) < (now or time.time()):
             return None
-        if not hmac.compare_digest(mac, self.mac(name, int(expires))):
+        if not hmac.compare_digest(key[2], self.mac(name, int(key[1]))):
             return None
         path = os.path.join(self.folder, name)
         return path if os.path.isfile(path) else None

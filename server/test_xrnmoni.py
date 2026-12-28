@@ -1586,6 +1586,14 @@ class DownloadsTest(HubTest):
                     f"downloads/..%2Fxrnmoni.db?k={key}", f"downloads/.partial.apk?k={key}"):
             self.assertIn(self.call("GET", "/" + bad, auth=None)[0], (403, 404), bad)
 
+    def test_a_link_with_a_key_that_couldnt_be_one_is_answered_like_any_wrong_one(self):
+        # Anyone can ask: each of these left a traceback in the log and the caller without an answer.
+        name = "/downloads/xrnmoni-1.1.0.apk"
+        with unittest.mock.patch("sys.stderr", new_callable=io.StringIO) as log:
+            for key in (f"{int(time.time()) + 60}.%C3%A9", "%C2%B2.x", "9" * 5000 + ".x", ".", ""):
+                self.assertEqual(403, self.call("GET", f"{name}?k={key}", auth=None)[0], key[:30])
+        self.assertNotIn("Traceback", log.getvalue())
+
     def test_no_downloads_folder_is_an_empty_list(self):
         import shutil
         shutil.rmtree(os.path.join(self.data, "downloads"))
