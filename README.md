@@ -646,7 +646,8 @@ covers. The hub keeps each device's newest `status` per part (`statuses` table) 
   dated ahead can't hide what comes next;
   `type` lower-case letters, digits, `_` or `-`; text fields are strings (cut to
   200 characters for `app`, 1000 for `title`, 4000 for `url`).
-- Up to 10,000 events and 8 MB per post; `Content-Encoding: gzip` is accepted.
+- Up to 10,000 events and 8 MB per post; `Content-Encoding: gzip` is accepted, and counts as
+  what it unpacks to, here and against the day's 64 MB.
 - `version` (optional, up to 40 characters) is the agent's; the Devices page shows it.
 - A post with `"events": []` checks a token: `200` for one the hub takes, `401` for a
   wrong or revoked one. The installers and the phone's Save use it. Every `200` names the
