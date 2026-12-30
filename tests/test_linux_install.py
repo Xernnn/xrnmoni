@@ -53,6 +53,7 @@ class InstallTest(unittest.TestCase):
 
     def install(self, *args, code=0):
         env = dict(os.environ, HOME=self.home, XDG_CONFIG_HOME=self.config_home,
+                   XDG_DATA_HOME=os.path.join(self.home, "data"),
                    XRNMONI_VENV=self.venv, PATH=self.bin + os.pathsep + os.environ["PATH"])
         env.pop("XRNMONI_CONFIG", None)
         r = subprocess.run(["bash", INSTALL, *args], env=env, capture_output=True, text=True)
@@ -106,6 +107,26 @@ class InstallTest(unittest.TestCase):
         with open(config, "rb") as f:
             self.assertEqual(tomllib.load(f)["bridge_secret"], cfg["bridge_secret"])  # kept
         self.assertEqual(self.calls()[-1], "systemctl --user restart xrnmoni-agent.service")
+
+    def test_the_extension_has_a_folder_that_stays_across_updates(self):
+        # The browser loaded it from the unpacked bundle: a newer bundle, in a new folder, left the
+        # browser with the old extension, and deleting the old bundle left it with none.
+        folder = os.path.join(self.home, "data", "xrnmoni", "extension")
+        os.makedirs(folder)
+        with open(os.path.join(folder, "gone.js"), "w") as f:
+            f.write("// of an older version")
+        out = self.install()
+        self.assertIn(folder, out)
+        for name in ("manifest.json", "background.js", os.path.join("icons", "icon128.png")):
+            with open(os.path.join(ROOT, "extension", name), "rb") as a, open(os.path.join(folder, name), "rb") as b:
+                self.assertEqual(a.read(), b.read())
+        self.assertFalse(os.path.exists(os.path.join(folder, "gone.js")))
+        self.assertEqual(["extension"], os.listdir(os.path.dirname(folder)))
+        # where the agent looks for the version on disk
+        import agent
+        self.assertEqual(agent.VERSION, agent.extension_version("linux", {"XDG_DATA_HOME": os.path.join(self.home, "data")}))
+        self.install()                      # and again, over itself
+        self.assertTrue(os.path.exists(os.path.join(folder, "manifest.json")))
 
     def test_the_hub_token_and_name_given_start_it_at_once(self):
         token = "xrnmoni_0a1b2c3d_" + "Q" * 43
@@ -193,6 +214,7 @@ class InstallTest(unittest.TestCase):
 
     def test_an_unknown_option_changes_nothing(self):
         env = dict(os.environ, HOME=self.home, XDG_CONFIG_HOME=self.config_home,
+                   XDG_DATA_HOME=os.path.join(self.home, "data"),
                    XRNMONI_VENV=self.venv, PATH=self.bin + os.pathsep + os.environ["PATH"])
         r = subprocess.run(["bash", INSTALL, "--hubb", "x"], env=env, capture_output=True, text=True)
         self.assertEqual(r.returncode, 2)

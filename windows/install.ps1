@@ -5,14 +5,15 @@
 #   powershell -ExecutionPolicy Bypass -File install.ps1
 #
 # It asks for the hub's address and this PC's device token, in that order (the Get page on the
-# hub shows both), and checks the token with the hub before changing anything: the hub's answer
-# also names the PC. Then:
+# hub shows both), and checks them with the hub before changing anything, asking again on the
+# spot for an address that doesn't answer or a token the hub refuses, also on an update: the
+# hub's answer also names the PC. Then:
 #   1. finds Python 3.10+ (or installs it for this user with winget),
 #   2. copies the agent to %LOCALAPPDATA%\xrnmoni\app and makes a venv beside it,
 #   3. writes %APPDATA%\xrnmoni\config.toml (the token and the extension's secret sealed with
 #      DPAPI for this account, so Notepad shows neither),
 #   4. registers the task "xrnmoni agent", which starts it at every logon with no window,
-#   5. starts it now.
+#   5. starts it now, and ends once the hub has taken a report from it (or says what is wrong).
 # Run it again to update (from a newer copy of the folder) or to change the settings
 # (-Reconfigure; -BridgeOrigin <origin> adds a browser's extension). Every question can be
 # answered on the command line instead:
@@ -51,19 +52,42 @@ $ErrorActionPreference = 'Stop'
 $src = Split-Path $PSScriptRoot -Parent      # the xrnmoni folder this script came from
 
 function Step([string]$Text) { Write-Host "`n== $Text" -ForegroundColor Cyan }
-function Fail([string]$Text) { Write-Host $Text -ForegroundColor Red; exit 1 }
+
+# Once an update has turned the tasks off, whatever ends this script turns them on again and
+# starts what is there: a file held by an antivirus used to leave xrnmoni off for good.
+$script:tasksOff = $false
+function Restore-XrnTasks {
+    if (-not $script:tasksOff) { return }
+    $script:tasksOff = $false
+    foreach ($t in @(Get-XrnTasks)) {
+        try {
+            Enable-ScheduledTask -TaskName $t.TaskName | Out-Null
+            Start-ScheduledTask -TaskName $t.TaskName
+        } catch {
+            Write-Host "The task '$($t.TaskName)' could not be turned on again: $($_.Exception.Message)" -ForegroundColor Red
+        }
+    }
+}
+function Fail([string]$Text) { Write-Host $Text -ForegroundColor Red; Restore-XrnTasks; exit 1 }
+trap {
+    $was = $script:tasksOff
+    Write-Host "`nThe install stopped: $($_.Exception.Message)" -ForegroundColor Red
+    Restore-XrnTasks
+    if ($was -and $hadTasks) { Write-Host 'xrnmoni is on again. Close its other windows and double-click install.bat again.' -ForegroundColor Red }
+    exit 1
+}
 
 # "Run as administrator" in the child's standard account runs this as the administrator who
 # typed the password: everything would go to that account, and the child's would record nothing.
 if (Test-XrnElevated) { Fail "Double-click install.bat in the child's account; don't use Run as administrator." }
 
 # --- 0. Settings -----------------------------------------------------------------------------
-# The hub's address, then the token, as the Get page gives them, and the token checked with
-# the hub before anything is changed: a token the hub refuses, or an address that isn't the
-# hub, ends the install with this PC as it was. On an update the running copy goes on with its
-# settings; on a first install nothing is written, so the next double-click asks again.
-# Ask only for what isn't known yet, or for everything with -Reconfigure; what the command
-# line gives wins. Settings added to config.toml by hand are kept.
+# The hub's address, then the token, as the Get page gives them, and both checked with the hub
+# before anything is changed. What the hub doesn't take is asked for again here, on a first
+# install and an update alike: a double-click has no way to say -Reconfigure. What the command
+# line gives wins, and isn't asked again: then a refusal ends the install with this PC as it
+# was. Ask only for what isn't known yet, or for everything with -Reconfigure. Settings added
+# to config.toml by hand are kept.
 Step 'Settings'
 function Read-Plain([string]$Prompt, [string]$Default) {
     $shown = $Prompt
@@ -90,6 +114,17 @@ function Read-HubUrl([string]$Default) {
     Fail 'No hub address given: the Get page on the hub shows it.'
 }
 
+function Read-DeviceToken([string]$Prompt) {
+    # Pasted from the Get page on this same PC, so it is shown as it is typed.
+    $v = "$(Read-Host $Prompt)".Trim()
+    if ($v -match '^[A-Za-z0-9]{4}[\s-]?[A-Za-z0-9]{4}$') {
+        # the short code the dashboard shows for a new device: the Get page trades it for the token
+        Write-Host 'That is the setup code: type it on the Get page, which then shows the token.' -ForegroundColor Yellow
+        $v = "$(Read-Host $Prompt)".Trim()
+    }
+    return $v
+}
+
 $hadTasks = @(Get-XrnTasks).Count -gt 0
 $ask = $Reconfigure -or -not (Test-Path -LiteralPath $XrnConfig)
 $url = Read-XrnConfigValue 'server_url'
@@ -102,15 +137,14 @@ $uri = ConvertTo-HubUri $url
 if (-not $uri) { Fail "'$url' is not an http:// or https:// address." }
 $url = $url.TrimEnd('/')
 
-# The token is pasted from the Get page on this same PC, so it is shown as it is typed.
 $makeToken = $false
 if ($DeviceToken) { $token = $DeviceToken.Trim() }
 elseif ($WithHub -and ($ask -or -not $token)) { $makeToken = $true }   # by this PC's hub, below
 elseif ($ask -or -not $token) {
     $prompt = 'Device token (paste it from the Get page)'
     if ($token) { $prompt += ' [Enter keeps the current one]' }
-    $typed = Read-Host $prompt
-    if ($typed -and $typed.Trim()) { $token = $typed.Trim() }
+    $typed = Read-DeviceToken $prompt
+    if ($typed) { $token = $typed }
 }
 if (-not $token -and -not $makeToken) {
     Fail 'A device token is needed: Devices on the dashboard makes one, and the Get page shows it.'
@@ -126,32 +160,40 @@ elseif ($makeToken -and ($ask -or -not $device)) {
 if (-not $device) { $device = $env:COMPUTERNAME }
 
 # Does the hub take this token? A typo used to install "fine" and record into a spool the hub
-# refused for ever, which only agent.log showed. A hub on this PC isn't running yet: it is
-# asked once it has started, below.
+# refused for ever, which only agent.log showed; no answer at all still ended in "Done.", and
+# the wrong address stayed, as the next double-click no longer asked. A hub on this PC isn't
+# running yet: it is asked once it has started, below.
 $checkAfterStart = $WithHub -and $uri.IsLoopback
 if (-not $checkAfterStart) {
-    $tries = 0
-    while ($true) {
-        $tries++
+    $nothing = 'Nothing was installed'
+    if ($hadTasks) { $nothing = 'Nothing was changed: xrnmoni goes on as before' }
+    $again = 'double-click install.bat again'
+    for ($tries = 1; ; $tries++) {
         $check = Test-XrnToken $url $token $device
         Show-XrnToken $check.Result
-        if ($check.Result -ne 'wrong address') { break }
-        if ($HubUrl -or $tries -ge 5) {
-            Fail "Nothing was changed: $url answers, but not as an xrnmoni hub. The Get page on the hub shows its address."
+        if ($check.Result -eq 'accepted') { break }
+        if ($check.Result -eq 'locked out') { Fail "$nothing. Wait 15 minutes, then $again." }
+        if ($check.Result -eq 'refused') {
+            $typed = ''
+            if (-not $DeviceToken -and $tries -lt 6) {
+                $typed = Read-DeviceToken 'Another device token (Devices on the dashboard makes one, the Get page shows it)'
+            }
+            if (-not $typed) {
+                Fail "$nothing. Copy the token again from the Get page (Devices on the dashboard makes a new one), then $again."
+            }
+            $token = $typed
+        } else {   # a wrong address, or no answer
+            if ($HubUrl -or $tries -ge 6) {
+                if ($check.Result -eq 'wrong address') {
+                    Fail "${nothing}. $url answers, but not as an xrnmoni hub. The Get page on the hub shows its address."
+                }
+                Fail "${nothing}. $url does not answer: check the address, this PC's internet and the hub, then $again."
+            }
+            Write-Host '  (Enter tries the same address again)'
+            $url = Read-HubUrl $url
+            $uri = ConvertTo-HubUri $url
         }
-        $url = Read-HubUrl $url
-        $uri = ConvertTo-HubUri $url
     }
-    $nothing = 'Nothing was installed'
-    $again = 'double-click install.bat again'
-    if ($hadTasks) {
-        $nothing = 'Nothing was changed: xrnmoni goes on as before'
-        $again = 'run install.bat -Reconfigure'
-    }
-    if ($check.Result -eq 'refused') {
-        Fail "$nothing. Copy the token again from the Get page (Devices on the dashboard makes a new one), then $again."
-    }
-    if ($check.Result -eq 'locked out') { Fail "$nothing. Wait 15 minutes, then $again." }
     if ($check.Device) { $device = $check.Device }   # the name the hub files its posts under
 }
 if ($uri.Scheme -eq 'http' -and -not $uri.IsLoopback) {
@@ -231,6 +273,7 @@ if ($UseExe) {
 Step 'Program'
 # An update: turn the tasks off (registering them again below turns them on), or their
 # 5-minute repetition could start the agent again while its files are being replaced.
+$script:tasksOff = $true
 foreach ($t in @(Get-XrnTasks)) { Disable-ScheduledTask -TaskName $t.TaskName | Out-Null }
 if (@(Get-XrnProcesses).Count -gt 0) {
     Write-Host 'Stopping the running copy first...'
@@ -243,41 +286,34 @@ if (-not $fromInstalled) {
     $dirs = @('windows')
     if (-not $UseExe) { $dirs += 'agent' }
     if (-not $UseExe -and -not (Test-Path (Join-Path $src 'agent\agent.py'))) { Fail "No agent\agent.py next to $PSScriptRoot." }
-    if (Test-Path $XrnApp) { Remove-Item -Recurse -Force $XrnApp }
     foreach ($d in $dirs) {   # their files only: not windows\build, windows\dist
-        New-Item -ItemType Directory -Force -Path (Join-Path $XrnApp $d) | Out-Null
-        Get-ChildItem -LiteralPath (Join-Path $src $d) -File |
-            Where-Object { $_.Name -ne 'config.toml' -and $_.Name -ne 'token.txt' } |
-            Copy-Item -Destination (Join-Path $XrnApp $d)
-    }
-    # The administrator's steps (private-windows.bat and .ps1) go along, so they are on this PC
-    # later too, whatever became of the folder this was installed from.
-    $adminSrc = Join-Path $src 'windows\admin'
-    if (Test-Path -LiteralPath $adminSrc) {
-        Copy-Item -Recurse -Path $adminSrc -Destination (Join-Path $XrnApp 'windows\admin')
+        Copy-XrnFolder (Join-Path $src $d) (Join-Path $XrnApp $d) @('/LEV:1', '/XF', 'config.toml', 'token.txt')
     }
     if ($WithHub -and (Test-Path (Join-Path $src 'server'))) {
-        Copy-Item -Recurse -Path (Join-Path $src 'server') -Destination (Join-Path $XrnApp 'server')
-        Get-ChildItem -LiteralPath (Join-Path $XrnApp 'server') -Recurse -Force -Directory -Filter '__pycache__' |
-            Remove-Item -Recurse -Force
+        Copy-XrnFolder (Join-Path $src 'server') (Join-Path $XrnApp 'server') @('/XD', '__pycache__')
     }
+    if ($UseExe -and (Test-Path (Join-Path $XrnApp 'agent'))) { Remove-Item -Recurse -Force (Join-Path $XrnApp 'agent') }
     Write-Host "Copied to $XrnApp"
+}
+# The administrator's step isn't copied: this account could change it here, and a parent would then
+# run whatever it had become as administrator. Earlier installers did copy it.
+foreach ($name in 'private-windows.bat', 'private-windows.ps1') {
+    $old = Join-Path $XrnApp "windows\admin\$name"
+    if (Test-Path -LiteralPath $old -PathType Leaf) { Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue }
 }
 # The extension gets a folder of its own that stays put across updates, so the browser
 # keeps loading it from the same place.
 $extSource = Join-Path $src 'extension'
 if ((Test-Path (Join-Path $extSource 'manifest.json')) -and
     (Resolve-Path $extSource).Path.TrimEnd('\') -ine $XrnExtension.TrimEnd('\')) {
-    if (Test-Path $XrnExtension) { Remove-Item -Recurse -Force $XrnExtension }
-    Copy-Item -Recurse -Path $extSource -Destination $XrnExtension
+    Copy-XrnFolder $extSource $XrnExtension
 }
 if ($WithHub -and -not (Test-Path $XrnHubScript)) { Fail "No server\xrnmoni.py in ${src}, so this copy has no hub." }
 
 if ($UseExe) {
     $exeDir = Split-Path $exeSource -Parent     # the exe and its _internal folder
     if ((Resolve-Path $exeDir).Path.TrimEnd('\') -ine $XrnBin.TrimEnd('\')) {
-        if (Test-Path $XrnBin) { Remove-Item -Recurse -Force $XrnBin }
-        Copy-Item -Recurse -Path $exeDir -Destination $XrnBin
+        Copy-XrnFolder $exeDir $XrnBin
     }
     Write-Host "Installed $XrnExe"
 } elseif (Test-Path $XrnBin) {
@@ -316,7 +352,7 @@ if ($WithHub) {
 # --- 4. Config -------------------------------------------------------------------------------
 Step 'Config'
 if ($makeToken) {
-    $r = Invoke-Native $XrnVenvPy @($XrnHubScript, 'token', 'add', $device, '--data', $XrnHubData)
+    $r = Invoke-Native $XrnVenvPy @($XrnHubScript, 'token', 'add', $device, '--again', '--data', $XrnHubData)
     if ($r.Code -ne 0) { Fail "Could not make a device token: $($r.Output)" }
     $token = (($r.Output -split "`n") | Where-Object { $_ -match '^xrnmoni_' } | Select-Object -First 1)
     Write-Host "Made a device token for '$device' on this PC's hub."
@@ -396,11 +432,13 @@ try {
         Register-XrnTask $XrnHubTask $XrnPythonw $hubCmd 'xrnmoni hub: keeps what the agents report.'
         $tasks += $XrnHubTask
     }
+    $script:tasksOff = $false   # registering them turned them on
     if (Test-Path -LiteralPath $XrnStartup) { Remove-Item -LiteralPath $XrnStartup -Force }
     Write-Host "Registered: $($tasks -join ', ') (at logon, no window, as $(Get-XrnUserId), not elevated)."
 } catch {
     # Some managed PCs don't let users make tasks. A Startup-folder shortcut still starts the
     # agent at logon, but nothing restarts it if it stops.
+    Restore-XrnTasks
     Write-Host "Could not register the logon task ($($_.Exception.Message)). Using a Startup-folder shortcut instead." -ForegroundColor Yellow
     $shell = New-Object -ComObject WScript.Shell
     $lnk = $shell.CreateShortcut($XrnStartup)
@@ -416,9 +454,10 @@ if ($NoStart) {
     exit 0
 }
 Step 'Starting'
+$since = Get-XrnNow
 & (Join-Path $PSScriptRoot 'start.ps1')
-$started = $LASTEXITCODE -eq 0
-$done = $started
+$posted = 'not started'
+if ($LASTEXITCODE -eq 0) { $posted = 'started' }
 if ($checkAfterStart) {
     # the hub on this PC takes a moment to start listening
     $check = Test-XrnToken $url $token $device
@@ -428,12 +467,31 @@ if ($checkAfterStart) {
     }
     Show-XrnToken $check.Result
     if ($check.Device) { $device = $check.Device }
-    if (@('refused', 'locked out', 'wrong address') -contains $check.Result) { $done = $false }
 }
+# A process that appeared isn't an agent that records: it ends here only once the hub has taken
+# a post from it. "Done." used to follow a start that an antivirus ended a second later.
+if ($posted -eq 'started') {
+    Write-Host 'Waiting for the hub to take the first report (up to a minute)...'
+    $posted = Wait-XrnPost $since
+}
+$done = $posted -eq 'ok'
 
-if ($done) { Write-Host "`nDone." -ForegroundColor Green }
-elseif ($started) { Write-Host "`nInstalled, but the hub on this PC refuses its token: see the line above." -ForegroundColor Red }
-else { Write-Host "`nInstalled, but xrnmoni did not start: see the lines above, and the log below." -ForegroundColor Red }
+if ($done) { Write-Host "`nDone. The hub has this PC's first report." -ForegroundColor Green }
+else {
+    $why = switch ($posted) {
+        'stopped'     { 'it started and stopped again. An antivirus may have taken it: allow the folder below, then double-click install.bat again.' }
+        'refused'     { 'the hub refuses its token. Double-click install.bat again.' }
+        'unreachable' { 'this window reaches the hub and the agent does not. An antivirus or firewall may be stopping it: allow the folder below.' }
+        'silent'      { 'it runs, but the hub has nothing from it after a minute.' }
+        default       { 'it did not start.' }
+    }
+    Write-Host "`nInstalled, but not recording yet: $why" -ForegroundColor Red
+    Write-Host "  Folder:  $XrnHome"
+    $logFile = Join-Path $XrnLogs 'agent.log'
+    if (Test-Path -LiteralPath $logFile) {
+        Get-Content -LiteralPath $logFile -Tail 6 -Encoding UTF8 | ForEach-Object { Write-Host "    $_" }
+    }
+}
 Write-Host "  Hub:     $url"
 Write-Host "  Device:  $device"
 Write-Host "  Config:  $XrnConfig"
@@ -445,10 +503,6 @@ if ($WithHub) {
     Write-Host "  Hub log: $(Join-Path $XrnHubData 'xrnmoni.log')"
     Write-Host "  Sign-in for the dashboard (once):  & `"$XrnVenvPy`" `"$XrnHubScript`" user add <name> --data `"$XrnHubData`""
 }
-$privateBat = Join-Path $XrnApp 'windows\admin\private-windows.bat'
-if (Test-Path -LiteralPath $privateBat) {
-    Write-Host "  To close private windows (it asks for an administrator's password): $privateBat"
-}
-Write-Host '  Check on it any time with windows\status.bat.'
+Write-Host "  Check on it: status.bat; a newer version: update.bat; both in $(Join-Path $XrnApp 'windows')"
 if (-not $done) { exit 1 }
 exit 0

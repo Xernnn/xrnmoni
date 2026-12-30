@@ -6,6 +6,7 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
+import java.net.URLDecoder
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
@@ -41,14 +42,17 @@ sealed interface Sent {
 }
 
 /**
- * The hub's address as kept: https only, without a trailing slash, or null. Plain http only to this
+ * The hub's address as kept, from what was typed or copied from the browser: https only, without a
+ * trailing slash, the Get page's own name or what follows a ? or #; or null. Plain http only to this
  * phone itself or to an emulator's host, and only where [local] allows it (debug builds, tests).
  */
 fun hubAddress(text: String, local: Boolean): String? {
-    val t = text.trim().trimEnd('/')
+    val typed = text.trim().substringBefore('#').substringBefore('?').trimEnd('/').removeSuffix("/get").trimEnd('/')
+    val named = "://" in typed
+    val t = if (named) typed else "https://$typed"
     val uri = runCatching { URI(t) }.getOrNull() ?: return null
     val host = uri.host ?: return null
-    if (uri.userInfo != null || uri.query != null || uri.fragment != null) return null
+    if (uri.userInfo != null || !named && '.' !in host) return null
     return when (uri.scheme?.lowercase()) {
         "https" -> t
         "http" -> t.takeIf { local && host in LOCAL_HOSTS }
@@ -62,6 +66,24 @@ private val LOCAL_HOSTS = setOf("127.0.0.1", "localhost", "10.0.2.2")
 fun isDeviceToken(text: String): Boolean = DEVICE_TOKEN.matches(text)
 
 private val DEVICE_TOKEN = Regex("xrnmoni_[0-9a-f]{8}_[A-Za-z0-9_-]{43}")
+
+/** The hub and the token the Get page's "Open in app" hands over. */
+data class SetupLink(val hub: String, val token: String)
+
+/**
+ * `xrnmoni://setup?hub=…&token=…`, or null for anything else. Any page can open such a link, so it is
+ * only ever filled in: nothing changes until Save is tapped with the address in sight.
+ */
+fun setupLink(link: String?, local: Boolean): SetupLink? {
+    val uri = runCatching { URI(link.orEmpty()) }.getOrNull() ?: return null
+    if (uri.scheme != "xrnmoni" || uri.host != "setup") return null
+    val given = uri.rawQuery.orEmpty().split('&').associate {
+        it.substringBefore('=') to runCatching { URLDecoder.decode(it.substringAfter('=', ""), "UTF-8") }.getOrDefault("")
+    }
+    val hub = hubAddress(given["hub"].orEmpty(), local) ?: return null
+    val token = given["token"].orEmpty().takeIf(::isDeviceToken) ?: return null
+    return SetupLink(hub, token)
+}
 
 /**
  * Sends the outbox to the hub, oldest first, in batches of [BATCH], as the desktop agent's Sender

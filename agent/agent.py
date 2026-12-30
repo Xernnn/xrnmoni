@@ -56,7 +56,7 @@ else:
 
 # The agent's version, sent with every post (the hub shows it on its Devices page). Keep it
 # with the extension's (extension/manifest.json) when releasing.
-VERSION = "1.2.3"
+VERSION = "1.3.0"
 
 
 def log(msg):
@@ -83,6 +83,15 @@ def valid_id(value):
     return isinstance(value, str) and bool(_ID.fullmatch(value))
 
 
+def whole(value):
+    """Text without halves of a character: a page that cuts its title in the middle of an emoji
+    leaves one, and an older hub never answers a post that holds it, so the same batch would be
+    sent again for ever."""
+    if not isinstance(value, str) or value.isascii():
+        return value
+    return value.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+
+
 BOOT_ROUND_S = 10
 
 
@@ -98,16 +107,48 @@ def boot_event(device, boot_time, boot_id=None):
 DEVICE_NAME = re.compile(r"[^\x00-\x1f\x7f]{1,64}")
 
 PRIVATE = "Private"
-# What browsers put in a private window's title: Firefox and Zen "... Private Browsing", Chromium
-# "(Incognito)", Edge "InPrivate", Brave "(Private)". Such a window is recorded as its app and its
-# time with PRIVATE for the title, never the page it shows. A page that merely mentions one of these
-# loses its title too, which errs the right way.
+# A private browser window is recorded as its app and its time with PRIVATE for the title, never the
+# page it shows. Edge puts "[InPrivate]" in its title, in every language, and Firefox "Private
+# Browsing". A page that merely mentions one of these loses its title too, which errs the right way.
+# A small window of Edge's (developer tools, a web app) says neither its name nor this.
 PRIVATE_TITLE = re.compile(r"private browsing|incognito|inprivate|\(private\)", re.IGNORECASE)
+# Chrome and the browsers made from it give a private window the title of an ordinary one, so none of
+# their titles is kept: the page and its title come from the extension, which knows. By process
+# (Windows; browser.exe is Coc Coc's and Yandex's) or window class (Linux, where an installed web
+# app's is "chrome-<site>-<profile>").
+CHROMIUM = re.compile(r"(?:(?:com\.google\.|google-)?chrome|(?:org\.chromium\.)?chromium"
+                      r"|(?:com\.)?brave(?:\.browser)?|(?:com\.)?vivaldi(?:\.vivaldi)?"
+                      r"|(?:com\.)?opera(?:\.opera)?|arc|thorium|whale|browser)(?:-.*)?")
+# Firefox and the browsers made from it end an ordinary window's title with their name alone, and a
+# private one's with more, in the browser's language ("Mozilla Firefox duyet web rieng tu").
+FIREFOX = {"firefox", "firefox-esr", "org.mozilla.firefox", "zen", "zen-alpha", "zen-browser",
+           "app.zen_browser.zen", "librewolf", "floorp", "waterfox"}
+FIREFOX_NAMES = {"mozilla firefox", "firefox", "mozilla firefox esr", "firefox esr",
+                 "firefox developer edition", "firefox nightly", "nightly", "zen browser", "zen",
+                 "librewolf", "floorp", "ablaze floorp", "waterfox"}
+EDGE = {"msedge", "microsoft-edge", "microsoft-edge-stable", "com.microsoft.edge"}
+EDGE_END = re.compile(r"microsoft\u200b? edge(?: \w+)?$")
 
 
-def private_title(title):
-    """The title to keep for a window: PRIVATE for a private browser window, else the title."""
-    return PRIVATE if title and PRIVATE_TITLE.search(title) else title
+def browser_name(app):
+    """An app as the lists of browsers have it: no folder, no .exe, small letters."""
+    name = (app or "").lower().rsplit("\\", 1)[-1].rsplit("/", 1)[-1]
+    return name[:-4] if name.endswith(".exe") else name
+
+
+def kept_title(app, title):
+    """The title to keep for a window: PRIVATE for a private browser window, "" where the browser
+    doesn't say whether it is one, else the title."""
+    name = browser_name(app)
+    if CHROMIUM.fullmatch(name):
+        return ""
+    if title and PRIVATE_TITLE.search(title):
+        return PRIVATE
+    if title and name in EDGE and not EDGE_END.search(title.lower()):
+        return ""
+    if title and name in FIREFOX and title.lower().rsplit(" \u2014 ", 1)[-1] not in FIREFOX_NAMES:
+        return PRIVATE if any(n in title.lower() for n in ("mozilla firefox", "zen browser")) else ""
+    return title
 
 
 def default_spool_path(platform=sys.platform, env=os.environ, home=os.path.expanduser("~")):
@@ -117,6 +158,21 @@ def default_spool_path(platform=sys.platform, env=os.environ, home=os.path.expan
     else:
         base = env.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state")
     return os.path.join(base, "xrnmoni", "spool.sqlite")
+
+
+def extension_version(platform=sys.platform, env=os.environ, home=os.path.expanduser("~")):
+    """The version of the extension in the folder the installers keep it in, where the browser
+    loads it from (windows/install.ps1, linux/install.sh), or None when there is none."""
+    if platform.startswith("win"):
+        base = env.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
+    else:
+        base = env.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
+    try:
+        with open(os.path.join(base, "xrnmoni", "extension", "manifest.json"), encoding="utf-8") as f:
+            version = json.load(f).get("version")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return version if isinstance(version, str) else None
 
 
 PROTECTED = "dpapi:"
@@ -179,7 +235,29 @@ class Spool:
         self._lock = threading.Lock()
         if path != ":memory:":
             os.makedirs(os.path.dirname(os.path.abspath(path)), mode=0o700, exist_ok=True)
-        self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        try:
+            self._open()
+        except sqlite3.OperationalError:
+            raise                        # in use, no room, no rights: not the file's fault
+        except sqlite3.DatabaseError as e:
+            self._put_aside(e)
+            self._open()
+
+    def _put_aside(self, why):
+        """A damaged file (a power cut) must not end every start from here on: it is kept beside a
+        new one as .damaged, in place of an earlier one."""
+        self._db.close()
+        for end in ("-wal", "-shm"):
+            if os.path.exists(self.path + end):
+                os.remove(self.path + end)
+        os.replace(self.path, self.path + ".damaged")
+        log(f"[spool] {self.path} is damaged ({why}): kept as {self.path}.damaged, a new one started")
+
+    def _open(self):
+        self._db = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
+        found = self._db.execute("PRAGMA quick_check(1)").fetchone()[0]
+        if found != "ok":
+            raise sqlite3.DatabaseError(found)
         self._db.execute("PRAGMA journal_mode=WAL")
         # WAL with NORMAL: a crash of the agent loses nothing committed; only a power cut can
         # lose the last commits. FULL synced every tick's state to disk, ~43,000 times a day.
@@ -193,9 +271,13 @@ class Spool:
     def add(self, events, now=None):
         # the age cap counts from here: how long an event has waited, not how old it is
         now = time.time() if now is None else now
-        rows = [(now, json.dumps(e)) for e in events]
-        with self._lock:
-            self._db.executemany("INSERT INTO outbox (ts, event) VALUES (?, ?)", rows)
+        self._at_once("INSERT INTO outbox (ts, event) VALUES (?, ?)", [(now, json.dumps(e)) for e in events])
+
+    def _at_once(self, sql, rows):
+        """[sql] for each of [rows] as one commit: each on its own writes its pages again."""
+        with self._lock, self._db:   # commits, or takes all of it back
+            self._db.execute("BEGIN")
+            self._db.executemany(sql, rows)
 
     def peek(self, n):
         with self._lock:
@@ -204,8 +286,7 @@ class Spool:
         return [(seq, json.loads(event)) for seq, event in rows]
 
     def remove(self, seqs):
-        with self._lock:
-            self._db.executemany("DELETE FROM outbox WHERE seq = ?", [(s,) for s in seqs])
+        self._at_once("DELETE FROM outbox WHERE seq = ?", [(s,) for s in seqs])
 
     def trim(self, now=None):
         """Apply the cap (spool_max_days unsent, spool_max_rows); returns how many events
@@ -287,7 +368,7 @@ class Sender(threading.Thread):
         self.url = f"{cfg.server_url.rstrip('/')}/api/events"
         self.headers = {"Authorization": f"Bearer {cfg.token}"}
         self.session = requests.Session()
-        self.timeout = 10
+        self.timeout = 30   # the hub may be an old phone; it takes the batch however late it answers
         self.wake = threading.Event()
         self.stopping = False
         self._send_lock = threading.Lock()   # one batch in flight: the thread's, or flush()'s
@@ -316,6 +397,7 @@ class Sender(threading.Thread):
                 json.dump({"hub": state, "code": code, "at": now}, f)
             os.replace(tmp, self.state_path)
         except OSError as e:
+            self._state_written = None   # Windows: somebody is reading it. Again at the next answer.
             log(f"[sender] could not write {self.state_path}: {e}")
 
     def put(self, event):
@@ -333,6 +415,7 @@ class Sender(threading.Thread):
 
     def _post(self, events, timeout=None):
         """POST events; returns "ok", "keep" or "refused"."""
+        events = [{key: whole(value) for key, value in e.items()} for e in events]
         body = {"device": self.cfg.device, "os": OS_NAME, "version": VERSION, "events": events}
         try:
             r = self.session.post(self.url, json=body, headers=self.headers,
@@ -477,15 +560,10 @@ class Status:
         self.put_many(events)
 
 
-# The browsers the extension runs in, by process (Windows) or window class (Linux).
-BROWSERS = {"chrome", "msedge", "brave", "vivaldi", "opera", "chromium", "chromium-browser",
-            "google-chrome", "brave-browser", "microsoft-edge", "firefox", "firefox-esr", "zen",
-            "zen-alpha", "zen-browser", "librewolf", "floorp", "waterfox"}
-
-
 def is_browser(app):
-    name = (app or "").lower().rsplit("\\", 1)[-1].rsplit("/", 1)[-1]
-    return (name[:-4] if name.endswith(".exe") else name) in BROWSERS
+    """Whether the extension runs in this app."""
+    name = browser_name(app)
+    return name in FIREFOX or name in EDGE or bool(CHROMIUM.fullmatch(name))
 
 
 class ExtensionWatch:
@@ -535,8 +613,13 @@ class BrowserBridge(ThreadingHTTPServer):
     sleep interval of the agent is cut out (the tracker passed in knows them).
     """
 
-    def __init__(self, cfg, sender, tracker=None, watch=None):
+    # Elsewhere it lets a restarted agent have its port back at once; on Windows, which does that
+    # anyway, it would let another account's agent have the port at the same time.
+    allow_reuse_address = not sys.platform.startswith("win")
+
+    def __init__(self, cfg, sender, tracker=None, watch=None, extension=None):
         self.cfg = cfg
+        self.extension = extension   # the version on disk: an older one in the browser reloads
         self.sender = sender
         self.tracker = tracker
         self.watch = watch   # an ExtensionWatch, told of each accepted post
@@ -564,6 +647,7 @@ MAX_BODY = 256 * 1024
 # with unread data is reset on Windows, and the sender may lose the answer.
 DRAIN_LIMIT = 4 * 1024 * 1024
 MAX_ITEMS = 100
+MAX_URL = 8192   # an address longer than this loses its query first, then its end
 MAX_SPAN = 86400.0
 EARLIEST = 946684800.0  # 2000-01-01
 
@@ -592,7 +676,7 @@ def browser_item(it, now, keep_query=False):
     if not EARLIEST <= start <= end <= now + 300 or end - start > MAX_SPAN:
         raise ValueError("ts_start/ts_end out of range")
     url, title = it.get("url"), it.get("title")
-    if url is not None and (not isinstance(url, str) or len(url) > 8192):
+    if url is not None and not isinstance(url, str):
         raise ValueError("url must be a string")
     if title is not None and not isinstance(title, str):
         raise ValueError("title must be a string")
@@ -603,7 +687,7 @@ def browser_item(it, now, keep_query=False):
         url, title = None, PRIVATE
     domain = None
     if url:
-        url = clean_url(url, keep_query)
+        url = clean_url(url, keep_query and len(url) <= MAX_URL)[:MAX_URL]
         domain = (urlsplit(url).hostname or "").lower() or None
     return {"id": it.get("id") if valid_id(it.get("id")) else new_id(), "type": "browser",
             "url": url, "title": (title or "")[:1000], "domain": domain,
@@ -640,7 +724,9 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             return True
         self.server.log_once(("secret", self._origin()),
                              f"[bridge] {self._origin()} sent no or the wrong {SECRET_HEADER};"
-                             " set the extension's secret to bridge_secret from the config")
+                             " set the extension's Secret to " +
+                             ("the one install.bat prints (run it again)" if sys.platform.startswith("win")
+                              else "bridge_secret in the config"))   # sealed there on Windows
         return False
 
     def _cors(self):
@@ -729,7 +815,8 @@ class _BridgeHandler(BaseHTTPRequestHandler):
                 self.server.sender.put(piece)
                 n += 1
         body = json.dumps({"ok": True, "accepted": n,
-                           "hub": getattr(self.server.sender, "hub", None)}).encode()
+                           "hub": getattr(self.server.sender, "hub", None),
+                           "extension": self.server.extension}).encode()
         self.send_response(200)
         self._cors()
         self.send_header("Content-Length", str(len(body)))
@@ -1069,7 +1156,7 @@ class Tracker:
         except Exception as e:
             app, title = None, None
             log(f"[tracker] active-window error: {e}")
-        return ("app", now, app, private_title(title)) if app is not None else None
+        return ("app", now, app, kept_title(app, title)) if app is not None else None
 
     def tick(self):
         now = self.now()
@@ -1123,7 +1210,7 @@ def start_bridge(cfg, sender, tracker, watch, status, stop):
 
     def bind():
         try:
-            bridge = BrowserBridge(cfg, sender, tracker, watch)
+            bridge = BrowserBridge(cfg, sender, tracker, watch, extension_version())
         except OSError as e:
             return e
         holder.append(bridge)
@@ -1247,18 +1334,24 @@ def stop_reason(platform, signum):
 
 
 class TickState:
-    """The agent's last tick in the spool (every tick, so a kill loses at most that much),
-    and how it stopped. The next start reads it back (recover)."""
+    """The agent's last tick in the spool, and how it stopped. The next start reads it back
+    (recover). Written when what is open changes, else every SAVE_S: a kill loses at most that
+    much, and nothing already sent is sent again."""
 
     KEY = "last_tick"
+    SAVE_S = 10.0
 
     def __init__(self, spool, boot_id, boot_at):
         self.spool, self.boot_id, self.boot_at = spool, boot_id, boot_at
+        self.last = None   # (wall, open part) as last written
 
     def saved(self):
         return self.spool.get_state(self.KEY)
 
     def tick(self, now, elapsed, part, clean=None, awake=None):
+        if clean is None and self.last and part == self.last[1] and 0 <= now - self.last[0] < self.SAVE_S:
+            return
+        self.last = (now, part)
         self.spool.set_state(self.KEY, {"wall": now, "elapsed": elapsed, "awake": awake,
                                         "boot_id": self.boot_id, "boot_at": self.boot_at,
                                         "open": part, "clean": clean})

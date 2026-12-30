@@ -41,6 +41,13 @@ object Health {
     fun batteryOk(ignoringOptimizations: Boolean, backgroundRestricted: Boolean): Boolean =
         ignoringOptimizations && !backgroundRestricted
 
+    /**
+     * Android 15 and later refuse Usage access to an app installed from a file or a browser until
+     * "Allow restricted settings" is chosen in its App info, a choice that is only there once Usage
+     * access has been tried ([opened]) and refused. So the way there is shown then and not before.
+     */
+    fun restricted(sdk: Int, opened: Boolean, allowed: Boolean): Boolean = sdk >= 35 && opened && !allowed
+
     /** [parts] as kept between runs, one "part=state" a line. */
     fun encode(parts: Map<String, String>): String = parts.entries.joinToString("\n") { "${it.key}=${it.value}" }
 

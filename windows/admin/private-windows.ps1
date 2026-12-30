@@ -6,10 +6,10 @@
 # administrator) account can't change; chrome://policy, edge://policy and Firefox's
 # about:policies list them.
 #
-# Run it once, as an administrator: double-click private-windows.bat beside it, in any account
-# (the child's too), and Windows asks for an administrator's password; the .bat then shows how
-# each browser is set. install.bat copies this folder to %LOCALAPPDATA%\xrnmoni\app\windows\admin,
-# so it is there later too. Or, in a PowerShell opened with Run as administrator:
+# Run it once, signed in to the parent's own administrator account, from the package downloaded
+# there: double-click private-windows.bat beside it. The .bat then shows how each browser is set.
+# Never a copy in the child's account, which the child could have changed: install.bat leaves none.
+# Or, in a PowerShell opened with Run as administrator in that same account:
 #
 #   powershell -ExecutionPolicy Bypass -File windows\admin\private-windows.ps1
 #   powershell -ExecutionPolicy Bypass -File windows\admin\private-windows.ps1 -Undo

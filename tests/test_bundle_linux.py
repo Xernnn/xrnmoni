@@ -66,7 +66,8 @@ class BundleTest(unittest.TestCase):
                 f.write("#!/bin/sh\nexit 0\n")
             os.chmod(os.path.join(folder, name), stat.S_IRWXU)
         config_home = os.path.join(home, ".config")
-        env = dict(os.environ, HOME=home, XDG_CONFIG_HOME=config_home, XRNMONI_VENV=venv,
+        data_home = os.path.join(home, "data")   # never the one of whoever runs this
+        env = dict(os.environ, HOME=home, XDG_CONFIG_HOME=config_home, XDG_DATA_HOME=data_home, XRNMONI_VENV=venv,
                    PATH=stubs + os.pathsep + os.environ["PATH"])
         env.pop("XRNMONI_CONFIG", None)
         token = "xrnmoni_0a1b2c3d_" + "Q" * 43
@@ -79,6 +80,7 @@ class BundleTest(unittest.TestCase):
             exec_start = next(line for line in f if line.startswith("ExecStart="))
         args = shlex.split(exec_start.partition("=")[2])
         self.assertEqual(os.path.join(unpacked, "agent", "agent.py"), args[1])
+        self.assertTrue(os.path.exists(os.path.join(data_home, "xrnmoni", "extension", "manifest.json")))
 
 
 if __name__ == "__main__":

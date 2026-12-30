@@ -52,7 +52,7 @@ jobs:
     # way a PC reaches the home server: through a front that strips a /xrnmoni prefix
     # (windows/ci/hub_proxy.py), with the real hub behind it when server/xrnmoni.py exists.
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     env:
       HUB: http://127.0.0.1:5241/xrnmoni
       PYTHONUTF8: "1"
@@ -151,14 +151,15 @@ jobs:
 
       # The runner's account has no split token (elevated by default), which install.ps1 must
       # not take for "Run as administrator"; that would end every run here with its refusal.
-      - name: install.ps1 with a refused token, or an address that isn't the hub, changes nothing and doesn't say Done
+      - name: install.ps1 given a refused token, or an address that isn't the hub or doesn't answer, changes nothing and doesn't say Done
         shell: powershell
         run: |
           . .\windows\common.ps1
           $before = [IO.File]::ReadAllText($XrnConfig)
           $fail = @()
           $runs = @(@{ Url = $env:HUB; Token = 'xrnmoni_' + ('x' * 43); Says = 'Nothing was installed. Copy the token again' },
-                    @{ Url = 'http://127.0.0.1:5241/not-the-hub'; Token = $env:XRN_TOKEN; Says = 'answers, but not as an xrnmoni hub' })
+                    @{ Url = 'http://127.0.0.1:5241/not-the-hub'; Token = $env:XRN_TOKEN; Says = 'answers, but not as an xrnmoni hub' },
+                    @{ Url = 'http://127.0.0.1:5999/xrnmoni'; Token = $env:XRN_TOKEN; Says = 'does not answer' })
           foreach ($run in $runs) {
             $out = & .\windows\install.ps1 -HubUrl $run.Url -DeviceToken $run.Token *>&1 | Out-String
             $code = $LASTEXITCODE
@@ -211,8 +212,12 @@ jobs:
       - name: The token and the extension's secret are sealed with DPAPI in config.toml, and the agent's code unseals them
         run: python windows\ci\check.py sealed "$env:APPDATA\xrnmoni\config.toml" --token-env XRN_TOKEN
 
-      - name: The private-windows step is installed with the program, its self-elevating .bat beside the script
-        run: python windows\ci\check.py files "$env:LOCALAPPDATA\xrnmoni\app\windows\admin" private-windows.bat private-windows.ps1
+      - name: The administrator's private-windows step isn't left where the child's account can change it
+        shell: powershell
+        run: |
+          . .\windows\common.ps1
+          if (Test-Path (Join-Path $XrnApp 'windows\admin\private-windows.*')) { Write-Host '::error::it was installed'; exit 1 }
+          exit 0
 
       - name: The agent's events reach the hub through the /xrnmoni prefix, and the browser bridge feeds it
         run: |
@@ -269,33 +274,169 @@ jobs:
           powershell -ExecutionPolicy Bypass -File windows\admin\private-windows.ps1 -Undo
           if ($null -ne (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Policies\Google\Chrome' -Name IncognitoModeAvailability -ErrorAction SilentlyContinue)) { throw 'still set after -Undo' }
 
+      # The runner is an administrator Windows raises without asking. The standard account is made for
+      # this; where the runner can't start a program as it, only a warning.
+      - name: private-windows.bat asks for no rights to show, works for an administrator, and stops in a standard account
+        shell: powershell
+        run: |
+          $dir = Join-Path $env:PUBLIC 'xrnmoni-admin'   # where the other account can read it too
+          Copy-Item -Recurse windows\admin $dir
+          $bat = Join-Path $dir 'private-windows.bat'
+          $stop = 'Nothing changed: sign in to your own administrator account'
+          $fail = @()
+
+          $out = cmd /c "$bat -Status < nul" | Out-String
+          Write-Host $out
+          if ($out -match 'Windows asks' -or $out -notmatch 'DisablePrivateBrowsing\s+on') { $fail += '-Status did more than show' }
+
+          $out = cmd /c "$bat < nul" | Out-String
+          Write-Host $out
+          if ($out -match $stop) { $fail += 'it takes an administrator for a standard account' }
+          elseif ($out -match 'gave no administrator rights') { Write-Host '::warning::Windows raised nothing on this runner' }
+          elseif ($out -notmatch 'DisablePrivateBrowsing\s+off') { $fail += 'nothing was set' }
+          cmd /c "$bat -Undo < nul" | Out-Null
+
+          $password = ConvertTo-SecureString "Xr1!$([guid]::NewGuid())" -AsPlainText -Force
+          $said = "$env:RUNNER_TEMP\standard.txt"
+          try {
+            New-LocalUser -Name 'xrnstandard' -Password $password | Out-Null
+            Add-LocalGroupMember -SID 'S-1-5-32-545' -Member 'xrnstandard' -ErrorAction SilentlyContinue
+            $account = New-Object Management.Automation.PSCredential("$env:COMPUTERNAME\xrnstandard", $password)
+            $p = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList "/c $bat < nul" -Credential $account `
+              -WorkingDirectory $dir -RedirectStandardOutput $said -PassThru
+            if (-not $p.WaitForExit(60000)) { $p.Kill(); throw 'it did not end within a minute' }
+            $out = [IO.File]::ReadAllText($said)
+            if (-not $out) { throw 'it said nothing' }
+          } catch {
+            $out = ''
+            Write-Host "::warning::not tried in a standard account: $($_.Exception.Message)"
+          }
+          Write-Host $out
+          if ($out -and ($out -notmatch $stop -or $out -match 'Windows asks|DisablePrivateBrowsing')) { $fail += 'it went on in a standard account' }
+          Remove-LocalUser -Name 'xrnstandard' -ErrorAction SilentlyContinue
+          if ($fail.Count) { Write-Host "::error::$($fail -join '; ')"; exit 1 }
+          exit 0
+
       - name: Build xrnmoni-agent.exe - windowed, CA bundle inside
         shell: powershell
         run: |
           .\windows\build-exe.ps1 -Python (Get-Command python).Source
           python windows\ci\check.py exe windows\dist\xrnmoni-agent\xrnmoni-agent.exe
           if ($LASTEXITCODE) { exit 1 }
-          python windows\ci\check.py files windows\dist\xrnmoni-windows windows\install.bat windows\admin\private-windows.bat windows\admin\private-windows.ps1
+          python windows\ci\check.py files windows\dist\xrnmoni-windows windows\install.bat windows\admin\private-windows.bat windows\admin\private-windows.ps1 windows\update.bat windows\update.ps1
 
-      - name: install.ps1 -UseExe from the built package records with no Python, then uninstall -RemoveData
+      - name: install.bat alone, as Explorer opens it from inside a zip, says to extract the zip
+        shell: powershell
+        run: |
+          $alone = "$env:RUNNER_TEMP\alone"
+          New-Item -ItemType Directory -Force -Path $alone | Out-Null
+          Copy-Item windows\dist\xrnmoni-windows\windows\install.bat $alone
+          $out = cmd /c "$alone\install.bat < nul" | Out-String
+          Write-Host $out
+          if ($out -notmatch 'Extract the zip first') { Write-Host '::error::it did not say so'; exit 1 }
+          exit 0
+
+      # Read-Host is answered by a function of the same name, which PowerShell takes first.
+      - name: install.ps1 from the package asks again - no answer, a refused token, then right - and records with no Python
         shell: powershell
         run: |
           . .\windows\common.ps1
+          Remove-Item -LiteralPath $XrnConfig      # as on a first install
+          $pkg = "$PWD\windows\dist\xrnmoni-windows"
+          Set-Content -LiteralPath "$pkg\windows\status.bat" -Stream Zone.Identifier -Value "[ZoneTransfer]`r`nZoneId=3"
+          $admin = Join-Path $XrnApp 'windows\admin'      # as an earlier installer left it
+          New-Item -ItemType Directory -Force -Path $admin | Out-Null
+          Copy-Item "$pkg\windows\admin\*" $admin
           $before = [int](python windows\ci\check.py lines "$env:RUNNER_TEMP\hub-requests.jsonl")
-          & .\windows\dist\xrnmoni-windows\windows\install.ps1 -UseExe -HubUrl $env:HUB -DeviceToken $env:XRN_TOKEN_EXE -DeviceName ci-exe
+          $global:answers = New-Object System.Collections.Queue
+          foreach ($a in @('http://127.0.0.1:5999/xrnmoni', ('xrnmoni_' + ('x' * 43)), $env:HUB, $env:XRN_TOKEN_EXE)) { $global:answers.Enqueue($a) }
+          function global:Read-Host($Prompt) { Write-Host "$Prompt : <an answer>"; $global:answers.Dequeue() }
+          & "$pkg\windows\install.ps1" -DeviceName ci-exe
           if ($LASTEXITCODE) { exit 1 }
+          if ($global:answers.Count) { Write-Host "::error::$($global:answers.Count) answers were not asked for"; exit 1 }
           $procs = @(Get-XrnProcesses -Role agent)
           $procs | Format-Table ProcessId, ExecutablePath, CommandLine -AutoSize -Wrap | Out-String -Width 300 | Write-Host
           if ($procs.Count -ne 1 -or $procs[0].ExecutablePath -ine $XrnExe) { Write-Host '::error::the task did not start the exe'; exit 1 }
-          if (Test-Path $XrnVenv) { Write-Host '::error::-UseExe left a venv'; exit 1 }
+          if (Test-Path $XrnVenv) { Write-Host '::error::the exe install left a venv'; exit 1 }
+          if (Get-Item -LiteralPath (Join-Path $XrnApp 'windows\status.bat') -Stream Zone.Identifier -ErrorAction SilentlyContinue) {
+            Write-Host '::error::the installed status.bat is still marked as downloaded'; exit 1
+          }
           python windows\ci\check.py processes $procs[0].ProcessId
           if ($LASTEXITCODE) { exit 1 }
           python windows\ci\check.py sealed $XrnConfig --token-env XRN_TOKEN_EXE
           if ($LASTEXITCODE) { exit 1 }
-          python windows\ci\check.py files (Join-Path $XrnApp 'windows\admin') private-windows.bat private-windows.ps1
+          python windows\ci\check.py files (Join-Path $XrnApp 'windows') update.bat update.ps1
+          if ($LASTEXITCODE) { exit 1 }
+          if (Test-Path "$admin\private-windows.*") { Write-Host "::error::the administrator's step an earlier installer left is still there"; exit 1 }
+          python windows\ci\check.py events "$env:RUNNER_TEMP\hub-requests.jsonl" --device ci-exe --type boot --timeout 60 --after $before
+
+      - name: An install that fails halfway (a file in use) leaves the task on and the agent running
+        shell: powershell
+        run: |
+          . .\windows\common.ps1
+          $held = Join-Path $XrnApp 'windows\status.bat'
+          [IO.File]::AppendAllText($held, "REM not the package's`r`n")     # or robocopy has nothing to replace
+          $lock = [IO.File]::Open($held, 'Open', 'Read', 'None')
+          try {
+            $out = & .\windows\dist\xrnmoni-windows\windows\install.ps1 *>&1 | Out-String
+            $code = $LASTEXITCODE
+          } finally { $lock.Close() }
+          Write-Host $out
+          $fail = @()
+          if ($code -ne 1) { $fail += "exit $code" }
+          if ($out -notmatch 'The install stopped' -or $out -notmatch 'xrnmoni is on again') { $fail += 'it did not say so' }
+          if ("$((Get-ScheduledTask -TaskName $XrnAgentTask).State)" -eq 'Disabled') { $fail += 'the task is off' }
+          for ($i = 0; $i -lt 20 -and @(Get-XrnProcesses -Role agent).Count -eq 0; $i++) { Start-Sleep 1 }
+          if (@(Get-XrnProcesses -Role agent).Count -ne 1) { $fail += 'the agent does not run' }
+          if ($fail.Count) { Write-Host "::error::$($fail -join '; ')"; exit 1 }
+          exit 0
+
+      # The newer package is this one with another number, zipped as release.yml zips it and put
+      # where the hub's Get page finds it. The installed update.bat is run as a double-click runs it.
+      - name: update.bat installs the hub's newer package over this one, keeps the settings, and then is up to date
+        shell: powershell
+        run: |
+          . .\windows\common.ps1
+          $have = Get-XrnVersion $XrnExtension
+          $new = "$env:RUNNER_TEMP\newer\xrnmoni-windows"
+          New-Item -ItemType Directory -Force -Path (Split-Path $new -Parent), "$env:RUNNER_TEMP\hub\downloads" | Out-Null
+          Copy-Item -Recurse windows\dist\xrnmoni-windows $new
+          $manifest = [IO.File]::ReadAllText("$new\extension\manifest.json").Replace("`"version`": `"$have`"", '"version": "99.0.0"')
+          [IO.File]::WriteAllText("$new\extension\manifest.json", $manifest, (New-Object System.Text.UTF8Encoding($false)))
+          $bat = Join-Path $XrnApp 'windows\update.bat'
+
+          Write-Host '== nothing on the hub'
+          $none = cmd /c "$bat < nul" | Out-String
+          Write-Host $none
+          Compress-Archive -Path $new -DestinationPath "$env:RUNNER_TEMP\hub\downloads\xrnmoni-windows-99.0.0.zip"
+          $config = [IO.File]::ReadAllText($XrnConfig)
+          $before = [int](python windows\ci\check.py lines "$env:RUNNER_TEMP\hub-requests.jsonl")
+          Write-Host '== a newer one'
+          $out = cmd /c "$bat < nul" | Out-String
+          Write-Host $out
+          Write-Host '== again'
+          $again = cmd /c "$bat < nul" | Out-String
+          Write-Host $again
+
+          $fail = @()
+          if ($none -notmatch 'The hub has no Windows file') { $fail += 'with no file it said something else' }
+          if ($out -notmatch 'xrnmoni 99\.0\.0 is on this PC') { $fail += 'the update did not finish' }
+          if ((Get-XrnVersion $XrnExtension) -ne '99.0.0') { $fail += "the extension is $(Get-XrnVersion $XrnExtension)" }
+          if ($again -notmatch 'Up to date: xrnmoni 99\.0\.0') { $fail += 'it is not up to date after it' }
+          foreach ($key in 'server_url', 'device') {
+            if ($config.IndexOf("$key = `"$(Read-XrnConfigValue $key)`"") -lt 0) { $fail += "$key changed" }
+          }
+          if (@(Get-ChildItem $env:TEMP -Filter 'xrnmoni-*' -Directory).Count) { $fail += 'the unpacked package is left in %TEMP%' }
+          if (@(Get-XrnProcesses -Role agent).Count -ne 1) { $fail += 'the agent does not run' }
+          if ($fail.Count) { Write-Host "::error::$($fail -join '; ')"; exit 1 }
+          python windows\ci\check.py sealed $XrnConfig --token-env XRN_TOKEN_EXE
           if ($LASTEXITCODE) { exit 1 }
           python windows\ci\check.py events "$env:RUNNER_TEMP\hub-requests.jsonl" --device ci-exe --type boot --timeout 60 --after $before
-          if ($LASTEXITCODE) { exit 1 }
+
+      - name: The exe stops politely, and uninstall -RemoveData leaves nothing
+        shell: powershell
+        run: |
+          . .\windows\common.ps1
           $out = & .\windows\stop.ps1 *>&1 | Out-String
           Write-Host $out
           if ($out -match 'outright') { Write-Host '::error::the exe had to be ended outright'; exit 1 }

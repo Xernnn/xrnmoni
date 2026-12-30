@@ -37,15 +37,18 @@ export function targetOn(t, key) {
 }
 
 // Each target's row for one device's card on the day [key]: [mine] is that device's categories
-// ([name, seconds]), [all] every device's for the same day, merged. The child's day counts against
+// ([name, seconds]), [all] every device's for the same day together. The child's day counts against
 // a target, so the bar holds every device's time, with this device's part drawn solid.
 export function targetRows(targets, mine, all, key) {
-  const of = (rows, c) => (rows.find(([name]) => name === c) || [c, 0])[1];
+  const same = (rows, c) => rows.filter(([name]) => name.toLowerCase() === c.toLowerCase());
+  const sum = (rows) => rows.reduce((s, r) => s + r[1], 0);
   return (targets || []).flatMap((t) => {
     const target = targetOn(t, key);
     if (target == null) return [];
-    const total = of(all, t.category);
-    return [{ category: t.category, target, mine: of(mine, t.category), total, over: total > target }];
+    const found = same(all, t.category);
+    const total = sum(found);
+    // Named as the rules spell it, which its colour and its details go by.
+    return [{ category: found.length ? found[0][0] : t.category, target, mine: sum(same(mine, t.category)), total, over: total > target }];
   });
 }
 

@@ -4,8 +4,9 @@
 // website was open, so text only ever goes in through textContent, never as HTML.
 import { coverageCell } from "./coverage.js";
 import { dayBounds, hourMarks, parseKey, shiftKey, spanKeys, today, weekBounds, weekDays } from "./dates.js";
-import { ONLINE_S, clockJump, nowState, online as heard, problems } from "./live.js";
+import { ONLINE_S, clockJump, nowState, online as heard, problems, update } from "./live.js";
 import { role } from "./people.js";
+import { qr } from "./qr.js";
 import { missingStarter } from "./starter.js";
 import { barParts, formatTarget, parseDuration, targetRows } from "./targets.js";
 
@@ -15,6 +16,9 @@ const AWAY = { idle: "Idle", locked: "Locked", sleep: "Asleep" };
 const GAPS = { stopped: "Not recording", nodata: "No data" };
 const KNOWN = new Set(["app", "web", "idle", "locked", "sleep", "stopped"]);
 const MARKS = { boot: "Start", shutdown: "Stop", clock: "Clock" };
+// These pages hold what is being typed or shown only once (a setup code), so nothing redraws them but
+// opening them: a network blip, midnight or a save beside it used to wipe an unsaved rule or a code.
+const KEPT = new Set(["rules", "devices", "people"]);
 const SLOTS = 8;
 const SHOWN = 8;
 
@@ -30,9 +34,11 @@ let signedIn = false;
 let watching = false;
 let renderCount = 0;
 let refreshTimer = 0;
+let $header = null;
 let $main = null;
 let $sheet = null;
-let notice = ""; // said once, on the next view drawn
+const opened = new Set(); // the lists opened with their +N, until another view is
+let failed = false; // the view on screen is only an error
 let downSince = 0; // when the hub stopped answering (this clock, seconds); 0 while it answers
 
 class Unauthorized extends Error {}
@@ -203,6 +209,12 @@ async function api(path, opts = {}) {
 
 const getJSON = async (path) => (await api(path)).json();
 
+// What only the owner is given; null for a monitor.
+const ownerJSON = (path) => getJSON(path).catch((e) => {
+  if (e.message === "403") return null;
+  throw e;
+});
+
 function deviceParam(device = state.device) {
   return device ? `&device=${encodeURIComponent(device)}` : "";
 }
@@ -235,16 +247,26 @@ function readHash() {
   return { view, date, device: p.get("dev") || "", colour: p.get("c") === "cat" ? "cat" : "app" };
 }
 
-function go(change) {
-  const next = { ...state, ...change };
+function hashOf(next) {
   const p = new URLSearchParams();
   if (next.view !== "day") p.set("v", next.view);
   if (next.date !== today()) p.set("d", next.date); // without one it follows today past midnight
   if (next.device) p.set("dev", next.device);
   if (next.colour === "cat") p.set("c", "cat");
-  const hash = p.toString();
-  if (hash === location.hash.slice(1)) render();
-  else location.hash = hash;
+  return p.toString();
+}
+
+function go(change) {
+  const hash = hashOf({ ...state, ...change });
+  if (hash !== location.hash.slice(1)) location.hash = hash;
+  else if (failed || !KEPT.has(state.view)) render();
+}
+
+// The address may still name a device that was removed since: it's every device's again.
+function leaveRemoved() {
+  if (!state.device || devices.some((d) => d.device === state.device)) return;
+  state.device = "";
+  history.replaceState(null, "", `#${hashOf(state)}`);
 }
 
 window.addEventListener("hashchange", () => {
@@ -308,11 +330,11 @@ function waitText(res) {
 }
 
 async function signOut() {
-  try {
-    await fetch("api/session", { method: "DELETE", credentials: "same-origin", headers: CLIENT });
-  } finally {
-    showSignIn();
-  }
+  const del = await fetch("api/session", { method: "DELETE", credentials: "same-origin", headers: CLIENT }).catch(() => null);
+  if (del && del.ok) return showSignIn();
+  $banner.textContent = `Not signed out · ${del ? `Error ${del.status}` : "Server unreachable"}`; // the cookie still works
+  $banner.hidden = false;
+  setTimeout(() => (downSince ? hubAnswered(false) : ($banner.hidden = true)), 4000);
 }
 
 // ---- the frame ---------------------------------------------------------------------------------
@@ -334,7 +356,7 @@ function header() {
     onchange: (e) => parseKey(e.target.value) && go({ date: e.target.value }),
   });
   const step = state.view === "week" ? 7 : 1;
-  const plain = ["rules", "devices", "people"].includes(state.view); // no dates, device picker or CSV
+  const plain = KEPT.has(state.view); // no dates, device picker or CSV
   const dates = plain ? null : h("div", { class: "dates" },
     h("button", { class: "icon-btn", type: "button", "aria-label": "Earlier", text: "‹", onclick: () => go({ date: shiftKey(state.date, -step) }) }),
     date,
@@ -350,7 +372,7 @@ function header() {
   const picker = h("select", { "aria-label": "Device", onchange: (e) => go({ device: e.target.value }) },
     h("option", { value: "", text: "All devices" }),
     devices.map((d) => h("option", { value: d.device, text: d.device, selected: d.device === state.device })));
-  return h("header", { class: "bar" },
+  const el = h("header", { class: "bar" },
     h("div", { class: "left" },
       h("img", { class: "tile", src: "icon.svg", alt: "xrnmoni" }),
       segmented([["day", "Day"], ["week", "Week"], ["rules", "Rules"],
@@ -369,33 +391,47 @@ function header() {
       }, icon(["M8 2.5a5.5 5.5 0 1 0 0 11a5.5 5.5 0 1 0 0-11z"], ["M8 2.5a5.5 5.5 0 0 0 0 11z", true])),
       h("button", { class: "icon-btn", type: "button", "aria-label": "Sign out", title: "Sign out", onclick: signOut },
         icon(["M6.5 2.5H3.5v11h3"], ["M10 5l3 3-3 3"], ["M13 8H6.5"]))));
+  el.dataset.devices = devices.map((d) => d.device).join("\n");
+  return el;
 }
 
 // [live]: new data for the same view, drawn over the old without a flash.
 async function render(live = false) {
-  if (!signedIn) return;
+  if (!signedIn || (live && KEPT.has(state.view) && !failed)) return;
   const mine = ++renderCount;
+  leaveRemoved();
   if (!live || !$main) {
+    opened.clear();
     $main = h("main", { class: "loading" });
-    $app.replaceChildren(header(), $banner, $main);
+    $header = header();
+    $app.replaceChildren($header, $banner, $main);
     if ($sheet) $app.append($sheet);
   }
+  let error = false;
   let body;
   try {
     body = await { day: dayView, week: weekView, rules: rulesView, devices: devicesView, people: peopleView }[state.view]();
   } catch (e) {
     if (e instanceof Unauthorized) return;
     if (live) return; // keep what's on screen; the next change tries again
+    error = true;
     body = h("div", { class: "error", text: e.message === "503" ? "Storage unreadable" : "Server unreachable" });
   }
   if (mine !== renderCount) return;
+  failed = error;
+  if (devices.map((d) => d.device).join("\n") !== $header.dataset.devices) { // its picker names them
+    const now = header();
+    $header.replaceWith(now);
+    $header = now;
+  }
   $main.classList.remove("loading");
-  $main.replaceChildren(...[body].flat());
+  // A view leaves out a part with null, which replaceChildren would write on the page as "null".
+  $main.replaceChildren(...[body].flat().filter((el) => el != null && el !== false));
 }
 
 function refreshSoon() {
   clearTimeout(refreshTimer);
-  refreshTimer = setTimeout(() => render(true), 1500);
+  refreshTimer = setTimeout(() => document.hidden || render(true), 1500);
 }
 
 // ---- the day -----------------------------------------------------------------------------------
@@ -432,7 +468,7 @@ function when(ts) {
 function nowText(info) {
   if (info && info.silent) return `Not heard from since ${when(info.silent.since)}`;
   const n = nowState(info, nowS());
-  if (!n) return "";
+  if (!n) return info && info.rest ? `${info.rest.type === "off" ? "Off" : "Asleep"} since ${when(info.rest.since)}` : "";
   if (n.type in AWAY) return AWAY[n.type];
   if (n.type in GAPS) return GAPS[n.type];
   const what = n.type === "app" ? n.app : n.domain;
@@ -457,18 +493,22 @@ async function dayView() {
   const [since, until] = dayBounds(state.date);
   const [day, targets] = await Promise.all([getJSON(`api/day?since=${since}&until=${until}${deviceParam()}`), loadTargets(), loadDevices()]);
   // A target is for the child's day on every device, so one device's card still needs the others'.
-  const every = targets.length && state.device ? (await getJSON(`api/day?since=${since}&until=${until}&timeline=0`)).devices : day.devices;
+  const every = targets.length && state.device ? await getJSON(`api/day?since=${since}&until=${until}&timeline=0`) : day;
   const shown = day.devices.filter((d) => d.active || d.segments.length || (d.gaps && d.gaps.length));
   const isToday = state.date === today();
   const quiet = isToday ? day.devices.filter((d) => !shown.includes(d)).map((d) => quietCard(d)) : [];
-  if (!shown.length) return [h("div", { class: "empty", text: "No data" }), ...quiet];
+  if (!shown.length) {
+    // Nothing has ever posted: the owner's next step is a device, not another day.
+    const start = isOwner && !devices.length ? h("div", { class: "start" }, h("a", { class: "button", href: "#v=devices", text: "Add a device" })) : null;
+    return [h("div", { class: "empty", text: "No data" }), start, ...quiet];
+  }
   const ctx = {
     since, until,
     isToday,
     apps: colours("app", topNames(shown.map((d) => d.apps))),
     cats: colours("cat", topNames(shown.map((d) => d.categories))),
     targets,
-    allCats: merge(every.map((d) => d.categories)),
+    allCats: every.categories,
   };
   const hero = h("section", { class: "hero" },
     h("div", { class: "v", text: dur(day.active) }),
@@ -633,11 +673,16 @@ function list(title, rows, kind, ctx) {
     class: "row", type: "button", title: r[0],
     onclick: () => openDetail(kind, r[0], ctx.device, [ctx.since, ctx.until]),
   }, swatchOf(r), h("span", { class: "n", text: r[0] }), bar(r[1] / max, colourOf(r)), h("span", { class: "d", text: dur(r[1]) })));
-  box.append(...draw(rows.slice(0, SHOWN)));
-  if (rows.length > SHOWN) {
+  const key = `${ctx.device}\n${title}`;
+  const shown = opened.has(key) ? rows.length : SHOWN;
+  box.append(...draw(rows.slice(0, shown)));
+  if (rows.length > shown) {
     const more = h("button", {
       class: "more", type: "button", text: `+${rows.length - SHOWN}`,
-      onclick: () => more.replaceWith(...draw(rows.slice(SHOWN))),
+      onclick: () => {
+        opened.add(key);
+        more.replaceWith(...draw(rows.slice(SHOWN)));
+      },
     });
     box.append(more);
   }
@@ -756,10 +801,10 @@ async function weekView() {
     loadDevices(),
   ]);
   const byCat = state.colour === "cat";
-  // Each day's parts: per device, or per category over every device shown.
+  // Each day's parts: per device, or per category over every device shown (one on two at once counted once).
   const parts = days.days.map((day) => {
     if (!byCat) return Object.entries(day.devices).map(([name, d]) => [name, d.active]);
-    return merge(Object.values(day.devices).map((d) => d.categories)).map(([c, s]) => [c, s]);
+    return day.categories;
   });
   const totals = merge(parts);
   const names = totals.map((r) => r[0]);
@@ -833,7 +878,6 @@ async function weekView() {
     h("div", { class: "v", text: dur(weekTotal) }),
     h("div", { class: "k", text: `${dayLabel(keys[0], { day: "numeric", month: "short" })} – ${dayLabel(keys[6], { day: "numeric", month: "short" })}` }),
     h("div", { class: "per" }, h("span", {}, "Per day ", h("b", { text: dur(weekTotal / Math.max(1, keys.filter((k) => k <= today()).length)) }))));
-  const cats = merge(all.map((d) => d.categories));
   return [
     hero,
     h("section", { class: "card" },
@@ -843,13 +887,20 @@ async function weekView() {
       h("div", { class: "cols" },
         list("Apps", merge(all.map((d) => d.apps)), "app", ctx),
         list("Sites", merge(all.map((d) => d.sites)), "site", ctx)),
-      categoryBlock(cats, ctx)),
+      categoryBlock(week.categories, ctx)),
   ];
 }
 
 // ---- category rules ----------------------------------------------------------------------------
 
 async function rulesView() {
+  const rules = h("div", { class: "part" }); // drawn again by itself, so the targets beside it keep what is typed
+  rules.replaceChildren(...await rulesCards(rules));
+  return [await targetsCard(), rules];
+}
+
+// The rules and what they leave without a category, in [part]; [said] is beside their Save.
+async function rulesCards(part, said = "") {
   const res = await api("api/categories");
   let etag = res.headers.get("ETag");
   const doc = await res.json();
@@ -861,8 +912,7 @@ async function rulesView() {
 
   const datalist = h("datalist", { id: "cats" });
   const box = h("div", { class: "rules" });
-  const msg = h("span", { class: "msg", text: notice });
-  notice = "";
+  const msg = h("span", { class: "msg", text: said });
   const save = h("button", { class: "primary", type: "button", text: "Save", disabled: true });
   const dirty = () => {
     save.disabled = false;
@@ -907,8 +957,11 @@ async function rulesView() {
       });
       if (put.status === 401) return showSignIn();
       if (put.status === 412) {
-        notice = "Changed elsewhere";
-        return render();
+        etag = "*"; // what is typed here stays, and goes over the other's only when asked to again
+        msg.textContent = "Changed elsewhere";
+        save.textContent = "Save anyway";
+        save.disabled = false;
+        return;
       }
       if (!put.ok) {
         msg.textContent = (await put.text()) || `Error ${put.status}`;
@@ -916,9 +969,11 @@ async function rulesView() {
         return;
       }
       etag = put.headers.get("ETag");
-      // Drawn again for what the rules now leave without a category; that page says it, if it's still this one.
-      if (state.view === "rules") notice = "Saved";
-      render();
+      save.textContent = "Save";
+      // Drawn again for what the rules now leave without a category, unless more was typed meanwhile.
+      const cards = await rulesCards(part, "Saved").catch(() => null);
+      if (cards && save.disabled) part.replaceChildren(...cards);
+      else if (save.disabled) msg.textContent = "Saved";
     } catch {
       msg.textContent = "Server unreachable";
       save.disabled = false;
@@ -945,14 +1000,13 @@ async function rulesView() {
   const apps = uncategorised("app", merge(recent.devices.map((d) => d.apps)));
   const sites = uncategorised("site", merge(recent.devices.map((d) => d.sites)));
   return [
-    await targetsCard(),
     h("section", { class: "card" }, h("div", { class: "list" }, h("h3", { text: "Rules" })), box, datalist,
       isOwner ? h("div", { class: "actions" }, add, starter, save, msg) : null),
     apps.length || sites.length ? h("section", { class: "card" },
       h("div", { class: "cols" },
         h("div", { class: "list" }, h("h3", { text: "Apps without one · 7 days" }), apps.length ? apps : h("div", { class: "none", text: "—" })),
         h("div", { class: "list" }, h("h3", { text: "Sites without one · 7 days" }), sites.length ? sites : h("div", { class: "none", text: "—" })))) : null,
-  ];
+  ].filter(Boolean);
 }
 
 // The daily targets per category, below the rules: the owner sets them, a monitor sees them.
@@ -1010,8 +1064,11 @@ async function targetsCard() {
       });
       if (put.status === 401) return showSignIn();
       if (put.status === 412) {
-        notice = "Changed elsewhere";
-        return render();
+        etag = "*"; // what is typed here stays, and goes over the other's only when asked to again
+        msg.textContent = "Changed elsewhere";
+        save.textContent = "Save anyway";
+        save.disabled = false;
+        return;
       }
       if (!put.ok) {
         msg.textContent = (await put.text()) || `Error ${put.status}`;
@@ -1019,7 +1076,8 @@ async function targetsCard() {
         return;
       }
       etag = put.headers.get("ETag");
-      msg.textContent = "Saved";
+      save.textContent = "Save";
+      if (save.disabled) msg.textContent = "Saved"; // not what was typed while it was sent
     } catch {
       msg.textContent = "Server unreachable";
       save.disabled = false;
@@ -1032,14 +1090,9 @@ async function targetsCard() {
 // ---- devices: a token for each, made here so a new device needs no ssh ---------------------------
 
 async function devicesView() {
-  const res = await fetch("api/tokens", { credentials: "same-origin", headers: CLIENT });
-  if (res.status === 401) {
-    showSignIn();
-    throw new Unauthorized();
-  }
-  if (res.status === 403) return h("div", { class: "empty", text: "Owner only" });
-  if (!res.ok) throw new Error(String(res.status));
-  const { tokens } = await res.json();
+  const doc = await ownerJSON("api/tokens");
+  if (!doc) return h("div", { class: "empty", text: "Owner only" });
+  const { tokens } = doc;
   await loadDevices().catch(() => null);
   // The last seven days, today at the right, for each device's strip. Without it, no strips.
   const week = Array.from({ length: 7 }, (_, i) => shiftKey(today(), i - 6));
@@ -1048,10 +1101,15 @@ async function devicesView() {
     if (e instanceof Unauthorized) throw e;
     return [];
   });
+  const files = await getJSON("api/downloads").then((doc) => doc.files, () => []);
 
   const box = h("div", { class: "tokens" });
-  // A button that asks again before it acts: [ask] on the first click, then DELETE [path].
-  const twice = (label, ask, path, done) => {
+  const none = h("div", { class: "none", text: "—" });
+  const rows = new Map(); // device -> its row
+  const setups = new Map(); // device -> its setup card, each kept until the page is left
+  const made = h("div");
+  // A button that asks again before it acts: [ask] on the first click, then [send]; [done] gets the answer.
+  const twice = (label, ask, send, done) => {
     const button = h("button", { type: "button", text: label });
     button.addEventListener("click", async () => {
       if (button.textContent !== ask) {
@@ -1059,25 +1117,64 @@ async function devicesView() {
         return;
       }
       button.disabled = true;
-      const del = await fetch(path, { method: "DELETE", credentials: "same-origin", headers: CLIENT }).catch(() => null);
-      if (del && del.status === 401) return showSignIn();
-      if (!del || !del.ok) {
-        button.disabled = false;
-        button.textContent = del ? `Error ${del.status}` : "Server unreachable";
-        return;
-      }
-      done();
+      const res = await send().catch(() => null);
+      if (res && res.status === 401) return showSignIn();
+      button.disabled = false;
+      button.textContent = !res ? "Server unreachable" : res.ok ? label : `Error ${res.status}`;
+      if (res && res.ok) await done(res);
     });
     return button;
   };
-  // Removing a device takes its tokens and everything it sent: the parents' test devices go before
-  // the child's are set up.
-  const remove = (device) => twice("Remove", "Remove?", `api/devices/${encodeURIComponent(device)}`, () => render());
+  const end = (path) => fetch(path, { method: "DELETE", credentials: "same-origin", headers: CLIENT });
+  const make = (body) => fetch("api/tokens", {
+    method: "POST", credentials: "same-origin", headers: { ...CLIENT, "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  const gone = (device) => {
+    rows.get(device)?.remove();
+    rows.delete(device);
+    none.hidden = rows.size > 0;
+  };
+  const put = (t) => {
+    const el = row(t);
+    if (rows.has(t.device)) rows.get(t.device).replaceWith(el);
+    else box.append(el);
+    rows.set(t.device, el);
+    none.hidden = true;
+  };
+  const known = (device) => devices.find((x) => x.device === device);
+  const setup = async (res) => {
+    const t = await res.json();
+    setups.get(t.device)?.remove();
+    const card = h("div", { class: "made" }, setupCard(t, put));
+    setups.set(t.device, card);
+    made.prepend(card);
+    card.scrollIntoView({ block: "nearest" }); // a phone's list is longer than its screen
+    return t;
+  };
   const row = (t) => {
-    const revoke = t.id ? twice("Revoke", "Revoke?", `api/tokens/${encodeURIComponent(t.id)}`, () => el.remove()) : null;
-    const info = devices.find((x) => x.device === t.device);
-    const issues = [...(info && info.silent ? [`Not heard from since ${when(info.silent.since)}`] : []), ...problems(info)];
-    const el = h("div", { class: "token" },
+    const info = known(t.device);
+    // The code is for this same device: it goes on with the token it has until the new one works.
+    const again = twice("New code", "New code?", () => make({ device: t.device, again: true }), async (res) => {
+      const { id } = await setup(res);
+      if (!t.id) put({ ...t, id }); // it had none
+    });
+    const revoke = t.id ? twice("Revoke", "Revoke?", () => end(`api/tokens/${encodeURIComponent(t.id)}`), () => {
+      setups.get(t.device)?.remove();
+      if (known(t.device)) put({ id: null, device: t.device, last_seen: known(t.device).last_seen });
+      else gone(t.device);
+    }) : null;
+    // Removing a device takes its tokens and everything it sent: the parents' test devices go before
+    // the child's are set up.
+    const remove = info ? twice("Remove", "Remove?", () => end(`api/devices/${encodeURIComponent(t.device)}`), () => {
+      devices = devices.filter((d) => d.device !== t.device);
+      leaveRemoved();
+      setups.get(t.device)?.remove();
+      gone(t.device);
+    }) : null;
+    const newer = update(info, files);
+    const issues = [...(info && info.silent ? [`Not heard from since ${when(info.silent.since)}`] : []), ...problems(info),
+      ...(newer ? [`Update · ${newer}`] : [])];
+    return h("div", { class: "token" },
       h("span", { class: "dot" + (info && info.silent ? " warn" : t.last_seen && nowS() - t.last_seen < ONLINE_S ? " on" : "") }),
       h("div", { class: "n" },
         h("div", { class: "name", text: t.device, title: t.device }),
@@ -1088,20 +1185,17 @@ async function devicesView() {
       t.last_seen ? h("span", { class: "age", "data-seen": t.last_seen, text: ago(nowS() - t.last_seen) })
         : h("span", { class: "age", text: "—" }),
       h("code", { class: "id", text: t.id || "" }),
-      h("span", { class: "btns" }, revoke, info ? remove(t.device) : null));
-    return el;
+      h("span", { class: "btns" }, again, revoke, remove));
   };
-  // Every token, then each device that posts without one of its own (its tokens revoked, or the
+  // Every device with a token, then each that posts without one of its own (its token revoked, or the
   // old shared token).
-  const tokenless = devices.filter((d) => !tokens.some((t) => t.device === d.device))
-    .map((d) => ({ id: null, device: d.device, last_seen: d.last_seen }));
-  const all = [...tokens, ...tokenless];
-  box.replaceChildren(...(all.length ? all.map(row) : [h("div", { class: "none", text: "—" })]));
+  box.append(none);
+  for (const t of tokens) put(t);
+  for (const d of devices) if (!rows.has(d.device)) put({ id: null, device: d.device, last_seen: d.last_seen });
 
   const name = h("input", { placeholder: "Name", "aria-label": "Device name", maxlength: "64", required: true });
   const add = h("button", { class: "primary", type: "submit", text: "Add" });
   const msg = h("span", { class: "msg" });
-  const made = h("div", { class: "made", hidden: true });
   const form = h("form", {
     class: "actions",
     onsubmit: async (e) => {
@@ -1109,34 +1203,14 @@ async function devicesView() {
       add.disabled = true;
       msg.textContent = "";
       try {
-        const post = await fetch("api/tokens", {
-          method: "POST", credentials: "same-origin",
-          headers: { ...CLIENT, "Content-Type": "application/json" },
-          body: JSON.stringify({ device: name.value.trim() }),
-        });
+        const post = await make({ device: name.value.trim() });
         if (post.status === 401) return showSignIn();
         if (!post.ok) {
           msg.textContent = (await post.text()) || `Error ${post.status}`;
           return;
         }
-        const t = await post.json();
-        box.querySelector(".none")?.remove();
-        box.append(row({ id: t.id, device: t.device, last_seen: null }));
-        // Shown this once: the hub keeps only its hash.
-        const code = h("code", { class: "secret", text: t.token });
-        const copy = h("button", {
-          type: "button", text: "Copy",
-          onclick: async () => {
-            try {
-              await navigator.clipboard.writeText(t.token);
-              copy.textContent = "Copied";
-            } catch {
-              getSelection().selectAllChildren(code);
-            }
-          },
-        });
-        made.replaceChildren(h("div", { class: "k", text: t.device }), code, h("div", { class: "actions" }, copy));
-        made.hidden = false;
+        const t = await setup(post);
+        put({ id: t.id, device: t.device, last_seen: null });
         name.value = "";
       } catch {
         msg.textContent = "Server unreachable";
@@ -1151,6 +1225,77 @@ async function devicesView() {
     h("section", { class: "card" }, h("div", { class: "list" }, h("h3", { text: "Downloads" })),
       h("a", { class: "button", href: "get", text: "Get" })),
   ];
+}
+
+// What a new device needs: the Get page's address and the code to type there, which gives that page
+// a token, or for a phone the two as a QR code. Shown this once; New code on its row makes another.
+// It says Connected once a device set up with the code has posted, which ends the code, and gives its
+// row to [connected].
+function setupCard(t, connected) {
+  const code = `${t.code.slice(0, 4)}-${t.code.slice(4)}`;
+  const address = new URL("get", document.baseURI).href;
+  const link = `${address}#${code}`;
+  const at = h("code", { class: "address", text: address });
+  const typed = h("code", { class: "code", text: code });
+  const once = h("div", { class: "k", text: "One device" });
+  const image = qrImage(link);
+  const copy = h("button", {
+    type: "button", text: "Copy link",
+    onclick: async () => {
+      try {
+        await navigator.clipboard.writeText(link);
+        copy.textContent = "Copied";
+      } catch {
+        getSelection().selectAllChildren(at);
+      }
+    },
+  });
+  const state = h("span", { class: "msg", text: `Waiting · ${Math.round(t.code_s / 60)} min` });
+  const until = Date.now() + t.code_s * 1000;
+  const over = () => { for (const el of [at, typed, once, copy, image]) el?.remove(); }; // no use now; New code makes another
+  const look = async () => {
+    if (!state.isConnected || !signedIn) return;
+    const found = await getJSON("api/tokens").then((doc) => doc.tokens.find((d) => d.device === t.device), () => null);
+    // Not by its posts alone: with a new code it goes on posting with the token it had, and an
+    // installer only asking about its token posts too.
+    if (found && found.code === t.id && found.used) {
+      state.textContent = "Connected";
+      state.classList.add("ok");
+      over();
+      await loadDevices().catch(() => null);
+      connected(found);
+      return;
+    }
+    const left = Math.ceil((until - Date.now()) / 60000);
+    state.textContent = left > 0 ? `Waiting · ${left} min` : "Code expired";
+    if (left <= 0) over();
+    setTimeout(look, 5000);
+  };
+  setTimeout(look, 5000);
+  return [
+    h("div", { class: "how" },
+      h("div", { class: "k", text: t.device }),
+      at,
+      typed,
+      once,
+      h("div", { class: "actions" }, copy, state)),
+    image,
+  ];
+}
+
+function qrImage(text) {
+  const grid = qr(text);
+  if (!grid) return null;
+  const size = grid.length + 8; // four light modules around it, which readers need
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", `0 0 ${size} ${size}`);
+  svg.setAttribute("class", "qr");
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", "QR code");
+  const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  path.setAttribute("d", grid.flatMap((row, y) => row.map((on, x) => (on ? `M${x + 4} ${y + 4}h1v1h-1z` : ""))).join(""));
+  svg.append(path);
+  return svg;
 }
 
 // How much of each of the last seven days a device recorded, a column a day: Not recording and No
@@ -1179,14 +1324,9 @@ function strip(cover, keys, bounds) {
 // monitors the owner adds here — each sees everything a device sends, and can change nothing. A
 // name in the hub's own users file that isn't a monitor says "no access" until it's added here.
 async function peopleView() {
-  const res = await fetch("api/viewers", { credentials: "same-origin", headers: CLIENT });
-  if (res.status === 401) {
-    showSignIn();
-    throw new Unauthorized();
-  }
-  if (res.status === 403) return h("div", { class: "empty", text: "Owner only" });
-  if (!res.ok) throw new Error(String(res.status));
-  const { people, manageable } = await res.json();
+  const doc = await ownerJSON("api/viewers");
+  if (!doc) return h("div", { class: "empty", text: "Owner only" });
+  const { people, manageable } = doc;
 
   const box = h("div", { class: "tokens" });
   const shown = new Map(); // name -> { el, person }
@@ -1331,18 +1471,29 @@ function hideTip() {
   $tip.hidden = true;
 }
 
+let seen = null; // ends watch()'s rest, once someone looks at the page again
+
 // The server answers when an agent posts (or after 25 s), and the view is drawn again if it shows now.
 async function watch() {
   if (watching) return;
   watching = true;
+  let rested = false;
   try {
     while (signedIn) {
+      if (document.hidden) { // each post would answer, and it would ask again, for nobody
+        await new Promise((resolve) => (seen = resolve));
+        rested = true;
+        continue;
+      }
       try {
-        const doc = await getJSON(`api/changes?seq=${seq}&wait=25`);
+        // After a failure only whether it answers at all, so the banner doesn't stay for the long wait.
+        const doc = await getJSON(`api/changes?seq=${seq}&wait=${downSince ? 0 : 25}`);
         if (doc.seq !== seq) {
           seq = doc.seq;
-          if (showsNow()) refreshSoon();
+          // A week is whole minutes to look at and seconds of work for the hub: once a minute (below) does.
+          if (showsNow() && state.view === "day" && !rested) refreshSoon(); // drawn as it was looked at
         }
+        rested = false;
       } catch (e) {
         if (e instanceof Unauthorized) return;
         await sleep(5000);
@@ -1357,8 +1508,7 @@ setInterval(() => {
   // An address without a date follows today: a tab left open past midnight moves on to the new day.
   if (signedIn && !new URLSearchParams(location.hash.slice(1)).has("d") && state.date !== today()) {
     state = readHash();
-    render();
-    return;
+    if (!KEPT.has(state.view)) return void render();
   }
   for (const el of document.querySelectorAll(".age[data-seen]")) el.textContent = ago(nowS() - Number(el.dataset.seen));
   // The dots and "now" follow the clock as the ages do: with the hub gone, a device last heard from
@@ -1372,17 +1522,27 @@ setInterval(() => {
   }
 }, 1000);
 
-// The now line and the online dots move on even when no agent posts.
+// The now line and the online dots move on even when no agent posts, and this week with them.
 setInterval(() => {
   if (signedIn && showsNow() && !document.hidden) render(true);
 }, 60000);
+
+// Drawn for nobody, a tab left behind asked for the whole day at each post. It is caught up when seen.
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  if (seen) seen();
+  // Of a hub that wasn't there, watch() asks first, and draws once it answers.
+  if (!downSince && (showsNow() || failed)) render(true);
+});
 
 async function start() {
   applyTheme();
   try {
     await loadDevices();
   } catch (e) {
-    if (!(e instanceof Unauthorized)) $app.replaceChildren(h("div", { class: "error", text: "Server unreachable" }));
+    if (e instanceof Unauthorized) return;
+    $app.replaceChildren(h("div", { class: "error", text: "Server unreachable" }));
+    setTimeout(start, 5000);
     return;
   }
   signedIn = true;

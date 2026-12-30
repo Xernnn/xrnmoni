@@ -56,61 +56,78 @@ files (`server/put-downloads.sh FILE...`).
 **For each device:**
 
 1. On your own device, sign in to the dashboard: **Devices**, type a name (`sam-laptop`),
-   **Add**, **Copy** the token. It is shown once.
-2. On the child's device, open `<hub>/get`, paste the token, **Show**. The page lists each
-   download with its SHA-256, and shows the **Hub** address and the **Token**, each with a
-   **Copy** button, to paste into the installer. Your password is never typed there.
+   **Add**. It shows a code such as `ABCD-2345` and a QR code, good for an hour and one device:
+   **Waiting** until the device's first post, which ends the code, then **Connected**. An
+   install that fails before that starts over with the same code.
+2. On the child's device, open `<hub>/get` and type the code, or scan the QR code with a
+   phone's camera. The page has that device's download first, and the **Hub** address and the
+   **Token**, each with **Copy**. Your password is never typed there.
 
 **Windows laptop** (signed in as the child)
 
-3. Download **Windows**, unzip it, **double-click** `windows\install.bat` (never **Run as
-   administrator**: it refuses, since it must install into the child's account), and paste
-   the hub address, then the token. The device takes the name you gave it on the dashboard.
-   SmartScreen: **More info**, **Run anyway** (on Windows 11 with Smart App Control on,
-   unsigned programs can't run at all; turn it off in Windows Security, App & browser control).
-   It says **token accepted by the hub**. A refused token or a wrong address stops the
-   install with nothing installed, so the next double-click asks again.
+3. Download **Windows**, right-click the zip, **Extract All**, and double-click
+   `windows\install.bat` in the new folder (never **Run as administrator**). Paste **Hub**,
+   then **Token**, from the Get page. If the hub doesn't answer or refuses the token, it asks
+   again. It ends with **Done. The hub has this PC's first report.** SmartScreen: **More
+   info**, **Run anyway**. Windows 11 with Smart App Control **On** runs no unsigned program:
+   it has to be **Off** (Windows Security, **App & browser control**), which lowers the PC's
+   protection for everything.
 4. The browser: Edge `edge://extensions` (Chrome `chrome://extensions`), **Developer mode**,
    **Load unpacked**, `%LOCALAPPDATA%\xrnmoni\extension`; **Details**: **Allow in InPrivate**
    (Chrome: **Allow in Incognito**); **Extension options**: paste the secret the installer
-   printed, **Save**. Pin it (the puzzle-piece menu) so its button shows. At each start the
-   browser may offer to **Turn off** extensions in developer mode: show the child to close
-   that with **×**; turning it off shows on the dashboard as **Extension · no posts**.
+   printed, **Save**. Pin it (the puzzle-piece menu) so its button shows. Leave **Developer
+   mode** on: with it off, Chrome turns the extension off. At each start the browser may offer
+   to **Turn off** extensions in developer mode: show the child to close that with **×**;
+   turning it off shows on the dashboard as **Extension · no posts**. Chrome signed in with a
+   child's Google account (Family Link) takes no unpacked extension: use Edge.
 5. Within a minute the device shows on the dashboard; the extension's **Last post** says
    `200 · hub ok`. `windows\status.bat` checks it all again later: the token, and how the
    hub last answered the agent itself (**agent posts**).
-6. To close private windows: double-click `windows\admin\private-windows.bat` (also in
-   `%LOCALAPPDATA%\xrnmoni\app\windows\admin\`) and type your administrator password when
-   Windows asks. It covers Chrome, Edge, Brave and Firefox (`private-windows.bat -Undo`
+6. To close private windows: sign in to your own administrator account on that PC, download
+   **Windows** from `<hub>/get` there, **Extract All**, and double-click
+   `windows\admin\private-windows.bat`. Never run a copy from the child's account: the child
+   could have changed it. It covers Chrome, Edge, Brave and Firefox (`private-windows.bat -Undo`
    reverses it); the browsers then say they are "managed by your organization". The child's
    own account should be a standard one. Opera and Vivaldi have no such switch and install
    without an administrator.
 7. Keep the laptop to two accounts: the child's, and your administrator account with a
    password the child doesn't know. The agent records only the account it was installed in:
    time after the child signs out shows as **Not recording · signed out**, and **Switch user**
-   to another account shows as **Locked**.
+   to another account shows as **Locked**. If two accounts with xrnmoni are signed in at once,
+   the second one's pages aren't recorded (**Browser bridge · port busy**).
+8. To update, when **Devices** shows **Update** for it: double-click
+   `%LOCALAPPDATA%\xrnmoni\app\windows\update.bat`. The extension follows by itself.
 
 **Linux laptop** (signed in as the child)
 
 3. Download **Linux**, unpack it where it can stay, and run
    `linux/install.sh --hub <hub> --token <token> --device <name>` in it. It says whether the
    hub took the token, and stops if it refused it.
-4. Chromium or Chrome: `chrome://extensions`, **Developer mode**, **Load unpacked**, the
-   bundle's `extension` folder; **Details**: **Allow in Incognito**; options: paste the
+4. Chromium or Chrome: `chrome://extensions`, **Developer mode**, **Load unpacked**,
+   `~/.local/share/xrnmoni/extension`; **Details**: **Allow in Incognito**; options: paste the
    secret install.sh printed, **Save**.
 5. Check as for Windows. The app in front is seen on Hyprland and X11 sessions only
    (GNOME and KDE on Wayland show it as "unknown").
 
 **Android phone** (Android 9 or later)
 
-3. Download **Android**, let the browser install apps when it asks, install.
-4. Open xrnmoni: **Hub**, **Token**, **Save**. Then each row: **Usage access** (turn
-   xrnmoni on), **Notifications**, **Battery** (unrestricted), and on Xiaomi **Autostart**.
+3. Download **Android**, let the browser install apps when it asks, install. Back on the page,
+   **Open in app** fills in the hub and the token; **Save**.
+4. Then each row: **Usage access** (turn xrnmoni on), **Notifications**, **Battery**
+   (unrestricted), and on phones whose maker has one (Xiaomi, Oppo, Vivo, Huawei, OnePlus)
+   **Autostart**. If Android 15 or later says **Restricted setting** at Usage access, go back
+   to xrnmoni, tap **Restricted setting**, then the three dots, **Allow restricted settings**,
+   and turn Usage access on again. That menu item is only there after the refusal.
 5. After **Save** it says **Token accepted** (or **Token refused**, **Hub not reachable**),
    and the phone shows on the dashboard. **Last post** keeps the time the hub last took one.
-   The "Recording" notification stays while it runs. After each restart the phone first asks
-   the hub for the time, so a clock changed meanwhile can't put made-up time on the dashboard;
-   without the hub it waits (up to 12 hours; the phone keeps a week of its history).
+   A refused token is tried again by **Save**, by **Send now** and every six hours. The
+   notification stays while xrnmoni runs and comes back when swiped away: **Recording**, or
+   what is wrong (**Not set up**, **No usage access**, **Token refused**). After each restart
+   the phone first asks the hub for the time, so a clock changed meanwhile can't put made-up
+   time on the dashboard; without the hub it waits (up to 12 hours; the phone keeps a week of
+   its history).
+6. To update: **Version** says **Update** when the hub has a newer app; it downloads in the
+   browser and installs over the old one. On Xiaomi, turn **Autostart** on again afterwards.
 
 Firefox only takes an unsigned extension in its ESR, Developer and Nightly builds
 (`xpinstall.signatures.required` off, then the **Firefox** `.xpi`). Private windows and
@@ -126,13 +143,15 @@ it sent is deleted. The same **Remove**, then uninstalling, stops monitoring a d
 (time nothing was heard and the device hadn't said it was going off), **Not heard from since**
 (a laptop silent for 10 minutes, a phone for 45, that didn't say it was going to sleep or off;
 a laptop says so just before it sleeps or its screen goes off, and takes it back the moment
-it wakes; a phone's screen-off is its sleep, unless its Usage access is off; a shutdown
-explains the quiet after it, a sign-out doesn't; a gap with a boot in it was the device off
-up to the boot),
+it wakes; a phone's screen-off is its sleep, unless its Usage access is off, and explains twelve hours
+of quiet, no more; a shutdown explains the quiet after it, a sign-out doesn't; a gap with a
+boot in it was the device off up to the boot),
 the problems a device reports (**Extension · no posts**, **Browser bridge · port busy**, **Usage access · off**,
 **Notifications · off**, **Battery · restricted**, **Autostart · off**, and **Clock · ahead**
 when a device's clock runs ahead so far that the hub refuses what it sends), and **Clock**
-with each change of a device's clock that day. On top, **Hub not answering since** when the page can't reach the hub.
+with each change of a device's clock that day. A device whose quiet is explained says **Off
+since** or **Asleep since** instead. On top, **Hub not answering since** when the page can't
+reach the hub.
 
 ### Let another parent watch too
 
@@ -205,9 +224,15 @@ file's other accounts aren't listed at all. `user remove` takes a monitor off Pe
 
 **Device tokens.** Each agent posts with its own token: put the one `token add NAME`
 printed in that machine's agent config as `token`. The owner (the users file's first user)
-can also make one on the dashboard's **Devices** page, which shows it once, and revoke it
-there, so a new device needs no shell on the hub. **Remove** there revokes a device's tokens
-and deletes everything it sent. A right token is taken before any lockout: its 32 random
+can also add a device on the dashboard's **Devices** page, which shows a code and a QR code
+good for an hour: opened on the new device, the hub's Get page gives it the download, the
+hub's address and its token. Each time the code is typed it gives a token of its own. The first
+of them to post an event has the device: the others end, and the code answers **Code already
+used**. A name is one device: a name in use is refused, and **New code**
+beside it (or `token add NAME --again`) gives that device another token. Its old one works
+until the new one first posts an event (an installer only asking about it doesn't count). A hub
+restart ends the codes still waiting. **Revoke** ends
+a device's token, and **Remove** also deletes everything it sent. A right token is taken before any lockout: its 32 random
 bytes can't be guessed, so wrong logins from the same address never stop it. A device token only posts events,
 always under its own device's name, and reads nothing; `token list` shows them and
 `token revoke ID` ends one at once. Only a hash of each is kept. The old single
@@ -255,11 +280,12 @@ that). The screenshots in this README come from it. Delete the folder afterwards
   midnight. Gaps show too: **Not recording** and **No data** stretches, **Not heard from
   since**, the problems a device reports, and **Clock** when its clock was changed (see
   "What the dashboard tells you when something is off" above).
-- **Devices** (the owner): each device's version, last heard, problems and token; **Add**,
-  **Revoke** and **Remove**; and a strip of the last seven days, a column a day filled as far
-  as the device recorded it, with **Not recording** and **No data** in amber.
+- **Devices** (the owner): each device's version (**Update** beside it when the Get page has a
+  newer one), last heard, problems and token; **Add**, **New code**, **Revoke** and
+  **Remove**; and a strip of the last seven days, a column a day filled as far as the device
+  recorded it, with **Not recording** and **No data** in amber.
 
-  ![The Devices page: each device with its version, last heard, a problem it reports and its last seven days recorded, and Add, Revoke and Remove](docs/screenshots/devices.png)
+  ![The Devices page: each device with its version, last heard, a problem it reports and its last seven days recorded, and Add, New code, Revoke and Remove](docs/screenshots/devices.png)
 - **People** (the owner): the monitors' sign-ins, and as **no access** any other account in the
   hub's own users file; **Sign out everywhere**.
 - **Week**: a column per day stacked by device (or by category), the same figures as a
@@ -274,7 +300,8 @@ that). The screenshots in this README come from it. Delete the folder afterwards
   apps and sites without one. Only the owner changes them; a monitor sees them.
 - **Targets** are agreed with the child, not enforced: each Day card draws the child's time in
   a category on every device against the target (this device's part solid, the others'
-  lighter, the target a line), amber once past it. Nothing is blocked.
+  lighter, the target a line), amber once past it. An hour in a category on two devices at once
+  counts once. Nothing is blocked.
 - **CSV** of the day or week shown, times in the viewer's time zone.
 - One device or all of them (the picker), colours by app or by category, a light and a
   dark theme, and a layout that works at phone width. The view, date, device and colouring
@@ -290,8 +317,8 @@ window or a game controller in use counts as somebody there.
 What came first stands, so a program posting made-up events with the device's token can't
 rewrite what was already shown:
 - an idle, locked or asleep stretch never takes away app or page time that reached the hub
-  before it, nor any time after its own arrival (a genuine idle minute the agent dates back
-  then stays active: under a minute a day);
+  before it, nor any time after its own arrival (a genuine idle stretch the agent dates
+  back can then keep up to about half a minute as active each time);
 - where app or page stretches overlap, the one that arrived first wins;
 - nothing is drawn or counted more than 3 minutes past when it reached the hub;
 - a sleep, shutdown or boot sent after what followed it doesn't explain the gap before it.
@@ -394,8 +421,9 @@ token from `python3 server/xrnmoni.py token add <device> --data DIR` on the hub.
   `extension` (`no posts` after 5 minutes of a browser in front with nothing from the
   extension: disabled, removed or its secret changed). Sent when one changes and every
   6 hours.
-- A private browser window (its title says Private Browsing, Incognito, InPrivate or
-  (Private)) is kept as its app and its time with the title `Private`, never the page.
+- A private window of Edge or Firefox (its title says so) is kept as its app and its time with
+  the title `Private`, never the page. Chrome, Chromium, Brave, Vivaldi and Opera don't say in
+  the title whether a window is private, so their window titles are never kept.
   The extension does the same for a private window's tabs when it is allowed in them:
   their time counts under the site `Private`, with no address or title.
 - Intervals are sent as closed chunks of at most 60 s while they last, and split at
@@ -469,9 +497,11 @@ the extension's *Origin* to copy into `bridge_origins`, and *Last post*).
 **Chrome / Edge / Brave**
 
 1. `chrome://extensions` → enable *Developer mode*.
-2. *Load unpacked* → select the `extension/` folder.
+2. *Load unpacked* → select the `extension/` folder, or where an installer put it:
+   `%LOCALAPPDATA%\xrnmoni\extension` on Windows, `~/.local/share/xrnmoni/extension` on Linux.
 3. Open the extension's options: set *Secret* to `bridge_secret` from the agent's
-   config (and *Port* if you changed `bridge_port`), then *Save*.
+   config (and *Port* if you changed `bridge_port`), then *Save*. On Windows it is sealed in
+   the config; `install.bat` prints it.
 4. The manifest's public `key` gives the extension the same id everywhere,
    `jiogollbnlahboaadnimlllpohpmgnaa`, and the example config already lists
    `chrome-extension://jiogollbnlahboaadnimlllpohpmgnaa` in `bridge_origins`. An origin
@@ -536,11 +566,18 @@ uninstall; and the `xrnmoni-agent.exe` build, installed with `-UseExe` and kept 
 
 - Agents exist for Windows, Linux and Android; there is none for macOS or iOS. The phone
   records apps, the lock screen and the screen being off, not web pages or titles.
+- On the phone, a Second space, cloned apps and other users are not recorded: Android gives
+  each its own usage history.
+- On the phone, the app used last counts when two share the screen, picture-in-picture counts
+  as the app behind it, what shows over the lock screen (calls, alarms, the camera) counts as
+  Locked, and the home screen counts as an app.
 - On Wayland other than Hyprland (GNOME, KDE), the foreground app is "unknown" (see the
   platform notes).
 - Web pages are recorded only in browsers with the extension, and only while the agent
   runs on the same machine. Firefox and Zen give the extension a different origin in each
   profile, so each needs adding to `bridge_origins`.
+- A device can send 100,000 events or 64 MB a day (UTC). Past that the hub answers `429`, and
+  the agent keeps the rest and sends it later.
 - The hub speaks plain HTTP; TLS comes from a proxy or a private network in front of it.
 - The dashboard reads at most 62 days at a time (400 for the CSV export), and the hub
   keeps 400 days unless `--retain-days` says otherwise.
@@ -614,7 +651,8 @@ covers. The hub keeps each device's newest `status` per part (`statuses` table) 
   dated ahead can't hide what comes next;
   `type` lower-case letters, digits, `_` or `-`; text fields are strings (cut to
   200 characters for `app`, 1000 for `title`, 4000 for `url`).
-- Up to 10,000 events and 8 MB per post; `Content-Encoding: gzip` is accepted.
+- Up to 10,000 events and 8 MB per post; `Content-Encoding: gzip` is accepted, and counts as
+  what it unpacks to, here and against the day's 64 MB.
 - `version` (optional, up to 40 characters) is the agent's; the Devices page shows it.
 - A post with `"events": []` checks a token: `200` for one the hub takes, `401` for a
   wrong or revoked one. The installers and the phone's Save use it. Every `200` names the
@@ -633,7 +671,7 @@ A well-formed batch is answered `200` even if some events in it fail their check
 them, don't send them again. A batch is refused whole only when it is malformed:
 `400` (not a JSON object, `events` not a list, too many events, no `device` with the
 old shared token), `401` (wrong or revoked token), `413` (too large), `429` (locked
-out; `Retry-After` says for how long).
+out, or past what a device may send in a day; `Retry-After` says for how long).
 
 ### Reads
 
@@ -645,10 +683,10 @@ cookie. Times are epoch seconds; each read takes `device=` for one device.
 
 | | |
 |---|---|
-| `GET /api/devices` | each device, when it was last heard from, its `version`, `now`: what it's doing, `statuses`: each part's newest, and `silent`: `{"since"}` when it is not heard from |
+| `GET /api/devices` | each device, when it was last heard from, its `version`, `now`: what it's doing, `statuses`: each part's newest, `silent`: `{"since"}` when it is not heard from, and `rest`: `{"type": "off" or "asleep", "since"}` when its quiet is explained |
 | `DELETE /api/devices/<name>` | the owner only: revokes the device's tokens and deletes everything it sent |
-| `GET /api/day?since=&until=` | per device: `active`, `totals` by type, `apps`, `sites`, `categories`, `first`, `last`, `sittings` (stretches of active time with no break of 5 minutes), `longest` (`[start, end]` of the longest, or null), `nodata` (seconds), and the timeline (`segments`, `web`, `marks`, `gaps`; `timeline=0` leaves it out); beside `devices`, `active`: their active time together, an hour on two at once counted once |
-| `GET /api/days?bounds=t0,t1,…` | per day (`t0`–`t1`, `t1`–`t2`, …) and device: active time, totals, categories, top apps and sites; and per day `active`, the devices' active time together |
+| `GET /api/day?since=&until=` | per device: `active`, `totals` by type, `apps`, `sites`, `categories`, `first`, `last`, `sittings` (stretches of active time with no break of 5 minutes), `longest` (`[start, end]` of the longest, or null), `nodata` (seconds), and the timeline (`segments`, `web`, `marks`, `gaps`; `timeline=0` leaves it out); beside `devices`, `active`: their active time together, an hour on two at once counted once, and `categories`: the same for each category |
+| `GET /api/days?bounds=t0,t1,…` | per day (`t0`–`t1`, `t1`–`t2`, …) and device: active time, totals, categories, top apps and sites; and per day `active` and `categories`, the devices' together |
 | `GET /api/coverage?bounds=t0,t1,…` | per device and day: `length` (up to now), `recorded` (any event, each moment once), `stopped` and `nodata`, in seconds |
 | `GET /api/detail?since=&until=&app=` | an app's window titles with time; `site=` a site's pages; `category=` a category's apps and sites |
 | `GET /api/activity?since=&until=` | the events themselves, newest first (`limit=`, up to 20,000) |
@@ -659,17 +697,20 @@ cookie. Times are epoch seconds; each read takes `device=` for one device.
 | `GET /api/targets` | the daily targets per category; `ETag` is their version |
 | `PUT /api/targets` | the owner only: `{"targets": [{"category", "seconds", "weekend"}]}`, `seconds` for Monday to Friday and `weekend` for Saturday and Sunday (0 to 86400, or null for none those days; without `weekend`, `seconds` holds every day); `If-Match` as for the rules |
 | `GET /api/changes?seq=&wait=` | answers `{"seq"}` as soon as an agent posts, or after `wait` seconds (at most 30) |
-| `GET /api/tokens` | the owner only: each device token's `id`, `device`, `created` and the device's `last_seen` (never the token) |
-| `POST /api/tokens` | the owner only: `{"device"}` makes a token, answered `{"id", "device", "token"}` this once |
-| `DELETE /api/tokens/<id>` | the owner only: revokes one at once |
+| `GET /api/tokens` | the owner only: one row per device: its token's `id`, `device`, `created`, the device's `last_seen`, `code`: the `id` answered with the setup code it came from (its own without one), and `used`: whether it has posted an event (never the token) |
+| `POST /api/tokens` | the owner only: `{"device"}` makes a token, answered `{"id", "device", "token", "code", "code_s"}` this once; `409` for a name in use, unless `"again": true`, which gives that device another, its old one ending at the new one's first event |
+| `DELETE /api/tokens/<id>` | the owner only: revokes that device's token, and one still waiting to be used |
+| `POST /api/setup` | `Authorization: Code ABCD-2345`: a setup code's `{"device", "token"}`, another token each time; `410` once one of them has posted an event (or after ten), `401` if wrong or expired, `429` after too many wrong ones |
 | `GET /api/viewers` | the owner only: who can sign in (`people`: each `name`, `owner`, when a monitor was `added`, and `watches`: whether they can open the dashboard; from a shared users file, only those who can), and whether the People page may change them (`manageable`: the hub keeps its own users file) |
 | `POST /api/viewers` | the owner only: `{"name", "password"}` adds a monitor, or gives one already there that password |
 | `DELETE /api/viewers/<name>` | the owner only: removes a monitor's sign-in (never the owner's) |
-| `GET /api/downloads` | a viewer, **or a device token**: the files in `DIR/downloads` with `kind`, `size`, `sha256` and an `href` that fetches it without a login for an hour |
+| `GET /api/downloads` | a viewer, **or a device token**: the files in `DIR/downloads` with `kind`, `version`, `size`, `sha256` and an `href` that fetches it without a login for an hour |
 
 A range is at most 62 days (400 for the export). `GET /get` is the downloads page, which
-opens with a viewer's sign-in or with the device token the new device will post with, so
-the owner's password is never typed on a monitored device.
+opens with a viewer's sign-in, with a setup code, or with the device token the new device will
+post with, so the owner's password is never typed on a monitored device. A file of the hub's
+that can't be read or written (a full disk) is answered `503` with its name, and nothing is
+changed. That includes signing out: the cookie still works then.
 
 ## Roadmap / easy extensions
 

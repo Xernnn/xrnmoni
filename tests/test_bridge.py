@@ -4,9 +4,13 @@ import http.client
 import io
 import json
 import math
+import os
+import sys
+import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 
 from agent_helpers import config
 
@@ -61,6 +65,50 @@ class BridgeCase(unittest.TestCase):
     def page(self, **kw):
         return dict({"url": "https://example.com/", "title": "Example", "ts_start": T,
                      "ts_end": T + 20}, **kw)
+
+
+class SecretHintTest(BridgeCase):
+    def test_the_log_says_where_the_secret_can_be_read(self):
+        # On Windows config.toml holds it sealed: pasted from there it is refused again.
+        for platform, where in (("win32", "install.bat"), ("linux", "bridge_secret in the config")):
+            with self.subTest(platform=platform), unittest.mock.patch.object(agent.sys, "platform", platform), \
+                    unittest.mock.patch.object(agent, "log") as log:
+                self.start()
+                self.assertEqual(403, self.post(self.page(), secret="b" * 32)[0])
+                self.assertIn(where, "".join(str(c.args[0]) for c in log.call_args_list))
+
+
+class OnePortOneAgentTest(BridgeCase):
+    def test_a_second_agent_cannot_take_the_same_port(self):
+        # On Windows SO_REUSEADDR, which Python's HTTPServer sets, lets both of two accounts' agents
+        # have the port: neither said "port busy", and a page could go to the wrong one.
+        self.start()
+        port = self.bridge.server_address[1]
+        with self.assertRaises(OSError):
+            agent.BrowserBridge(config(bridge_port=port), self.sender).server_close()
+        self.assertEqual(not sys.platform.startswith("win"), agent.BrowserBridge.allow_reuse_address)
+
+
+class ExtensionOnDiskTest(BridgeCase):
+    """The answer to a post says which version of the extension lies in the installers' folder: an
+    older one in the browser then loads it (tests/test_background.mjs)."""
+
+    def test_the_answer_says_which_version_is_on_disk(self):
+        self.start()
+        self.assertIsNone(json.loads(self.post(self.page())[1])["extension"])
+        self.bridge.extension = "1.10.0"
+        self.assertEqual("1.10.0", json.loads(self.post(self.page())[1])["extension"])
+
+    def test_it_is_read_from_the_folder_the_installers_use(self):
+        for platform, var in (("win32", "LOCALAPPDATA"), ("linux", "XDG_DATA_HOME")):
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as base:
+                folder = os.path.join(base, "xrnmoni", "extension")
+                self.assertIsNone(agent.extension_version(platform, {var: base}, "/nowhere"))
+                os.makedirs(folder)
+                for text, want in (('{"version": "1.10.0"}', "1.10.0"), ("{", None), ("[]", None), ('{"version": 1}', None)):
+                    with open(os.path.join(folder, "manifest.json"), "w", encoding="utf-8") as f:
+                        f.write(text)
+                    self.assertEqual(want, agent.extension_version(platform, {var: base}, "/nowhere"))
 
 
 class ValidationTest(BridgeCase):
@@ -156,6 +204,20 @@ class UrlTest(BridgeCase):
         self.assertEqual(self.post(self.page(url=self.URL))[0], 200)
         self.assertEqual(self.sender.events[0]["url"],
                          "https://Mail.Example.com/inbox/42?q=secret&token=abc#msg-9")
+
+
+    def test_a_very_long_address_is_shortened_not_refused(self):
+        # Sign-in and shopping pages carry thousands of characters after the ?. Over 8,192 the post
+        # was refused with 400, and that page's time was lost, though the query isn't even kept.
+        long = "https://login.example.com/start?state=" + "x" * 20000
+        for keep in (False, True):
+            with self.subTest(keep_url_query=keep):
+                self.start(keep_url_query=keep)
+                self.assertEqual(self.post(self.page(url=long))[0], 200)
+                self.assertEqual(self.sender.events[0]["url"], "https://login.example.com/start")
+                self.assertEqual(self.post(self.page(url="https://example.com/" + "y" * 20000))[0], 200)
+                self.assertEqual(self.sender.events[1]["url"], "https://example.com/" + "y" * (8192 - 20))
+                self.assertEqual(self.sender.events[1]["domain"], "example.com")
 
 
 class PrivateTabTest(BridgeCase):

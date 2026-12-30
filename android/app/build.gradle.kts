@@ -35,11 +35,12 @@ android {
 
     defaultConfig {
         applicationId = "com.xern.xrnmoni"
-        // 28: the lock screen (KEYGUARD_SHOWN/HIDDEN) and shutdown/startup usage events start there.
+        // 28: the lock screen's usage events (KEYGUARD_SHOWN/HIDDEN) start there. Shutdown and startup have
+        // theirs from 29 only; the tracker goes by the boot's own time.
         minSdk = 28
         targetSdk = 37
-        versionCode = 6
-        versionName = "0.2.4"
+        versionCode = 7
+        versionName = "0.3.0"
         buildConfigField("String", "DEFAULT_HUB", "\"${filled("xrnmoni.hub")}\"")
     }
 

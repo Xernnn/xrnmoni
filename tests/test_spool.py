@@ -1,9 +1,14 @@
 """The agent's outbox: events are kept on disk until the server has taken them."""
+import contextlib
+import io
 import os
+import sqlite3
 import tempfile
 import time
 import unittest
+import unittest.mock
 
+import requests
 from agent_helpers import FakeServer, config
 
 import agent
@@ -38,6 +43,25 @@ class SpoolTest(unittest.TestCase):
         self.assertEqual(dropped, 3)
         self.assertEqual([e["title"] for _, e in spool.peek(10)], ["e2", "e3", "e4"])
 
+    def test_a_batch_goes_in_and_comes_out_in_one_write(self):
+        # Each row was a commit of its own: taking out the 250 events of one post wrote 1.7 MB,
+        # and sending a week of waiting events half a gigabyte.
+        spool = agent.Spool(self.path)
+        self.addCleanup(spool.close)
+        spool.add([ev(f"a title of the usual length {i}") for i in range(250)])
+        spool.remove([seq for seq, _ in spool.peek(250)])
+        self.assertEqual(0, len(spool))
+        self.assertLess(os.path.getsize(self.path + "-wal"), 400_000)   # every page written is in there
+
+    def test_a_batch_that_fails_half_way_changes_nothing_and_the_next_goes_through(self):
+        spool = agent.Spool(self.path)
+        self.addCleanup(spool.close)
+        spool.add([ev("one")])
+        with self.assertRaises(sqlite3.Error):
+            spool.remove([spool.peek(1)[0][0], {"not": "a number"}])
+        spool.add([ev("two")])
+        self.assertEqual(["one", "two"], [e["title"] for _, e in spool.peek(10)])
+
     def test_the_age_cap_counts_time_waited_not_event_time(self):
         spool = agent.Spool(self.path, max_rows=100, max_days=30)
         self.addCleanup(spool.close)
@@ -46,6 +70,43 @@ class SpoolTest(unittest.TestCase):
         spool.add([{"type": "boot", "ts_start": now - 40 * 86400}])
         self.assertEqual(spool.trim(now), 0)
         self.assertEqual(spool.trim(now + 31 * 86400), 1)  # 31 days unsent: dropped
+
+    def test_a_damaged_file_is_put_aside_and_a_new_one_started(self):
+        # A power cut left the file damaged: every start ended with "file is not a database" (or
+        # "malformed"), the logon task tried again every 5 minutes, and nothing was recorded.
+        spool = agent.Spool(self.path)
+        spool.add([ev(f"e{i}" + "x" * 500) for i in range(200)])
+        spool.close()
+        with open(self.path, "rb") as f:
+            whole = f.read()
+        pages = bytearray(whole)
+        pages[3 * 4096:5 * 4096] = b"\xa5" * 8192
+        for name, damaged in (("random", os.urandom(20000)), ("zeroed", bytes(len(whole))), ("a page", bytes(pages))):
+            with self.subTest(name):
+                with open(self.path, "wb") as f:
+                    f.write(damaged)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    spool = agent.Spool(self.path)
+                spool.add([ev("after")])
+                self.assertEqual([e["title"] for _, e in spool.peek(10)], ["after"])
+                self.assertIsNone(spool.get_state("last_tick"))
+                spool.close()
+                with open(self.path + ".damaged", "rb") as f:
+                    self.assertEqual(f.read(), damaged)          # kept, for whoever wants to look
+                self.assertIn("damaged", out.getvalue())
+                with contextlib.redirect_stdout(io.StringIO()):
+                    agent.Spool(self.path).close()               # and the next start is an ordinary one
+                self.assertEqual(sorted(n for n in os.listdir(os.path.dirname(self.path))),
+                                 ["spool.sqlite", "spool.sqlite.damaged"])
+
+    def test_a_file_that_is_only_in_use_is_not_put_aside(self):
+        agent.Spool(self.path).close()
+        with unittest.mock.patch.object(agent.sqlite3, "connect",
+                                        side_effect=sqlite3.OperationalError("database is locked")):
+            with self.assertRaises(sqlite3.OperationalError):
+                agent.Spool(self.path)
+        self.assertFalse(os.path.exists(self.path + ".damaged"))
 
     def test_default_path_follows_the_platform(self):
         self.assertEqual(agent.default_spool_path("linux", {"XDG_STATE_HOME": "/s"}, "/h"),
@@ -65,6 +126,16 @@ class SenderTest(unittest.TestCase):
         return agent.Sender(config(server_url=kw.pop("url", server.url if server else
                                                       "http://127.0.0.1:9"), **kw), self.spool)
 
+    def test_a_hub_that_takes_its_time_is_waited_for(self):
+        # An old phone answering in 12 seconds took the batch each time, and the agent, gone after
+        # 10, sent the same 250 events again for ever.
+        sender = self.sender(None)
+        with unittest.mock.patch.object(sender.session, "post", side_effect=requests.ConnectTimeout) as post, \
+                contextlib.redirect_stdout(io.StringIO()):
+            sender.put(ev("one"))
+            self.assertEqual("retry", sender.send_once())
+        self.assertEqual(30, post.call_args.kwargs["timeout"])
+
     def test_events_are_deleted_only_after_the_server_took_them(self):
         status = [503]
         server = FakeServer(lambda body: (status[0], {"ok": status[0] == 200}))
@@ -77,6 +148,18 @@ class SenderTest(unittest.TestCase):
         self.assertEqual(s.send_once(), "sent")
         self.assertEqual(len(self.spool), 0)
         self.assertEqual([e["title"] for e in server.events()], ["kept", "kept"])
+
+    def test_half_a_character_is_never_sent(self):
+        # A page that cut its title in the middle of an emoji: the hub couldn't write it, never
+        # answered, and the batch stayed at the head of the spool for ever.
+        server = FakeServer()
+        self.addCleanup(server.close)
+        s = self.sender(server)
+        s.put({**ev("Holiday \ud83d"), "url": "https://a.example/\udc4b"})
+        s.put(ev("whole \U0001f44b"))
+        self.assertEqual("sent", s.send_once())
+        self.assertEqual([("Holiday \ufffd", "https://a.example/\ufffd"), ("whole \U0001f44b", None)],
+                         [(e["title"], e.get("url")) for e in server.events()])
 
     def test_one_bad_event_does_not_stall_the_rest(self):
         def reply(body):

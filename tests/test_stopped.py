@@ -459,6 +459,44 @@ class ShutdownLogTest(unittest.TestCase):
         self.assertIsNone(self.pw.shutdown_time(self.start, self.end, run=slow))
 
 
+class TickStateTest(unittest.TestCase):
+    """The last tick is written to disk for the next start to read, every 2 s until 1.2.3: some 43,000
+    writes a day, 0.4 GB of them, with nothing new in them but the time."""
+
+    def setUp(self):
+        self.saved = []
+        self.spool = agent.Spool(":memory:")
+        self.addCleanup(self.spool.close)
+        keep = self.spool.set_state
+        self.spool.set_state = lambda key, value: (self.saved.append(value["wall"] - T0), keep(key, value))
+        self.state = agent.TickState(self.spool, "boot", T0 - 100)
+        self.part = {"type": "app", "app": "editor", "title": "notes", "start": T0}
+
+    def ticks(self, start, end, part):
+        for t in range(start, end, 2):
+            self.state.tick(T0 + t, 100.0 + t, dict(part) if part else None, awake=50.0 + t)
+
+    def test_the_same_thing_is_written_every_10_seconds(self):
+        self.ticks(0, 60, self.part)
+        self.assertEqual([0, 10, 20, 30, 40, 50], self.saved)
+
+    def test_a_change_is_written_at_once(self):
+        # A part already sent must not be sent again after a kill: what is open, and from when, is
+        # always the newest.
+        self.ticks(0, 4, self.part)
+        self.ticks(4, 8, dict(self.part, title="other"))
+        self.ticks(8, 12, dict(self.part, title="other", start=T0 + 8))   # its first minute was sent
+        self.ticks(12, 14, None)
+        self.assertEqual([0, 4, 8, 12], self.saved)
+        self.state.tick(T0 + 13, 113.0, None, clean="stopped", awake=63.0)
+        self.assertEqual("stopped", self.state.saved()["clean"])
+
+    def test_a_clock_set_back_is_written_at_once(self):
+        self.ticks(0, 2, self.part)
+        self.ticks(-3600, -3598, self.part)
+        self.assertEqual([0, -3600], self.saved)
+
+
 FAKE_MAIN = textwrap.dedent("""
     import sys, types
     sys.path.insert(0, sys.argv[1])

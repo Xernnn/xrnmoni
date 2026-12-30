@@ -1,5 +1,7 @@
 package com.xern.xrnmoni
 
+import com.xern.xrnmoni.data.Recorder
+import com.xern.xrnmoni.domain.Act
 import com.xern.xrnmoni.domain.Event
 import com.xern.xrnmoni.domain.Ids
 import com.xern.xrnmoni.domain.Open
@@ -17,6 +19,7 @@ import com.xern.xrnmoni.domain.UsageType.SCREEN_INTERACTIVE
 import com.xern.xrnmoni.domain.UsageType.SCREEN_NON_INTERACTIVE
 import java.time.LocalDateTime
 import java.time.ZoneId
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
@@ -91,10 +94,12 @@ class TrackerTest {
         assertEquals(
             listOf(
                 listOf("app", "Chat", secs(at(10, 0)), secs(at(10, 0, 30))),
-                listOf("sleep", null, secs(at(10, 0, 30)), secs(at(10, 1, 30))),
+                listOf("sleep", null, secs(at(10, 0, 30)), secs(at(10, 0, 31))),
+                listOf("sleep", null, secs(at(10, 0, 31)), secs(at(10, 1, 30))),
                 listOf("sleep", null, secs(at(10, 1, 30)), secs(at(10, 2))),
                 listOf("locked", null, secs(at(10, 2)), secs(at(10, 2, 5))),
                 listOf("app", "Chat", secs(at(10, 2, 6)), secs(at(10, 2, 20))),
+                listOf("sleep", null, secs(at(10, 2, 20)), secs(at(10, 2, 21))), // its first second, at once
             ),
             shape(step.events),
         )
@@ -113,7 +118,8 @@ class TrackerTest {
         assertEquals(
             listOf(
                 listOf("locked", null, secs(at(10, 0)), secs(at(10, 0, 10))),
-                listOf("sleep", null, secs(at(10, 0, 10)), secs(at(10, 0, 40))),
+                listOf("sleep", null, secs(at(10, 0, 10)), secs(at(10, 0, 11))),
+                listOf("sleep", null, secs(at(10, 0, 11)), secs(at(10, 0, 40))),
                 listOf("locked", null, secs(at(10, 0, 40)), secs(at(10, 0, 50))),
             ),
             shape(step.events),
@@ -138,6 +144,93 @@ class TrackerTest {
         )
     }
 
+    @Test fun aPageOpeningAnotherOfItsOwnClassIsStillTheApp() {
+        // A product opened from a product, and back: the first one's stop comes after the second is in
+        // front, and names the same class.
+        val usage = listOf(
+            Usage(at(10, 0), ACTIVITY_RESUMED, "com.example.chat", "Detail"),
+            Usage(at(10, 1), ACTIVITY_PAUSED, "com.example.chat", "Detail"),
+            Usage(at(10, 1) + 30, ACTIVITY_RESUMED, "com.example.chat", "Detail"),
+            Usage(at(10, 1) + 400, ACTIVITY_STOPPED, "com.example.chat", "Detail"),
+            Usage(at(10, 41), ACTIVITY_PAUSED, "com.example.chat", "Detail"),
+            Usage(at(10, 41) + 30, ACTIVITY_RESUMED, "com.example.chat", "Detail"),
+            Usage(at(10, 41) + 400, ACTIVITY_STOPPED, "com.example.chat", "Detail"),
+            Usage(at(10, 50), ACTIVITY_PAUSED, "com.example.chat", "Detail"),
+            Usage(at(10, 50), SCREEN_NON_INTERACTIVE, "android"),
+            Usage(at(10, 50) + 100, ACTIVITY_STOPPED, "com.example.chat", "Detail"),
+        )
+        val step = tracker.run(state(at(9, 59)), usage, at(9, 59), at(10, 52))
+        val chat = step.events.filter { it.type == "app" }
+        assertEquals(setOf("Chat"), chat.map { it.app }.toSet())
+        assertEquals(secs(at(10, 50) - at(10, 0)), chat.sumOf { it.duration }, 1e-6)
+    }
+
+    @Test fun aLateStopOfAPageReachedAgainThroughAnotherIsNotTheNewOnes() {
+        // Detail opens a sign-in page, which opens Detail anew; both stops come seconds later.
+        val usage = listOf(
+            Usage(at(10, 0), ACTIVITY_RESUMED, "com.example.chat", "Detail"),
+            Usage(at(10, 1), ACTIVITY_PAUSED, "com.example.chat", "Detail"),
+            Usage(at(10, 1) + 30, ACTIVITY_RESUMED, "com.example.maps", "SignIn"),
+            Usage(at(10, 1, 2), ACTIVITY_PAUSED, "com.example.maps", "SignIn"),
+            Usage(at(10, 1, 2) + 30, ACTIVITY_RESUMED, "com.example.chat", "Detail"),
+            Usage(at(10, 1, 5), ACTIVITY_STOPPED, "com.example.maps", "SignIn"),
+            Usage(at(10, 1, 6), ACTIVITY_STOPPED, "com.example.chat", "Detail"),
+        )
+        val step = tracker.run(state(at(9, 59)), usage, at(9, 59), at(10, 30))
+        assertEquals("com.example.chat", step.state.open?.pkg)
+        assertEquals(at(10, 1, 2) + 30, step.state.open?.start)
+    }
+
+    @Test fun closingAWindowOverAnAppGoesBackToTheApp() {
+        // Maps full screen, Chat floating over it for three minutes (or beside it): Maps is resumed all
+        // along, so nothing says it is in front again.
+        val usage = listOf(
+            Usage(at(10, 0), ACTIVITY_RESUMED, "com.example.maps", "Map"),
+            Usage(at(10, 10), ACTIVITY_RESUMED, "com.example.chat", "Main"),
+            Usage(at(10, 13), ACTIVITY_PAUSED, "com.example.chat", "Main"),
+            Usage(at(10, 13, 1), ACTIVITY_STOPPED, "com.example.chat", "Main"),
+            Usage(at(11, 3), ACTIVITY_PAUSED, "com.example.maps", "Map"),
+            Usage(at(11, 3), SCREEN_NON_INTERACTIVE, "android"),
+        )
+        val apps = tracker.run(state(at(9, 59)), usage, at(9, 59), at(11, 5)).events.filter { it.type == "app" }
+        assertEquals(secs(at(10, 13) - at(10, 10)), apps.filter { it.app == "Chat" }.sumOf { it.duration }, 1e-6)
+        assertEquals(secs(at(11, 3) - at(10, 0) - 180_000), apps.filter { it.app == "Maps" }.sumOf { it.duration }, 1e-6)
+    }
+
+    @Test fun ofTwoWindowsOfAnAppTheOneOpenedLastIsTheOneClosed() {
+        // The browser beside Chat, then a second window of it over both, closed after a minute.
+        val usage = listOf(
+            Usage(at(10, 0), ACTIVITY_RESUMED, "com.example.browser", "Tab"),
+            Usage(at(10, 10), ACTIVITY_RESUMED, "com.example.chat", "Main"),
+            Usage(at(10, 20), ACTIVITY_RESUMED, "com.example.browser", "Tab"),
+            Usage(at(10, 21), ACTIVITY_PAUSED, "com.example.browser", "Tab"),
+            Usage(at(10, 21, 1), ACTIVITY_STOPPED, "com.example.browser", "Tab"),
+            Usage(at(10, 40), SCREEN_NON_INTERACTIVE, "android"),
+        )
+        val apps = tracker.run(state(at(9, 59)), usage, at(9, 59), at(10, 45)).events.filter { it.type == "app" }
+        assertEquals(29 * 60.0, apps.filter { it.app == "Chat" }.sumOf { it.duration }, 1e-6)
+    }
+
+    @Test fun afterTheScreenWasOffOnlyWhatResumesIsInFront() {
+        // The pause of Maps never reached the history. It ends with the screen off at the latest, and
+        // isn't taken for the app in front each time another one pauses.
+        val usage = listOf(
+            Usage(at(10, 0), ACTIVITY_RESUMED, "com.example.maps", "Map"),
+            Usage(at(10, 1), ACTIVITY_RESUMED, "com.example.chat", "Main"),
+            Usage(at(10, 2), ACTIVITY_PAUSED, "com.example.chat", "Main"),
+            Usage(at(10, 2), SCREEN_NON_INTERACTIVE, "android"),
+            Usage(at(10, 2, 1), ACTIVITY_STOPPED, "com.example.chat", "Main"),
+            Usage(at(10, 5), SCREEN_INTERACTIVE, "android"),
+            Usage(at(10, 5, 1), ACTIVITY_RESUMED, "com.example.chat", "Main"),
+            Usage(at(10, 6), ACTIVITY_PAUSED, "com.example.chat", "Main"),
+            Usage(at(10, 6, 2), ACTIVITY_RESUMED, "com.example.game", "Play"),
+        )
+        val step = tracker.run(state(at(9, 59)), usage, at(9, 59), at(10, 8))
+        val after = step.events.filter { it.type == "app" && it.start >= secs(at(10, 5, 1)) }
+        assertEquals(listOf("Chat", "Chat", "com.example.game"), after.map { it.app })
+        assertEquals(listOf(Act("com.example.game", "Play")), step.state.resumed)
+    }
+
     @Test fun anIntervalIsCutAtLocalMidnight() {
         val usage = listOf(
             Usage(at(23, 59, 30), ACTIVITY_RESUMED, "com.example.chat"),
@@ -149,7 +242,7 @@ class TrackerTest {
                 listOf("app", "Chat", secs(at(23, 59, 30)), secs(at(0, 0, day = 21))),
                 listOf("app", "Chat", secs(at(0, 0, day = 21)), secs(at(0, 0, 45, day = 21))),
             ),
-            shape(step.events),
+            shape(step.events.filter { it.type == "app" }),
         )
     }
 
@@ -192,27 +285,29 @@ class TrackerTest {
         assertEquals(listOf(listOf("app", "Chat", secs(at(10, 2)), secs(at(10, 3)))), shape(two.events))
         val end = listOf(Usage(at(10, 3, 40), SCREEN_NON_INTERACTIVE, "android"))
         val three = tracker.run(two.state, end, at(10, 3, 30), at(10, 4))
-        assertEquals(listOf(listOf("app", "Chat", secs(at(10, 3)), secs(at(10, 3, 40)))), shape(three.events))
+        assertEquals(listOf("app", "Chat", secs(at(10, 3)), secs(at(10, 3, 40))), shape(three.events).first())
     }
 
     @Test fun aShutdownIsAPointAndThePhoneSleepsUntilItStartsAgain() {
-        val tracker = Tracker("install-a", zone, { labels[it] ?: it }, currentBoot = at(12, 0))
         val usage = listOf(
             Usage(at(10, 0), ACTIVITY_RESUMED, "com.example.chat"),
             Usage(at(10, 0, 20), DEVICE_SHUTDOWN, "android"),
             Usage(at(10, 1, 50), DEVICE_STARTUP, "android"),
+            Usage(at(10, 2, 10), KEYGUARD_SHOWN, "android"),
             Usage(at(10, 2, 30), KEYGUARD_HIDDEN, "android"),
         )
-        val step = tracker.run(state(at(9, 59)), usage, at(9, 59), at(10, 3))
+        val step = tracker.run(state(at(9, 59)).copy(began = at(12, 0)), usage, at(9, 59), at(10, 3))
         assertEquals(
             listOf(
                 listOf("app", "Chat", secs(at(10, 0)), secs(at(10, 0, 20))),
                 listOf("shutdown", null, secs(at(10, 0, 20)), secs(at(10, 0, 20))),
-                listOf("sleep", null, secs(at(10, 0, 20)), secs(at(10, 1, 20))),
+                listOf("sleep", null, secs(at(10, 0, 20)), secs(at(10, 0, 21))),
+                listOf("sleep", null, secs(at(10, 0, 21)), secs(at(10, 1, 20))),
                 listOf("sleep", null, secs(at(10, 1, 20)), secs(at(10, 1, 50))),
                 // an earlier boot than this one, so the history reports it
                 listOf("boot", null, secs(at(10, 1, 50)), secs(at(10, 1, 50))),
-                listOf("locked", null, secs(at(10, 1, 50)), secs(at(10, 2, 30))),
+                // locked from when the history says so: a phone with no lock screen never does
+                listOf("locked", null, secs(at(10, 2, 10)), secs(at(10, 2, 30))),
             ),
             shape(step.events).sortedWith(compareBy({ it[2] as Double }, { it[0] as String })),
         )
@@ -221,21 +316,20 @@ class TrackerTest {
     @Test fun aStartupWithNoShutdownEndsTheAppWhereThePhoneWasLastSeen() {
         val one = tracker.run(state(at(9, 59)), listOf(Usage(at(10, 0), ACTIVITY_RESUMED, "com.example.chat")), at(9, 59), at(10, 1, 30))
         assertEquals(at(10, 1, 30), one.state.alive)
-        // The battery ran out; nothing until the phone starts again at noon.
-        val two = tracker.run(one.state, listOf(Usage(at(12, 0), DEVICE_STARTUP, "android")), at(10, 1, 30), at(12, 0, 10))
+        // The power was lost; nothing until the phone starts again at noon, and this boot is a later one.
+        val two = tracker.run(one.state.copy(began = at(13, 0)), listOf(Usage(at(12, 0), DEVICE_STARTUP, "android")), at(10, 1, 30), at(12, 0, 10))
         val kinds = shape(two.events)
         assertEquals(listOf("app", "Chat", secs(at(10, 1)), secs(at(10, 1, 30))), kinds.first())
         val sleep = two.events.filter { it.type == "sleep" }
-        assertEquals(listOf("sleep", null, secs(at(10, 1, 30)), secs(at(10, 2, 30))), shape(sleep).first())
+        assertEquals(secs(at(10, 1, 30)), sleep.first().start, 0.0)
         assertEquals(listOf("boot", null, secs(at(12, 0)), secs(at(12, 0))), shape(two.events.filter { it.type == "boot" }).single())
         assertEquals(secs(at(12, 0)), sleep.last().end, 0.0)
         assertEquals(secs(at(12, 0) - at(10, 1, 30)), sleep.sumOf { it.duration }, 1e-6)
-        assertEquals("locked", two.state.open?.type)
+        assertNull(two.state.open) // on, and nothing yet says what shows
     }
 
     @Test fun aStartupOfThisBootIsLeftToTheBootEvent() {
-        val tracker = Tracker("install-a", zone, currentBoot = at(10, 0))
-        val step = tracker.run(state(at(9, 59)), listOf(Usage(at(10, 0, 30), DEVICE_STARTUP, "android")), at(9, 59), at(10, 1))
+        val step = tracker.run(state(at(9, 59)).copy(began = at(10, 0)), listOf(Usage(at(10, 0, 30), DEVICE_STARTUP, "android")), at(9, 59), at(10, 1))
         assertTrue(step.events.none { it.type == "boot" })
         val boot = tracker.bootEvent(at(10, 0), 57)
         assertEquals(boot.id, tracker.bootEvent(at(10, 0) + 400, 57).id) // the boot time moves a little between starts
@@ -251,6 +345,18 @@ class TrackerTest {
         val two = tracker.run(one.state, listOf(Usage(later + 5_000, ACTIVITY_RESUMED, "com.example.maps")), later, later + 10_000)
         assertEquals(listOf(listOf("app", "Chat", secs(at(10, 0)), secs(at(10, 0, 30)))), shape(two.events))
         assertEquals("com.example.maps", two.state.open?.pkg)
+    }
+
+    @Test fun historyTooOldToReadLeavesTheClocksCorrectionStanding() {
+        // The phone's clock is two hours ahead, and xrnmoni was stopped for over a week.
+        val ahead = 2 * 3_600_000L
+        val before = state(at(9, 59) + ahead).copy(offset = ahead, boot = "count 5", wall = at(9, 59) + ahead, elapsed = 60_000, anchored = "count 5")
+        val later = at(10, 0, day = 28)
+        val usage = listOf(Usage(later + ahead, ACTIVITY_RESUMED, "com.example.maps"), Usage(later + ahead + 30_000, SCREEN_NON_INTERACTIVE, "android"))
+        val step = tracker.run(before, usage, later + ahead, later + ahead + 60_000)
+        assertEquals(listOf("app", "Maps", secs(later), secs(later + 30_000)), shape(step.events).first())
+        assertEquals(ahead, step.state.offset)
+        assertEquals("count 5", step.state.anchored)
     }
 
     @Test fun eventsOutsideTheRunsWindowAreLeftForAnotherRun() {
@@ -432,21 +538,56 @@ class TrackerTest {
         assertEquals("+2d", Tracker.jumpLabel(2 * 86_400_000L + 10_000))
     }
 
-    @Test fun theRoundsAfterTheScreenGoesOffSendTheSleep() {
-        // Chat until the screen goes off at 10:00:20; the rounds the service runs after that, each
-        // reading up to its time less the read lag, as the Recorder does.
+    @Test fun theFirstRoundAfterTheScreenGoesOffSendsTheSleep() {
+        // Chat until the screen goes off at 10:00:20. It took a second round, the phone held awake for
+        // more than a minute after every screen-off, for the hub to have a whole minute of the sleep.
         val off = at(10, 0, 20)
-        val usage = listOf(Usage(at(10, 0), ACTIVITY_RESUMED, "com.example.chat"), Usage(off, SCREEN_NON_INTERACTIVE, "android"))
-        var s = tracker.run(state(at(9, 59)), usage, at(9, 59), off - 1_000).state
-        val sent = mutableListOf<Event>()
-        for (after in Tracker.SCREEN_OFF_ROUNDS_MS) {
-            val end = off + after - com.xern.xrnmoni.data.Recorder.LAG_MS
-            val step = tracker.run(s, usage, s.cursor, end)
-            sent += step.events
-            s = step.state
+        val on = at(10, 30, 45)
+        val usage = listOf(
+            Usage(at(10, 0), ACTIVITY_RESUMED, "com.example.chat"),
+            Usage(off, SCREEN_NON_INTERACTIVE, "android"),
+            Usage(on, SCREEN_INTERACTIVE, "android"),
+        )
+        val before = tracker.run(state(at(9, 59)), usage, at(9, 59), off - 1_000)
+        val first = tracker.run(before.state, usage, before.state.cursor, off + Tracker.SCREEN_OFF_ROUNDS_MS.first() - Recorder.LAG_MS)
+        assertEquals(
+            listOf(listOf("app", "Chat", secs(at(10, 0)), secs(off)), listOf("sleep", null, secs(off), secs(off + 1_000))),
+            shape(first.events),
+        )
+        // Woken half an hour on, the rest of the sleep follows, whole and once.
+        val rest = tracker.run(first.state, usage, first.state.cursor, at(10, 31)).events
+        val sleep = (first.events + rest).filter { it.type == "sleep" }
+        sleep.zipWithNext().forEach { (a, b) -> assertEquals(a.end, b.start, 0.0) }
+        assertEquals(listOf(secs(off), secs(on)), listOf(sleep.first().start, sleep.last().end))
+        assertEquals(secs(on - off), sleep.sumOf { it.duration }, 1e-6)
+        // Read in one go instead, in the morning say, it is the same events.
+        val whole = tracker.run(state(at(9, 59)), usage, at(9, 59), at(10, 31)).events
+        assertEquals(whole.map { it.id }, (before.events + first.events + rest).map { it.id })
+    }
+
+    @Test fun thePhoneIsHeldAwakeForASecondRoundOnlyWhereTheSleepWasNotSent() {
+        fun rounds(unsent: Boolean): List<Any> {
+            val did = mutableListOf<Any>()
+            runBlocking {
+                Tracker.afterScreenOff(wait = { did += it }, round = { did += "round" }, again = { did += "again by $it"; unsent })
+            }
+            return did
         }
-        assertEquals(listOf("app", "Chat", secs(at(10, 0)), secs(off)), shape(sent).first())
-        assertEquals("sleep", sent.last().type)
-        assertEquals(secs(off), sent.last().start, 0.0)
+        assertEquals(listOf(5_000L, "round", "again by 67000"), rounds(unsent = false))
+        assertEquals(listOf(5_000L, "round", "again by 67000", 67_000L, "round"), rounds(unsent = true))
+    }
+
+    @Test fun aSleepAnOlderXrnmoniBeganGoesOnWhereItStopped() {
+        // Updated while the phone slept: 0.3.0 and older had sent whole minutes from the sleep's start,
+        // or nothing of it yet.
+        val off = at(10, 0, 20)
+        for (minutes in 0..2) {
+            val sent = off + minutes * 60_000L
+            val open = Open("sleep", start = off, sent = sent)
+            val step = tracker.run(state(sent + 5_000).copy(screenOn = false, open = open), listOf(Usage(at(10, 10), SCREEN_INTERACTIVE, "android")), sent + 5_000, at(10, 11))
+            assertEquals("$minutes", secs(sent), step.events.first().start, 0.0)
+            assertEquals("$minutes", secs(at(10, 10) - sent), step.events.sumOf { it.duration }, 1e-6)
+            step.events.zipWithNext().forEach { (a, b) -> assertEquals("$minutes", a.end, b.start, 0.0) }
+        }
     }
 }

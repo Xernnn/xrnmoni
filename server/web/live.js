@@ -26,6 +26,18 @@ export function problems(info) {
     .map((s) => `${PARTS[s.part] || s.part} · ${s.state}`);
 }
 
+// The version the hub's downloads hold for this device when it is newer than the device's own, or
+// null: each part a number, so 1.10.0 is newer than 1.9.0.
+export function update(info, files) {
+  const file = (files || []).find((f) => f.kind.toLowerCase() === ((info && info.os) || "").toLowerCase());
+  if (!file || !file.version || !info.version) return null;
+  const [have, held] = [info.version, file.version].map((v) => v.split(".").map(Number));
+  for (let i = 0; i < Math.max(have.length, held.length); i++) {
+    if ((held[i] || 0) !== (have[i] || 0)) return (held[i] || 0) > (have[i] || 0) ? file.version : null;
+  }
+  return null;
+}
+
 // Every clock jump of the day, in order ("+1d, -1d"), or "". The last alone hid a clock set
 // ahead and back again.
 export function clockJump(marks) {

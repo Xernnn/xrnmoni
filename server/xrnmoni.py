@@ -12,17 +12,19 @@ may not strip that prefix. Standard library only, plus `bcrypt` to read the user
                                       {"device", "os", "events": [{id, type, app, title, url,
                                       domain, ts_start, ts_end, duration}]}
                                       200 {"ok", "inserted", "duplicates",
-                                           "rejected": [{"index", "id", "error"}], "device"}
+                                           "rejected": [{"index", "id", "error"}], "device"};
+                                      429 past what a device may send in a day (DAY_EVENTS)
     POST   /api/session               with Basic auth and X-Xrn-Client: sets the sign-in cookie
     DELETE /api/session               signs this browser out, and ends its cookie for good
     DELETE /api/sessions              signs everyone out (the owner only): a new session key, and a
                                       new cookie for the browser that asked
-    GET    /api/devices               each device: when it was last heard from, what it's doing
+    GET    /api/devices               each device: when it was last heard from, what it's doing, or since
+                                      when it is silent, or at rest (off, asleep)
     GET    /api/day?since=&until=     per device: the timeline, active time, apps, sites, categories; and
-                                      the active time of them together, an hour on two counted once
-                                      (timeline=0: the figures without the timeline)
+                                      the active time and categories of them together, an hour on two
+                                      counted once (timeline=0: the figures without the timeline)
     GET    /api/days?bounds=t0,t1,..  per day (t0-t1, t1-t2, ...) and device: active time, categories; and
-                                      per day the active time of them together
+                                      per day both of them together
     GET    /api/coverage?bounds=t0,t1,..  per device and day: how much was recorded, not recorded, no data
     GET    /api/detail?since=&until=&app=|site=|category=
                                       the window titles or pages behind one row, with time
@@ -34,9 +36,14 @@ may not strip that prefix. Standard library only, plus `bcrypt` to read the user
     GET    /api/targets               the daily targets per category; ETag: "<version>"
     PUT    /api/targets               replaces them (the owner only), as the rules are
     GET    /api/changes?seq=&wait=    {"seq"}, as soon as it isn't [seq] or [wait] seconds pass
-    GET    /api/tokens                the device tokens (the owner only): id, device, made, last post
-    POST   /api/tokens                {"device"}: a new device token, answered once and never again
-    DELETE /api/tokens/<id>           revokes one
+    GET    /api/tokens                the device tokens (the owner only): id, device, made, last post,
+                                      the setup code's token and whether it has posted an event
+    POST   /api/tokens                {"device"}: a new device token, answered once and never again; 409
+                                      for a name in use, unless "again": true, which gives the device
+                                      there another, its old one ending at the new one's first event
+    POST   /api/setup                 Authorization: Code <setup code>: a token for the device being set
+                                      up; 410 once a device set up with that code has posted
+    DELETE /api/tokens/<id>           revokes that device's, with one still waiting for its first post
     GET    /api/viewers               who can sign in (the owner only): the owner, then the monitors
     POST   /api/viewers               {"name", "password"}: adds a monitor who may watch, not manage
     DELETE /api/viewers/<name>        removes a monitor (the owner's own account stays)
@@ -55,7 +62,7 @@ monitor watches but manages nothing. Device tokens only post events.
 
     python3 xrnmoni.py --data DIR [--host 127.0.0.1] [--port 5240] [--users FILE] [--prefix /xrnmoni]
     python3 xrnmoni.py user add|remove|list [NAME] --data DIR [--users FILE]
-    python3 xrnmoni.py token add DEVICE|list|revoke ID --data DIR
+    python3 xrnmoni.py token add DEVICE [--again]|list|revoke ID --data DIR
 
 DIR holds the database, the device tokens, the category rules and targets, the downloads/ folder the Get page
 lists (the agents' installers, put there by hand) and, by default, the users file.
@@ -63,8 +70,11 @@ lists (the agents' installers, put there by hand) and, by default, the users fil
 import argparse
 import base64
 import bisect
+import contextlib
 import csv
 import fnmatch
+import functools
+import gzip
 import hashlib
 import hmac
 import io
@@ -83,6 +93,7 @@ import time
 import zlib
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 try:
@@ -93,6 +104,11 @@ except ImportError:  # Windows
 
 MAX_BODY = 8 * 1024 * 1024  # an agent back after days offline sends what it kept, up to MAX_EVENTS
 MAX_EVENTS = 10000
+# What one device may send in a day (UTC); the rest is answered 429, which agents keep and send later.
+# An agent sends 1,000 to 3,000 events on most days, about 350 bytes each; a week offline with seven
+# hours a day of a title that changes every 2 s comes to 88,000.
+DAY_EVENTS = 100_000
+DAY_BYTES = 64 * 1024 * 1024
 # One event. Every agent sends its stretches in pieces of at most 60 s; a longer one is made up,
 # and one dated far ahead hid what came after it (a "sleep" to tomorrow, a shutdown, a status "ok").
 MAX_SPAN_S = 3600
@@ -114,6 +130,9 @@ WORDS = ("sleep", "shutdown", WAKE)  # the points that say whether the quiet aft
 NO_DATA_S = 300  # time no event covers shows as "No data" once it is this long
 SILENT_S = 600  # a device not heard from this long, and not asleep, locked or shut down, is silent
 SILENT_PHONE_S = 2700  # a phone posts at least every 15 minutes, and later when Android holds it back
+# A phone's stretch asleep or locked explains a night. Longer than this, a phone switched off or
+# without xrnmoni looks the same, and one that was only asleep sends the rest when it wakes.
+PHONE_REST_S = 12 * 3600
 PRIVATE = "Private"  # what agents send for a private window's title and a private tab's page
 DEVICE_NAME = re.compile(r"[^\x00-\x1f\x7f]{1,64}")
 MERGE_GAP_S = 5  # pieces of the same thing this close are one stretch on the timeline
@@ -146,7 +165,13 @@ USER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 TOKEN = re.compile(r"xrnmoni_([0-9a-f]{8})_([A-Za-z0-9_-]{43})")
 TOKEN_ID = re.compile(r"[0-9a-f]{8}")
 MAX_TOKENS = 50
+# A setup code: eight of these thirty, none of which reads as another (no 0 O, 1 I L, U).
+CODE_LETTERS = "23456789ABCDEFGHJKMNPQRSTVWXYZ"
+CODE = re.compile(f"[{CODE_LETTERS}]{{8}}")
+CODE_S = 3600  # how long one works at most: time to set the device up in
+CODE_TOKENS = 10  # the tokens one code gives: enough to start over a few times, not to fill the list with
 DOWNLOAD_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,120}")
+LINK_KEY = re.compile(r"([0-9]{1,12})\.([0-9a-f]{32})")  # until when, and the hub's word for it
 DOWNLOAD_TYPES = {
     ".apk": "application/vnd.android.package-archive",
     ".zip": "application/zip",
@@ -160,6 +185,7 @@ DOWNLOAD_KINDS = (("Windows", lambda n: "windows" in n and n.endswith((".zip", "
                   ("Android", lambda n: n.endswith(".apk")),
                   ("Chrome, Edge", lambda n: "extension" in n and n.endswith(".zip")),
                   ("Firefox", lambda n: n.endswith(".xpi")))
+DOWNLOAD_VERSION = re.compile(r"-(\d+(?:\.\d+){1,3})\.")  # xrnmoni-windows-1.2.3.zip
 LINK_S = 3600  # how long a download link from /api/downloads works
 MAX_RULES = 500
 MAX_TARGETS = 100
@@ -178,6 +204,8 @@ WEB_TYPES = {
 }
 WEB_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,80}")
 JSON = "application/json; charset=utf-8"
+PACKED = ("text/", "application/json", "application/manifest", "image/svg")  # what is worth packing
+PACK_FROM = 1024
 # The page's own files and requests to this server, nothing else: a window title that slipped
 # past the page's escaping still couldn't run or send anything anywhere.
 BASE_HEADERS = {
@@ -237,16 +265,31 @@ class LogFile:
         pass
 
 
+class Unwritable(OSError):
+    """A file of the hub's couldn't be written: the disk is full, most likely."""
+
+    def __init__(self, path, why):
+        super().__init__(f"{path} can't be written: {why}")
+        self.name = os.path.basename(path)
+
+
 def write_private(path, text):
-    """Writes [text] whole to a new file that then takes [path]'s place, so a reader gets one
-    version or the other, never half of one."""
+    """Writes [text], or bytes, whole to a new file that then takes [path]'s place, so a reader gets
+    one version or the other, never half of one. Unwritable leaves the old one there."""
+    data = text.encode() if isinstance(text, str) else text
     tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-        f.write(text)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    try:
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except OSError as e:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise Unwritable(path, e) from e
 
 
 def lock_file(fd):
@@ -267,6 +310,21 @@ def unlock_file(fd):
             msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         except OSError:
             pass
+
+
+@contextlib.contextmanager
+def locked(path):
+    """Holds [path]'s lock, a file beside it, against the other servers that share it."""
+    try:
+        fd = os.open(f"{path}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as e:
+        raise Unwritable(path, e) from e
+    try:
+        lock_file(fd)
+        yield
+    finally:
+        unlock_file(fd)
+        os.close(fd)
 
 
 def file_stamp(path):
@@ -290,9 +348,27 @@ class Untimely(BadEvent):
 
 
 def number(value, name):
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-        raise BadEvent(f"{name} must be a number")
-    return float(value)
+    try:
+        if not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value):
+            return float(value)
+    except OverflowError:  # a whole number of 400 digits
+        pass
+    raise BadEvent(f"{name} must be a number")
+
+
+# Half of a surrogate pair, written out or escaped: JSON can hold one, UTF-8 can't.
+HALF_PAIR = re.compile(r"\\u[dD][89a-fA-F]|[\ud800-\udfff]")
+
+
+def read_json(raw):
+    """What a request's body says. A page that cuts its title in the middle of an emoji leaves half
+    a character, which can be neither stored nor sent back: it is read as U+FFFD."""
+    text = raw.decode(json.detect_encoding(raw), "surrogatepass")
+    doc = json.loads(text)
+    if HALF_PAIR.search(text):
+        text = json.dumps(doc, ensure_ascii=False)
+        doc = json.loads(text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace"))
+    return doc
 
 
 def text_field(e, key):
@@ -510,6 +586,16 @@ class Store:
                 """SELECT 1 FROM events WHERE device=? AND ts_start > ? AND ts_start <= ? AND type='boot'
                    LIMIT 1""", (device, after, at)).fetchone() is not None
 
+    def put_down(self, device, at):
+        """When [device], a phone asleep or locked at [at], was last anything else; None if never.
+        Its sleep comes in minutes, with the lock screen and wakes for notices among them."""
+        left_out = (*QUIET_POINTS, WAKE, "sleep", "locked")
+        with self.lock:
+            row = self.db.execute(
+                f"""SELECT ts_end FROM events WHERE device=? AND ts_start < ? AND type NOT IN ({",".join("?" * len(left_out))})
+                   ORDER BY ts_start DESC LIMIT 1""", (device, at, *left_out)).fetchone()
+        return row and row[0]
+
     def latest(self, device):
         """The device's newest events, newest first, with when each reached the hub."""
         with self.lock:
@@ -648,13 +734,14 @@ def without(start, end, cuts):
     return out
 
 
-def excuses(kind, title, point, android):
+def excuses(kind, title, point, android, quiet=0.0):
     """Whether a device saying nothing after this event of its ([point]: a moment, not a stretch) is
     what anyone would expect, so the quiet is neither "No data" nor "Not heard from": the machine
     shutting down or restarting (titled "system", or nothing by an older agent; not "logoff", the
     child signing out, nor "stopped", by hand), the desktop agent's word, sent as a point just
     before the machine sleeps, that it is going to sleep, and on a phone a stretch asleep or locked,
-    since Android holds a phone's posts back while its screen is off. A desktop's sleep or locked
+    since Android holds a phone's posts back while its screen is off, for PHONE_REST_S of [quiet]
+    (seconds since that event) and no longer. A desktop's sleep or locked
     stretch doesn't: its agent sends one when the machine wakes or while it is locked, so the
     device was there after it. Nor does a wake, the display coming on or the machine resuming: the
     device is there again."""
@@ -662,7 +749,7 @@ def excuses(kind, title, point, android):
         return title in (None, "", "system")
     if kind == "sleep" and point:
         return True
-    return bool(android) and kind in ("sleep", "locked")
+    return bool(android) and kind in ("sleep", "locked") and quiet < PHONE_REST_S
 
 
 def blind_since(statuses):
@@ -733,6 +820,20 @@ def active_together(days):
     return round(spanned(span for day in days for span in day.spans), 1)
 
 
+def categories_together(days):
+    """Each category's time over several devices' [days], counted likewise: [[name, seconds]]."""
+    names = {name for day in days for name in day.category_spans}
+    return ranked({name: spanned(span for day in days for span in day.category_spans.get(name, ())) for name in names}, MAX_RULES)
+
+
+def lengthen(spans, start, end):
+    """Adds [start, end) to [spans], a list in order, as part of the last one if that ends there."""
+    if spans and spans[-1][1] == start:
+        spans[-1][1] = end
+    else:
+        spans.append([start, end])
+
+
 def add(table, key, seconds):
     table[key] = table.get(key, 0.0) + seconds
 
@@ -756,6 +857,7 @@ class Day:
         self.spans = []  # [start, end] of each stretch of active time, exactly: what several devices' days share
         self.totals = {}
         self.apps, self.sites, self.categories = {}, {}, {}
+        self.category_spans = {}  # each category's, as [spans]
         self.details = {}  # the titles or pages behind [want] = ("app"|"site"|"category", name)
         self.segments, self.web, self.marks = [], [], []
         self.sittings = []  # [start, end] of each stretch of active time with no break of SITTING_BREAK_S
@@ -838,6 +940,8 @@ class Day:
         for a, b, due in gaps:
             def in_time(got):
                 return got is None or got <= due
+            if not earlier and not bisect.bisect_right(times, a + 1):
+                continue  # before its first event ever: a boot then was before xrnmoni was there
             booted = [t for t, got in boots if a < t < b and in_time(got)]
             if booted:
                 # Off up to the boot; what comes after it is the device on, saying nothing yet.
@@ -852,7 +956,7 @@ class Day:
                 continue
 
             def holds(m, t):
-                return excuses(*m[1:4], android and (blind is None or t < blind)) and in_time(m[4])
+                return excuses(*m[1:4], android and (blind is None or t < blind), t - m[0]) and in_time(m[4])
             # An agent closes its stretch and says it stops or sleeps at about the same moment, so
             # that point may come just before the stretch's end; a wake after it takes it back.
             said = None
@@ -864,10 +968,11 @@ class Day:
             if said and not holds(word, a):
                 word = said
             # The words said during the gap each hold from then on, and a phone's stretch asleep or
-            # locked holds only until its usage access went off.
+            # locked holds only until its usage access went off, or PHONE_REST_S.
             turns = [m for m in marks[i:bisect.bisect_left(times, b)] if m[3] and m[1] in WORDS]
-            if blind is not None and a < blind < b:
-                turns = sorted(turns + [(blind, None, None, None, None)], key=lambda m: m[0])
+            ends = [t for t in (blind, word[0] + PHONE_REST_S if android else None) if t is not None and a < t < b]
+            if ends:
+                turns = sorted(turns + [(t, None, None, None, None) for t in ends], key=lambda m: m[0])
             excused, start, missing = holds(word, a), a, []
             for m in turns:
                 word = m if m[1] is not None else word
@@ -905,10 +1010,7 @@ class Day:
                     self.stretch(self.segments, x, y, STOPPED, stop[2], None)
                 continue
             self.active += d
-            if self.spans and self.spans[-1][1] == x:
-                self.spans[-1][1] = y
-            else:
-                self.spans.append([x, y])
+            lengthen(self.spans, x, y)
             # A few minutes away (a drink, the door) don't end a sitting; a longer break does.
             if self.sittings and x - self.sittings[-1][1] < SITTING_BREAK_S:
                 self.sittings[-1][1] = y
@@ -930,6 +1032,7 @@ class Day:
                 if not cat:
                     cat, source = category("app", app[2][0]), (app[2][0], "app")
             add(self.categories, cat or "", d)
+            lengthen(self.category_spans.setdefault(cat or "", []), x, y)
             if web:
                 self.stretch(self.web, x, y, "web", web[2][0], cat)
             self.stretch(self.segments, x, y, "app" if app else "web", (app or web)[2][0], cat)
@@ -1094,11 +1197,24 @@ class Categories(Kept):
 
 # ---- device tokens ------------------------------------------------------------------------------
 
+class InUse(ValueError):
+    """A device of this name is here already."""
+
+
+class CodeUsed(ValueError):
+    """The device this setup code was made for is set up."""
+
+
 class Tokens:
     """What an agent posts with in place of a password, shaped `xrnmoni_<id>_<secret>`, one per device, made
     and revoked with `xrnmoni.py token`. Only a SHA-256 of the secret is kept, in tokens.json, so a
     copy of that file posts nothing; the secret is 32 random bytes, which no guessing reaches, so a
     fast hash is enough. A token posts events under its own device's name and reads nothing.
+
+    A device has one, and while it is being given another, that one too, after it in the list: the
+    old goes on working until the new one's first post is taken (used()). Each time a setup code is
+    typed it gives a token of its own (trade()), listed after the one the code was made with, whose id
+    it names in "code"; the first of them to post ends the others and has the device.
 
     The first server had one shared token in XRNMONI_TOKEN; it still posts, under the name the
     agent sends."""
@@ -1112,18 +1228,20 @@ class Tokens:
         self.found = []
 
     def read(self):
+        """The tokens kept. A damaged file leaves those read before it, or is Unreadable: taken for
+        none, it turned every device away, and the next one added was written over the rest."""
         stamp = file_stamp(self.path)
         with self.lock:
             if stamp == self.seen:
                 return self.found
         try:
             with open(self.path, encoding="utf-8") as f:
-                doc = json.load(f)
-            found = doc.get("tokens") if isinstance(doc, dict) else None
-            found = [t for t in found if isinstance(t, dict)] if isinstance(found, list) else []
+                found = [t for t in json.load(f)["tokens"] if isinstance(t, dict)]
         except FileNotFoundError:
             found = []
-        except (OSError, ValueError) as e:
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            if self.seen is None:
+                raise Unreadable(self.path, e) from e
             log(f"{self.path} can't be read, so the tokens read before it hold: {e}")
             return self.found
         with self.lock:
@@ -1148,14 +1266,28 @@ class Tokens:
             return True, None
         return False, None
 
-    def add(self, device):
+    def add(self, device, again=False, heard=()):
+        """A new token for [device]. Raises InUse if the name has a token, or is one of [heard] (the
+        devices with data here), unless it is the device there that needs another ([again])."""
         if not isinstance(device, str) or not DEVICE_NAME.fullmatch(device.strip()):
             raise ValueError("a device name is 1 to 64 characters, with no control characters")
         with self.writing:
-            return self._add(device)
+            return self._add(device.strip(), again, heard)
 
-    def _add(self, device):
+    def _add(self, device, again, heard):
         found = self.read()
+        if again:
+            here = next((self.code_of(t) for t in found if t.get("device") == device), None)
+            found = [t for t in found if t.get("device") != device or self.code_of(t) == here]
+        else:
+            # Two devices added under one name were one on the dashboard, their time drawn over each other.
+            used = next((n for n in [*(t.get("device") for t in found), *heard] if str(n).lower() == device.lower()), None)
+            if used is not None:
+                raise InUse(f"{used} is in use")
+        return self.insert(found, len(found), device)
+
+    def insert(self, found, at, device, **more):
+        """Writes [found] with a new token for [device] in place [at]; that token."""
         if len(found) >= MAX_TOKENS:
             raise ValueError(f"there are {MAX_TOKENS} tokens already; revoke one first")
         taken = {t.get("id") for t in found}
@@ -1163,12 +1295,50 @@ class Tokens:
         while token_id in taken:
             token_id = secrets.token_hex(4)
         secret = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip("=")
-        entry = {"id": token_id, "device": device.strip(), "sha256": hashlib.sha256(secret.encode()).hexdigest(),
-                 "created": int(time.time())}
-        write_private(self.path, json.dumps({"tokens": [*found, entry]}, ensure_ascii=False, indent=1))
+        entry = {"id": token_id, "device": device, "sha256": hashlib.sha256(secret.encode()).hexdigest(),
+                 "created": int(time.time()), **more}
+        self.write([*found[:at], entry, *found[at:]])
         return f"xrnmoni_{token_id}_{secret}"
 
+    def write(self, found):
+        write_private(self.path, json.dumps({"tokens": found}, ensure_ascii=False, indent=1))
+
+    @staticmethod
+    def code_of(t):
+        """The id of the token the setup code token [t] belongs to was made with: its own, or the one
+        it was given beside."""
+        return t.get("code") or t.get("id")
+
+    def trade(self, token_id):
+        """(device, a new token for it) for the setup code made with token [token_id], or None once that
+        is revoked. CodeUsed once one of the code's tokens has posted, or CODE_TOKENS were given."""
+        with self.writing:
+            found = self.read()
+            given = [i for i, t in enumerate(found) if self.code_of(t) == token_id]
+            if not given:
+                return None
+            if len(given) > CODE_TOKENS or any(found[i].get("used") for i in given):
+                raise CodeUsed("code already used")
+            device = found[given[0]].get("device")
+            return device, self.insert(found, given[-1] + 1, device, code=token_id)
+
+    def used(self, header):
+        """A post with events in it was taken from this token: it is its device's from now on. The
+        device's older ones end, and so do the others its setup code gave, and the code."""
+        m = TOKEN.fullmatch(header[7:].strip())
+        if not m or not any(t.get("id") == m[1] and not t.get("used") for t in self.read()):
+            return
+        with self.writing:
+            found = self.read()
+            at = next((i for i, t in enumerate(found) if t.get("id") == m[1]), None)
+            if at is None:
+                return
+            one = {**found[at], "used": int(time.time())}
+            after = [t for t in found[at + 1:] if t.get("device") != one.get("device") or self.code_of(t) != self.code_of(one)]
+            self.write([*(t for t in found[:at] if t.get("device") != one.get("device")), one, *after])
+
     def revoke(self, token_id):
+        """Revokes token [token_id] and its device's others; whether it was there."""
         with self.writing:
             return self._revoke(token_id)
 
@@ -1178,15 +1348,16 @@ class Tokens:
             found = self.read()
             kept = [t for t in found if t.get("device") != device]
             if len(kept) != len(found):
-                write_private(self.path, json.dumps({"tokens": kept}, ensure_ascii=False, indent=1))
+                self.write(kept)
             return len(found) - len(kept)
 
     def _revoke(self, token_id):
         found = self.read()
-        kept = [t for t in found if t.get("id") != token_id]
-        if len(kept) == len(found):
+        # By the id it was made with too, which is all its maker knows once the code has given another.
+        one = next((t for t in found if token_id in (t.get("id"), t.get("code"))), None)
+        if not one:
             return False
-        write_private(self.path, json.dumps({"tokens": kept}, ensure_ascii=False, indent=1))
+        self.write([t for t in found if t.get("device") != one.get("device")])
         return True
 
 
@@ -1203,22 +1374,19 @@ class Monitors:
         self.found = []
 
     def read(self):
-        try:
-            stamp = os.stat(self.path).st_mtime_ns, os.path.getsize(self.path)
-        except OSError:
-            stamp = None
+        """The monitors added; a damaged file as for Tokens."""
+        stamp = file_stamp(self.path)
         with self.lock:
             if stamp == self.seen:
                 return self.found
         try:
             with open(self.path, encoding="utf-8") as f:
-                doc = json.load(f)
-            found = doc.get("viewers") if isinstance(doc, dict) else None
-            found = ([v for v in found if isinstance(v, dict) and USER_NAME.fullmatch(str(v.get("name", "")))]
-                     if isinstance(found, list) else [])
+                found = [v for v in json.load(f)["viewers"] if isinstance(v, dict) and USER_NAME.fullmatch(str(v.get("name", "")))]
         except FileNotFoundError:
             found = []
-        except (OSError, ValueError) as e:
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            if self.seen is None:
+                raise Unreadable(self.path, e) from e
             log(f"{self.path} can't be read, so the monitors read before it hold: {e}")
             return self.found
         with self.lock:
@@ -1245,6 +1413,35 @@ class Monitors:
 
 
 # ---- downloads ----------------------------------------------------------------------------------
+
+class SetupCodes:
+    """A short code to type on the device being set up, in place of its token's 60 characters: the
+    dashboard is open on the owner's device, and there is no way to paste from there to the child's.
+    The Get page trades it for a token (POST /api/setup, Tokens.trade). It works for CODE_S, as often
+    as it is typed (an install that fails starts over), until a device set up with it posts. It is
+    kept in this process's memory only, so a restart ends it. Wrong ones count towards a lockout of
+    their own (Login.bucket)."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.kept = {}  # code -> (the id of the token it was made with, when it runs out)
+
+    def make(self, token_id, now=None):
+        now = time.time() if now is None else now
+        with self.lock:
+            self.kept = {c: k for c, k in self.kept.items() if k[1] > now}
+            code = "".join(secrets.choice(CODE_LETTERS) for _ in range(8))
+            self.kept[code] = (token_id, now + CODE_S)
+        return code
+
+    def token_id(self, given, now=None):
+        """The id of the token a code was made with, or None. Typed in small letters, with a dash or
+        spaces, it is the same code."""
+        code = re.sub(r"[\s-]", "", given).upper()
+        with self.lock:
+            token_id, until = self.kept.get(code, (None, 0)) if CODE.fullmatch(code) else (None, 0)
+        return token_id if until > (time.time() if now is None else now) else None
+
 
 class Downloads:
     """The files in DIR/downloads that the Get page offers: the agents' installers, the extension and
@@ -1280,8 +1477,9 @@ class Downloads:
         return digest.hexdigest()
 
     def listing(self, now=None):
-        """[{"name", "kind", "size", "sha256", "modified", "href"}]: the newest file of each kind, in
-        DOWNLOAD_KINDS order. An older version left in the folder isn't offered."""
+        """[{"name", "kind", "version", "size", "sha256", "modified", "href"}]: the newest file of each
+        kind, in DOWNLOAD_KINDS order. An older version left in the folder isn't offered. The version
+        is the name's, or null: a device compares its own with it."""
         expires = int((now or time.time()) + LINK_S)
         try:
             names = os.listdir(self.folder)
@@ -1302,7 +1500,8 @@ class Downloads:
                 continue
             (mtime, name), path = newest[label]
             stamp = file_stamp(path)
-            out.append({"name": name, "kind": label, "size": stamp[2], "sha256": self.sha256(name, path, stamp),
+            version = DOWNLOAD_VERSION.search(name)
+            out.append({"name": name, "kind": label, "version": version and version[1], "size": stamp[2], "sha256": self.sha256(name, path, stamp),
                         "modified": int(mtime), "href": f"downloads/{name}?k={expires}.{self.mac(name, expires)}"})
         return out
 
@@ -1310,10 +1509,10 @@ class Downloads:
         """The file a signed link names, or None: a made-up, changed or run-out link opens nothing."""
         if not DOWNLOAD_NAME.fullmatch(name) or not self.kind(name):
             return None
-        expires, _, mac = (key or "").partition(".")
-        if not expires.isdigit() or int(expires) < (now or time.time()):
+        key = LINK_KEY.fullmatch(key or "")
+        if not key or int(key[1]) < (now or time.time()):
             return None
-        if not hmac.compare_digest(mac, self.mac(name, int(expires))):
+        if not hmac.compare_digest(key[2], self.mac(name, int(key[1]))):
             return None
         path = os.path.join(self.folder, name)
         return path if os.path.isfile(path) else None
@@ -1323,21 +1522,21 @@ class Downloads:
 
 def load_session_key(path):
     """Made on first start by whichever server gets there first; any others sharing the users file
-    read it."""
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        pass
-    else:
-        with os.fdopen(fd, "wb") as f:
-            f.write(os.urandom(32))
-    for _ in range(50):  # another server may be writing it this very moment
-        with open(path, "rb") as f:
-            key = f.read()
-        if len(key) >= 32:
-            return key
-        time.sleep(0.1)
-    raise SystemExit(f"{path} is too short to sign with")
+    read it. One cut short (by an older hub, on a full disk) signs nothing and is made again: everyone
+    signs in once more."""
+    with locked(path):
+        for _ in range(50):  # another service, with no such lock, may be writing it this very moment
+            try:
+                with open(path, "rb") as f:
+                    key = f.read()
+            except FileNotFoundError:
+                break
+            if len(key) >= 32:
+                return key
+            time.sleep(0.1)
+        key = os.urandom(32)
+        write_private(path, key)
+        return key
 
 
 def read_names(users_path):
@@ -1468,9 +1667,7 @@ class SignedOut:
     def add(self, entries):
         """Puts {sha256: when it runs out} on the list, under a lock on signed-out.json.lock with the
         file read again inside it, so two servers signing out at once both keep theirs."""
-        lock = os.open(f"{self.path}.lock", os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            lock_file(lock)
+        with locked(self.path):
             listed = self.read()
             if listed is None:
                 listed = dict(self.listed)
@@ -1480,9 +1677,6 @@ class SignedOut:
             st = os.stat(self.path)
             with self.lock:
                 self.seen, self.listed = (st.st_ino, st.st_mtime_ns, st.st_size), kept
-        finally:
-            unlock_file(lock)
-            os.close(lock)
 
 
 class Login:
@@ -1628,15 +1822,12 @@ class Login:
 
     def end_session(self, cookie_header):
         """Signs out the session a request's cookie carries, for good: refused from then on by every
-        server that shares it, until it would have run out anyway."""
+        server that shares it, until it would have run out anyway. Unwritable leaves it signed in."""
         user = self.check_session(cookie_header)
         if not user:
             return None
         token = session_token(cookie_header)
-        try:
-            self.signed_out.add({hashlib.sha256(token.encode()).hexdigest(): int(token.split(".")[1])})
-        except OSError as e:
-            log(f"sign-out not kept: {e}")
+        self.signed_out.add({hashlib.sha256(token.encode()).hexdigest(): int(token.split(".")[1])})
         return user
 
     def rotate_key(self):
@@ -1644,13 +1835,7 @@ class Login:
         refused from now on (after a lost phone, or a backup that held the key). Passwords and
         device tokens are untouched. Written whole, as a new file that takes the old one's place."""
         key = os.urandom(32)
-        tmp = f"{self.key_path}.{os.getpid()}.{threading.get_ident()}.tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "wb") as f:
-            f.write(key)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, self.key_path)
+        write_private(self.key_path, key)
         self.session_key = key
 
     def recent_failures(self, addr, now):
@@ -1664,11 +1849,13 @@ class Login:
 
     @staticmethod
     def bucket(header):
-        """What a login is a guess at: one name's password, or a device token. Each has its own
-        count, so wrong passwords for one name lock out neither another name nor any device: every
-        device at home and both parents there share the one public address the proxy sees."""
+        """What a login is a guess at: one name's password, a device token, or a setup code. Each has
+        its own count, so wrong passwords for one name lock out neither another name nor any device:
+        every device at home and both parents there share the one public address the proxy sees."""
         if (header or "").startswith("Bearer "):
             return "token"
+        if (header or "").startswith("Code "):
+            return "code"
         return "name:" + (basic_login(header)[0] or "")[:64]
 
     def retry_after(self, addr, header):
@@ -1845,13 +2032,15 @@ class App:
         elif legacy_token and len(legacy_token) < 16:
             log("XRNMONI_TOKEN is short; device tokens (token add) are safer")
         self.tokens = Tokens(os.path.join(data, "tokens.json"), legacy_token)
+        self.codes = SetupCodes()
         self.categories = Categories(os.path.join(data, "categories.json"))
         self.targets = Kept(os.path.join(data, "targets.json"), "targets", clean_targets)
         self.kept_lock = threading.Lock()
         self.downloads = Downloads(os.path.join(data, "downloads"))
         self.monitors = Monitors(os.path.join(data, "viewers.json"))
         self.changes = Changes()
-        self.pages = {}  # web file -> (stamp, ETag, bytes)
+        self.quota = Quota()
+        self.pages = {}  # web file -> (stamp, ETag, bytes, the bytes gzipped or None)
 
     def close(self):
         """Closes the database. An App dropped without this is held in a reference cycle until the
@@ -1859,7 +2048,7 @@ class App:
         self.store.db.close()
 
     def is_viewer(self, user):
-        return user in self.viewers or user in self.monitors.names() or self.is_owner(user)
+        return user in self.viewers or self.is_owner(user) or user in self.monitors.names()
 
     def is_owner(self, user):
         """The users file's first user: the only one who makes and revokes device tokens."""
@@ -1891,20 +2080,34 @@ class App:
         and its last word doesn't explain the quiet (excuses). A killed
         agent, a removed one, a revoked token and a phone whose usage access was turned off all
         look like this; a laptop with its lid shut doesn't, once its agent says so, even when idle
-        or locked minutes come after that, nor does a phone asleep until its usage access goes
-        off. None otherwise."""
+        or locked minutes come after that, nor does a phone asleep, for PHONE_REST_S or until its
+        usage access goes off. None otherwise."""
         now = time.time() if now is None else now
         android = (d.get("os") or "").lower() == "android"
         limit = SILENT_PHONE_S if android else SILENT_S
-        if d.get("last_seen") is None or now - d["last_seen"] <= limit:
-            return None
-        newest = self.store.before(d["device"], now + AHEAD_S, skip=after_word(android))
-        blind = android and blind_since(self.store.statuses(d["device"])) is not None
-        # A boot after the word: the device is on again, and has said nothing since it started.
-        if newest and excuses(newest[0], newest[1], newest[2] <= newest[3], android and not blind) \
-                and not self.store.booted(d["device"], newest[2], now + AHEAD_S):
+        if d.get("last_seen") is None or now - d["last_seen"] <= limit or self.last_word(d, now):
             return None
         return {"since": d["last_seen"]}
+
+    def last_word(self, d, now):
+        """Store.before's event of device [d] that explains its being quiet at [now], or None."""
+        android = (d.get("os") or "").lower() == "android"
+        newest = self.store.before(d["device"], now + AHEAD_S, skip=after_word(android))
+        blind = android and blind_since(self.store.statuses(d["device"])) is not None
+        if not newest or not excuses(newest[0], newest[1], newest[2] <= newest[3], android and not blind, now - (d["last_seen"] or 0)):
+            return None
+        # A boot after the word: the device is on again, and has said nothing since it started.
+        return None if self.store.booted(d["device"], newest[2], now + AHEAD_S) else newest
+
+    def rest(self, d, now=None):
+        """{"type": "off" or "asleep", "since"} for a device whose last word was that, None otherwise."""
+        word = self.last_word(d, time.time() if now is None else now)
+        if not word:
+            return None
+        kind, _, end, start, _ = word
+        if kind == "shutdown":
+            return {"type": "off", "since": end}
+        return {"type": "asleep", "since": end if end <= start else self.store.put_down(d["device"], end) or start}
 
     def day_of(self, d, since, until, category, now):
         """The Day of device [d] (from Store.devices) between [since] and [until], and its No data
@@ -1940,6 +2143,50 @@ class App:
         elif top[0] == "web":
             doc.update(domain=top[4], page=top[2])
         return doc
+
+
+class Quota:
+    """What each device has sent today, in this process's memory, held to DAY_EVENTS and DAY_BYTES
+    (of what it unpacks to, which is what the disk has to hold)."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.day = None
+        self.sent = {}  # device -> [events, bytes]
+
+    def take(self, device, events, size, now):
+        """Counts a post in, and returns 0; or the seconds until the next day if it goes past."""
+        day = int(now // 86400)
+        with self.lock:
+            if day != self.day:
+                self.day, self.sent = day, {}
+            had = self.sent.setdefault(device, [0, 0])
+            if events and (had[0] + events > DAY_EVENTS or had[1] + size > DAY_BYTES):
+                return max(1, math.ceil((day + 1) * 86400 - now))
+            had[0] += events
+            had[1] += size
+        return 0
+
+    def give_back(self, device, events, size):
+        """A post that couldn't be stored, and will come again."""
+        with self.lock:
+            had = self.sent.setdefault(device, [0, 0])
+            had[0], had[1] = max(0, had[0] - events), max(0, had[1] - size)
+
+
+def answered(method):
+    """[method] of the Handler, answering 503 when a file it needs can't be read or written."""
+    @functools.wraps(method)
+    def run(self):
+        try:
+            return method(self)
+        except Unreadable as e:
+            log(str(e))
+            return self.send(503, f"{e.name} can't be read")
+        except Unwritable as e:
+            log(str(e))
+            return self.send(503, f"{e.name} can't be written")
+    return run
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1984,13 +2231,21 @@ class Handler(BaseHTTPRequestHandler):
             q.pop("device", None)
         return q
 
-    def send(self, code, body=b"", ctype="text/plain; charset=utf-8", headers=None, cache="no-store"):
+    def send(self, code, body=b"", ctype="text/plain; charset=utf-8", headers=None, cache="no-store", packed=None):
+        """Answers with [body], gzipped for a caller that takes it: the day is sent again after each
+        post while the page is open, often to a phone. [packed]: [body] gzipped already."""
         if isinstance(body, str):
             body = body.encode()
+        packs = ctype.startswith(PACKED) and code != 304
+        if packs and len(body) > PACK_FROM and "gzip" in (self.headers.get("Accept-Encoding") or ""):
+            body = packed or gzip.compress(body, 6)
+            headers = {**(headers or {}), "Content-Encoding": "gzip"}
         self.send_response(code)
         self.send_header("Cache-Control", cache)
         for k, v in BASE_HEADERS.items():
             self.send_header(k, v)
+        if packs:
+            self.send_header("Vary", "Accept-Encoding")
         if code != 304:
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
@@ -2039,8 +2294,9 @@ class Handler(BaseHTTPRequestHandler):
         elif encoding not in ("", "identity"):
             self.send(415, "send it plain or gzip")
             return None
+        self.body_size = len(raw)  # unpacked: what a device's day is counted in
         try:
-            return json.loads(raw)
+            return read_json(raw)
         except (ValueError, RecursionError):
             self.send(400, "body must be JSON")
             return None
@@ -2143,6 +2399,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.do_GET()
 
+    @answered
     def do_GET(self):
         path = self.route()
         if path == "/health":
@@ -2171,15 +2428,13 @@ class Handler(BaseHTTPRequestHandler):
             return None
         try:
             return reads[path](self.query())
-        except Unreadable as e:
-            log(str(e))
-            return self.send(503, f"{e.name} can't be read")
         except sqlite3.Error as e:
             log(f"database: {e}")
             return self.send(503, "the database can't be read")
         except BadQuery as e:
             return self.send(400, str(e))
 
+    @answered
     def do_POST(self):
         path = self.route()
         if path == "/api/session":
@@ -2194,6 +2449,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, json.dumps({"ok": True, "user": user}), JSON, {"Set-Cookie": cookie})
         if path == "/api/tokens":
             return self.post_token()
+        if path == "/api/setup":
+            return self.post_setup()
         if path == "/api/viewers":
             return self.post_viewer()
         if path != "/api/events":
@@ -2223,6 +2480,10 @@ class Handler(BaseHTTPRequestHandler):
         version = doc.get("version")
         version = version.strip()[:FIELD_MAX["version"]] or None if isinstance(version, str) else None
         now = time.time()
+        sent = bound, len(events), self.body_size  # the old shared token is one device
+        wait = self.app.quota.take(*sent, now)
+        if wait:
+            return self.send(429, "that is all this device can send today", headers={"Retry-After": str(wait)})
         rows, rejected, untimely = [], [], False
         for i, e in enumerate(events):
             try:
@@ -2240,13 +2501,20 @@ class Handler(BaseHTTPRequestHandler):
         try:
             inserted = self.app.store.insert(device, os_name, rows, now, version, clock)
         except sqlite3.Error as e:
+            self.app.quota.give_back(*sent)
             log(f"database: {e}")
             return self.send(503, "the database can't be written")
+        if bound and events:  # an installer's empty post only asks, and the install may still fail
+            try:
+                self.app.tokens.used(self.headers.get("Authorization"))
+            except OSError as e:
+                log(f"tokens: {e}")  # the next post tries again
         self.app.changes.bump()
         # The device it posted as: an installer checking a token shows the name the dashboard will.
         return self.send_json({"ok": True, "inserted": inserted, "duplicates": len(rows) - inserted,
                                "rejected": rejected, "device": device})
 
+    @answered
     def do_PUT(self):
         kept = {"/api/categories": self.app.categories, "/api/targets": self.app.targets}.get(self.route())
         if kept is None:
@@ -2264,11 +2532,7 @@ class Handler(BaseHTTPRequestHandler):
         if not want:
             return self.send(428, "If-Match required")
         with self.app.kept_lock:
-            try:
-                cur = kept.read()
-            except Unreadable as e:
-                log(str(e))
-                return self.send(503, f"{e.name} can't be read")
+            cur = kept.read()
             if want != "*" and want.removeprefix("W/").strip('"') != str(cur["version"]):
                 return self.send(412, "changed since you read it", headers={"ETag": f'"{cur["version"]}"'})
             version = cur["version"] + 1
@@ -2276,21 +2540,59 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_json({"version": version, kept.key: items}, {"ETag": f'"{version}"'})
 
     def post_token(self):
-        """Makes a device token for a new device, for the owner: answered this once, kept only as a hash."""
+        """Makes a device token, for the owner: for a new device, or another for one that is here
+        ("again"). Answered this once, kept only as a hash."""
         if not self.owner():
             return None
         doc = self.body()
         if doc is None:
             return None
-        device = doc.get("device") if isinstance(doc, dict) else None
+        doc = doc if isinstance(doc, dict) else {}
+        device = doc.get("device")
         try:
-            token = self.app.tokens.add(device)
+            token = self.app.tokens.add(device, doc.get("again") is True, [d["device"] for d in self.app.store.devices()])
+        except InUse as e:
+            return self.send(409, str(e))
+        except sqlite3.Error as e:
+            log(f"database: {e}")
+            return self.send(503, "the database can't be read")
         except ValueError as e:
             return self.send(400, str(e))
         except OSError as e:
             log(f"tokens: {e}")
             return self.send(503, "the tokens can't be written")
-        return self.send_json({"id": token[8:16], "device": device.strip(), "token": token})
+        return self.send_json({"id": token[8:16], "device": device.strip(), "token": token,
+                               "code": self.app.codes.make(token[8:16]), "code_s": CODE_S})
+
+    def post_setup(self):
+        """Trades a setup code (`Authorization: Code ABCD-2345`) for a token of its device's, on the
+        device being set up: another each time, until the first post from one of them, which ends the
+        code. A code whose token was revoked meanwhile opens nothing."""
+        login = self.app.login
+        addr = client_address(self)
+        header = self.headers.get("Authorization") or ""
+        if not header.startswith("Code "):
+            return self.send(401, "a setup code is needed")
+        if not login.reserve_guess(addr, header):
+            return self.send(429, "too many wrong codes; try again later",
+                             headers={"Retry-After": str(login.retry_after(addr, header))})
+        ok, given = False, None
+        try:
+            token_id = self.app.codes.token_id(header[5:])
+            if token_id:
+                ok = None  # used, or while tokens.json can't be read or written, a right code is no wrong one
+                given = self.app.tokens.trade(token_id)
+                ok = given is not None
+        except CodeUsed as e:
+            return self.send(410, str(e))
+        except ValueError as e:
+            return self.send(409, str(e))
+        finally:
+            login.settle_guess(addr, header, ok)
+        if not given:
+            login.hold_wrong_login()
+            return self.send(401, "wrong or expired code")
+        return self.send_json({"device": given[0], "token": given[1]})
 
     def get_viewers(self):
         """The people who can sign in: the owner, then the monitors the owner added. For the owner only.
@@ -2322,6 +2624,7 @@ class Handler(BaseHTTPRequestHandler):
         password = doc.get("password") if isinstance(doc, dict) else None
         if isinstance(name, str) and name == next(iter(read_names(self.app.users)), None):
             return self.send(400, "that is the owner's own account")
+        self.app.monitors.read()  # Unreadable before the account is made, not after
         try:
             add_user(self.app.users, name, password)
         except ValueError as e:
@@ -2343,9 +2646,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(404, "no such monitor")
         if name == next(iter(read_names(self.app.users)), None):
             return self.send(400, "the owner's own account stays")
-        gone = remove_user(self.app.users, name)
-        self.app.monitors.remove(name)
-        if not gone:
+        self.app.monitors.remove(name)  # first: what is left if the account can't go sees nothing
+        if not remove_user(self.app.users, name):
             return self.send(404, "no such monitor")
         return self.send_json({"ok": True})
 
@@ -2394,6 +2696,7 @@ class Handler(BaseHTTPRequestHandler):
         self.app.changes.bump()
         return self.send_json({"ok": True})
 
+    @answered
     def do_DELETE(self):
         path = self.route()
         if path.startswith("/api/tokens/"):
@@ -2424,7 +2727,7 @@ class Handler(BaseHTTPRequestHandler):
             if q.get("device") is not None and d["device"] != q["device"]:
                 continue
             out.append({**d, "now": self.app.now_doing(d["device"]), "statuses": store.statuses(d["device"]),
-                        "silent": self.app.silence(d)})
+                        "silent": self.app.silence(d), "rest": self.app.rest(d)})
         return self.send_json({"devices": out, "now": time.time(), "seq": self.app.changes.seq,
                                "owner": self.app.is_owner(self.viewer())})
 
@@ -2444,7 +2747,8 @@ class Handler(BaseHTTPRequestHandler):
             if timeline:
                 doc["gaps"] = gaps
             out.append({"device": d["device"], "os": d["os"], **doc})
-        return self.send_json({"since": since, "until": until, "active": active_together(shown), "devices": out})
+        return self.send_json({"since": since, "until": until, "active": active_together(shown),
+                               "categories": categories_together(shown), "devices": out})
 
     def get_coverage(self, q):
         """How much of each day (bounds, as /api/days) each device recorded: `length` (up to now),
@@ -2482,7 +2786,7 @@ class Handler(BaseHTTPRequestHandler):
                                             "categories": doc["categories"], "apps": doc["apps"][:5],
                                             "sites": doc["sites"][:5]}
         for day, of_day in zip(days, shown):
-            day["active"] = active_together(of_day)
+            day["active"], day["categories"] = active_together(of_day), categories_together(of_day)
         return self.send_json({"days": days})
 
     def get_detail(self, q):
@@ -2578,9 +2882,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def get_tokens(self):
         heard = {d["device"]: d["last_seen"] for d in self.app.store.devices()}
-        return self.send_json({"tokens": [
-            {"id": t.get("id"), "device": t.get("device"), "created": t.get("created"),
-             "last_seen": heard.get(t.get("device"))} for t in self.app.tokens.read()]})
+        rows = {}
+        for t in self.app.tokens.read():  # one a device: the one it posts with
+            rows.setdefault(t.get("device"), {"id": t.get("id"), "device": t.get("device"), "created": t.get("created"),
+                                              "last_seen": heard.get(t.get("device")),
+                                              "code": self.app.tokens.code_of(t), "used": bool(t.get("used"))})
+        return self.send_json({"tokens": list(rows.values())})
 
     def get_downloads(self):
         """The Get page's list: for a viewer, or a device token, so a child's device can be set up
@@ -2671,11 +2978,12 @@ class Handler(BaseHTTPRequestHandler):
             if name.endswith(".html"):
                 # Every path the page uses is relative to this, so it works under any prefix.
                 body = body.replace(b'<base href="/xrnmoni/">', f'<base href="{self.app.prefix}/">'.encode())
-            hit = (stamp, '"' + hashlib.sha256(body).hexdigest()[:16] + '"', body)
+            hit = (stamp, '"' + hashlib.sha256(body).hexdigest()[:16] + '"', body,
+                   gzip.compress(body, 9) if ctype.startswith(PACKED) else None)
             self.app.pages[name] = hit
         if self.headers.get("If-None-Match") == hit[1]:
             return self.send(304, headers={"ETag": hit[1]}, cache="no-cache")
-        return self.send(200, hit[2], ctype, {"ETag": hit[1]}, cache="no-cache")
+        return self.send(200, hit[2], ctype, {"ETag": hit[1]}, cache="no-cache", packed=hit[3])
 
 
 class BadQuery(ValueError):
@@ -2765,10 +3073,9 @@ def user_cli(argv):
     if not args.name or not USER_NAME.fullmatch(args.name):
         sys.exit("give a name of letters, digits, . _ or -, starting with a letter or digit")
     if args.action == "remove":
-        gone = remove_user(path, args.name)
         # Off the monitors' list too, or the next account made with this name would watch.
         Monitors(os.path.join(args.data, "viewers.json")).remove(args.name)
-        if not gone:
+        if not remove_user(path, args.name):
             sys.exit(f"{args.name} isn't in {path}")
         print(f"Removed {args.name}.", file=sys.stderr)
         return
@@ -2781,11 +3088,27 @@ def user_cli(argv):
           file=sys.stderr)
 
 
+def heard_from(data):
+    """The devices with data in the hub's folder [data], whether or not it is running."""
+    try:
+        db = sqlite3.connect(Path(data, "xrnmoni.db").as_uri() + "?mode=ro", uri=True)
+    except sqlite3.Error:  # none yet
+        return []
+    try:
+        return [r[0] for r in db.execute("SELECT device FROM devices")]
+    except sqlite3.Error:
+        return []
+    finally:
+        db.close()
+
+
 def token_cli(argv):
     p = argparse.ArgumentParser(prog="xrnmoni.py token", description="Device tokens, which agents post with.")
     p.add_argument("action", choices=("add", "list", "revoke"))
     p.add_argument("what", nargs="?", help="add: the device's name, as the dashboard shows it; revoke: the id")
     p.add_argument("--data", required=True)
+    p.add_argument("--again", action="store_true",
+                   help="add: another token for a device that is here; its old one ends when the new one first posts")
     args = p.parse_args(argv)
     data = os.path.abspath(os.path.expanduser(args.data))
     os.makedirs(data, mode=0o700, exist_ok=True)
@@ -2794,7 +3117,9 @@ def token_cli(argv):
         if not args.what:
             sys.exit("give the device a name, such as: token add laptop")
         try:
-            text = store.add(args.what)
+            text = store.add(args.what, args.again, heard_from(data))
+        except InUse as e:
+            sys.exit(f"{e}; for another token for that device: token add {args.what} --again")
         except ValueError as e:
             sys.exit(str(e))
         print(text)
@@ -2815,10 +3140,11 @@ def token_cli(argv):
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     os.umask(0o077)
-    if argv[:1] == ["user"]:
-        return user_cli(argv[1:])
-    if argv[:1] == ["token"]:
-        return token_cli(argv[1:])
+    if argv[:1] in (["user"], ["token"]):
+        try:
+            return (user_cli if argv[0] == "user" else token_cli)(argv[1:])
+        except Unreadable as e:
+            sys.exit(str(e))
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--host", default="127.0.0.1", help="the address to listen on (0.0.0.0: every one)")
     p.add_argument("--port", type=int, default=DEFAULT_PORT)

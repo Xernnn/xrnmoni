@@ -11,16 +11,22 @@ import base64
 import glob
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import threading
 import unittest
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WINDOWS = os.path.join(ROOT, "windows")
+PWSH = shutil.which("pwsh")   # on GitHub's runners; the scripts themselves run in Windows PowerShell 5.1
 SCOPES = {"env", "script", "global", "local", "private", "using", "function", "variable", "alias"}
 
 
@@ -156,7 +162,7 @@ class PerUserInstallTest(unittest.TestCase):
         for param in ("[string]$HubUrl", "[string]$DeviceToken", "[string]$DeviceName"):
             self.assertIn(param, text)
         self.assertNotIn("-AsSecureString", text)
-        self.assertLess(text.index("{ $url = Read-HubUrl $url }"), text.index("$typed = Read-Host $prompt"))
+        self.assertLess(text.index("{ $url = Read-HubUrl $url }"), text.index("$typed = Read-DeviceToken $prompt"))
         name = text.index("Read-Plain 'Name for this PC on the dashboard'")
         self.assertEqual(text.count("Name for this PC on the dashboard"), 1)
         self.assertIn("elseif ($makeToken -and ($ask -or -not $device)) {", text[name - 200:name])
@@ -179,6 +185,18 @@ class PerUserInstallTest(unittest.TestCase):
         self.assertIn("GetTokenInformation($identity.Token, 18, [ref]$type, 4, [ref]$returned)", body)
         self.assertIn("return $type -eq 2", body)   # TokenElevationTypeFull
         self.assertIn("\n'@\n", body)              # the here-string ends at the line's start
+
+    def test_uninstall_refuses_run_as_administrator_before_it_touches_anything(self):
+        # Raised in the child's standard account it ran as the administrator who typed the password:
+        # it took the child's logon task away, found nothing else in that administrator's folders,
+        # left the program running and said "xrnmoni is removed".
+        text = "".join(line for _, line in code_lines(os.path.join(WINDOWS, "uninstall.ps1")))
+        start = text.index("if (Test-XrnElevated) {")
+        refuse = text[start:text.index("\n}", start)]
+        self.assertIn("Double-click uninstall.bat in the child's account; don't use Run as administrator.", refuse)
+        self.assertEqual("exit 1", refuse.split("\n")[-1].strip())
+        for touches in ("Get-XrnTasks", "Disable-ScheduledTask", "Stop-XrnProcesses", "Remove-Item"):
+            self.assertLess(start, text.index(touches), touches)
 
 
 class TokenCheckTest(unittest.TestCase):
@@ -205,19 +223,14 @@ class TokenCheckTest(unittest.TestCase):
         text = read("install.ps1")
         check = text.index("$check = Test-XrnToken $url $token $device")
         for later in ("$python = Find-Python", "winget.exe", "Disable-ScheduledTask", "Stop-XrnProcesses",
-                      "Remove-Item -Recurse -Force $XrnApp", "Copy-Item", "-m venv", "Write-XrnConfig $values",
+                      "Copy-XrnFolder $extSource $XrnExtension", "-m venv", "Write-XrnConfig $values",
                       "Register-XrnTask $XrnAgentTask"):
             with self.subTest(later=later):
                 self.assertLess(check, text.index(later))
-        branch = text[check:text.index("# --- 1. Python")]
-        self.assertIn("if ($check.Result -eq 'refused') {", branch)
-        self.assertIn("if ($check.Result -eq 'locked out') { Fail", branch)
-        self.assertIn("$nothing = 'Nothing was installed'", branch)
-        self.assertIn("$nothing = 'Nothing was changed: xrnmoni goes on as before'", branch)
         self.assertNotIn("previousConfig", text)
         self.assertNotIn("start.ps1') | Out-Null", text)
 
-    def test_an_address_that_isnt_the_hub_is_asked_again_not_installed(self):
+    def test_an_address_that_isnt_the_hub_is_told_from_one_that_doesnt_answer(self):
         # A 404 or a page that isn't the hub's answer was "hub not reachable", and the install
         # ended in "Done." with a config pointing nowhere.
         common = read("common.ps1")
@@ -226,24 +239,57 @@ class TokenCheckTest(unittest.TestCase):
         self.assertIn("} else {\n            $result = 'wrong address'", body)   # a 2xx not from the hub
         self.assertIn("elseif ($code -ge 300 -and $code -lt 500) { $result = 'wrong address' }", body)
         self.assertIn("'wrong address' {", common[common.index("function Show-XrnToken"):])
-        text = read("install.ps1")
-        loop = text[text.index("    while ($true) {"):text.index("    $nothing = ")]
-        self.assertIn("if ($check.Result -ne 'wrong address') { break }", loop)
-        self.assertIn("if ($HubUrl -or $tries -ge 5) {", loop)
-        self.assertIn("$url = Read-HubUrl $url", loop)
 
-    def test_done_only_when_it_runs(self):
+    def test_done_only_when_the_hub_has_a_post_from_the_agent(self):
+        # "Done." meant that a process had appeared: one an antivirus ended a second later counted
         text = read("install.ps1")
-        start = text.index("& (Join-Path $PSScriptRoot 'start.ps1')\n$started = $LASTEXITCODE -eq 0")
+        start = text.index("$since = Get-XrnNow\n& (Join-Path $PSScriptRoot 'start.ps1')")
         self.assertEqual(text.count("start.ps1')"), 1)
-        self.assertIn('if ($done) { Write-Host "`nDone." -ForegroundColor Green }', text[start:])
-        self.assertIn("if (-not $done) { exit 1 }", text[start:])
+        wait = text.index("$posted = Wait-XrnPost $since", start)
+        done = text.index("$done = $posted -eq 'ok'", wait)
+        self.assertLess(done, text.index('if ($done) { Write-Host "`nDone.'))
+        self.assertIn("if (-not $done) { exit 1 }", text[done:])
+
+    @unittest.skipUnless(PWSH, "pwsh is not installed")
+    def test_waiting_for_the_first_post(self):
+        common = read("common.ps1")
+        body = common[common.index("function Get-XrnNow"):common.index("function Test-XrnElevated")]
+        with tempfile.TemporaryDirectory() as folder:
+            script = os.path.join(folder, "wait.ps1")
+            with open(script, "w", encoding="utf-8") as f:
+                f.write("$XrnHome = $env:CASE_HOME\n"
+                        "function Get-XrnProcesses($Role) { if ($env:CASE_RUNS) { 'agent' } }\n"
+                        "function Start-Sleep($Seconds) {}\n" + body +
+                        "Write-Host (Wait-XrnPost 1800000000.5 1)\n")
+
+            def waited(runs, state):
+                path = os.path.join(folder, "hub-state.json")
+                if os.path.exists(path):
+                    os.remove(path)
+                if state:
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write(state)
+                r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", script], text=True, timeout=60,
+                                   env=dict(os.environ, CASE_HOME=folder, CASE_RUNS=runs), capture_output=True)
+                self.assertEqual("", r.stderr)
+                return r.stdout.strip()
+
+            def state(hub, at):
+                return json.dumps({"hub": hub, "code": 200, "at": at})
+
+            self.assertEqual("ok", waited("1", state("ok", 1800000003.25)))
+            self.assertEqual("silent", waited("1", state("ok", 1799999000.0)))   # the last run's
+            self.assertEqual("silent", waited("1", None))
+            self.assertEqual("silent", waited("1", '{"hub": "o'))
+            self.assertEqual("refused", waited("1", state("refused", 1800000003.25)))
+            self.assertEqual("unreachable", waited("1", state("unreachable", 1800000003.25)))
+            self.assertEqual("stopped", waited("", state("unreachable", 1800000003.25)))
 
     def test_a_hub_on_this_pc_is_asked_after_it_starts(self):
         text = read("install.ps1")
         self.assertIn("$checkAfterStart = $WithHub -and $uri.IsLoopback", text)
         after = text.index("if ($checkAfterStart) {")
-        self.assertLess(text.index("& (Join-Path $PSScriptRoot 'start.ps1')\n$started"), after)
+        self.assertLess(text.index("& (Join-Path $PSScriptRoot 'start.ps1')"), after)
         self.assertIn("Test-XrnToken $url $token $device", text[after:after + 400])
         self.assertIn("Show-XrnToken $check.Result", text[after:after + 600])
 
@@ -258,6 +304,337 @@ class TokenCheckTest(unittest.TestCase):
         self.assertIn("Test-XrnToken $hub $token", text)
         self.assertIn("$token = Read-XrnConfigSecret 'token'", text)
         self.assertNotIn("/healthz", "".join(line for _, line in code_lines(os.path.join(WINDOWS, "status.ps1"))))
+
+
+SETTINGS = r"""
+$ErrorActionPreference = 'Stop'
+$HubUrl, $DeviceToken, $DeviceName, $Reconfigure, $WithHub, $HubPort = $null, $null, $null, $false, $false, 5240
+$XrnConfig = $env:CASE_CONFIG
+$case = $env:CASE | ConvertFrom-Json
+if ($case.HubUrl) { $HubUrl = $case.HubUrl }
+if ($case.DeviceToken) { $DeviceToken = $case.DeviceToken }
+$script:asked = @()
+$script:answers = New-Object System.Collections.Queue (, @($case.answers))
+function Read-Host($Prompt) {
+    $script:asked += "$Prompt"
+    if ($script:answers.Count) { $script:answers.Dequeue() } else { '' }
+}
+function Get-XrnTasks { if ($case.installed) { 'xrnmoni agent' } }
+function Read-XrnConfigValue($Key) { if ($case.installed) { $case.installed.$Key } }
+function Read-XrnConfigSecret($Key) { Read-XrnConfigValue $Key }
+function Show-XrnToken($Result) { Write-Host "said: $Result" }
+function Test-XrnToken($Hub, $Token, $Device) {
+    # the hub at good.example takes one token; web.example is a web page; nothing else answers
+    $result = 'unreachable'
+    if ($Hub -eq 'https://web.example') { $result = 'wrong address' }
+    if ($Hub -eq 'https://good.example/xrnmoni') {
+        $result = 'refused'
+        if ($Token -eq 'xrnmoni_good') { $result = 'accepted' }
+    }
+    [pscustomobject]@{ Result = $result; Device = $(if ($result -eq 'accepted') { 'den-pc' }) }
+}
+"""
+
+
+@unittest.skipUnless(PWSH, "pwsh is not installed")
+class AsksAgainTest(unittest.TestCase):
+    """install.ps1's settings step, run with a made-up hub and typed answers. A double-click can't
+    pass -Reconfigure, so what the hub doesn't take has to be asked for again there and then."""
+
+    HUB, GOOD = "https://good.example/xrnmoni", "xrnmoni_good"
+
+    def settle(self, *answers, installed=None, **given):
+        text = read("install.ps1")
+        step = text[text.index("function Step("):text.index("# --- 1. Python")]
+        step = "\n".join(line for line in step.splitlines() if "Test-XrnElevated" not in line)
+        script = SETTINGS + step + "\nWrite-Host \"left: $url $token $device; asked $($script:asked.Count)\"\n"
+        with tempfile.TemporaryDirectory() as folder:
+            config = os.path.join(folder, "config.toml")
+            if installed:
+                open(config, "w").close()
+            path = os.path.join(folder, "settings.ps1")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(script)
+            env = dict(os.environ, CASE_CONFIG=config, COMPUTERNAME="DESKTOP-1",
+                       CASE=json.dumps(dict(given, answers=answers, installed=installed)))
+            r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", path], env=env,
+                               capture_output=True, text=True, timeout=60)
+        self.assertEqual("", r.stderr)
+        return r.returncode, r.stdout
+
+    def test_a_first_install_that_gets_it_right(self):
+        code, out = self.settle(self.HUB, self.GOOD)
+        self.assertEqual((0, f"left: {self.HUB} {self.GOOD} den-pc; asked 2"), (code, out.strip().splitlines()[-1]))
+
+    def test_an_address_that_does_not_answer_is_asked_for_again(self):
+        # a mistyped name used to be written to config.toml, and "Done." followed
+        code, out = self.settle("https://goood.example/xrnmoni", self.GOOD, "", "https://web.example", self.HUB)
+        self.assertEqual((0, f"left: {self.HUB} {self.GOOD} den-pc; asked 5"), (code, out.strip().splitlines()[-1]))
+        self.assertEqual(2, out.count("said: unreachable"))
+        self.assertEqual(1, out.count("said: wrong address"))
+
+    def test_a_refused_token_is_asked_for_again(self):
+        code, out = self.settle(self.HUB, "xrnmoni_goo", self.GOOD)
+        self.assertEqual((0, f"left: {self.HUB} {self.GOOD} den-pc; asked 3"), (code, out.strip().splitlines()[-1]))
+
+    def test_an_update_whose_token_was_revoked_asks_for_a_new_one(self):
+        # "run install.bat -Reconfigure", it said, which a double-click can't do
+        old = {"server_url": self.HUB, "token": "xrnmoni_old", "device": "den-pc"}
+        code, out = self.settle(self.GOOD, installed=old)
+        self.assertEqual((0, f"left: {self.HUB} {self.GOOD} den-pc; asked 1"), (code, out.strip().splitlines()[-1]))
+
+    def test_an_update_that_is_still_right_asks_nothing(self):
+        old = {"server_url": self.HUB, "token": self.GOOD, "device": "den-pc"}
+        code, out = self.settle(installed=old)
+        self.assertEqual((0, f"left: {self.HUB} {self.GOOD} den-pc; asked 0"), (code, out.strip().splitlines()[-1]))
+
+    def test_the_setup_code_is_told_from_the_token(self):
+        code, out = self.settle(self.HUB, "abcd-2345", self.GOOD)
+        self.assertIn("type it on the Get page", out)
+        self.assertEqual((0, f"left: {self.HUB} {self.GOOD} den-pc; asked 3"), (code, out.strip().splitlines()[-1]))
+
+    def test_it_gives_up_with_nothing_changed_and_never_asks_for_what_was_given(self):
+        code, out = self.settle(self.HUB, "xrnmoni_goo")          # no other token typed
+        self.assertEqual(1, code)
+        self.assertIn("Nothing was installed. Copy the token again", out)
+        code, out = self.settle(HubUrl="https://goood.example", DeviceToken=self.GOOD)
+        self.assertEqual(1, code)
+        self.assertIn("Nothing was installed. https://goood.example does not answer", out)
+        code, out = self.settle(HubUrl=self.HUB, DeviceToken="xrnmoni_goo")
+        self.assertEqual(1, code)
+        self.assertNotIn("left:", out)
+        old = {"server_url": "https://gone.example", "token": self.GOOD, "device": "den-pc"}
+        code, out = self.settle(installed=old)                    # Enter, Enter, ...
+        self.assertEqual(1, code)
+        self.assertIn("Nothing was changed: xrnmoni goes on as before", out)
+
+
+class UpdateThatFailsTest(unittest.TestCase):
+    """An update turns the logon tasks off while it replaces the program. Whatever ends it halfway
+    must turn them on again: they stayed off, and the PC recorded nothing until somebody saw it."""
+
+    STUBS = r"""
+$ErrorActionPreference = 'Stop'
+$did = New-Object System.Collections.ArrayList
+$hadTasks = $true
+function Get-XrnTasks { [pscustomobject]@{ TaskName = 'xrnmoni agent' } }
+function Enable-ScheduledTask($TaskName) { Write-Host "enabled $TaskName" }
+function Start-ScheduledTask($TaskName) { Write-Host "started $TaskName" }
+"""
+
+    def stopped_by(self, line):
+        text = read("install.ps1")
+        head = text[text.index("function Step("):text.index('# "Run as administrator" in the child')]
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "stopped.ps1")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(self.STUBS + head + "\n" + line + "\nWrite-Host 'went on'\n")
+            r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", path],
+                               capture_output=True, text=True, timeout=60)
+        self.assertEqual("", r.stderr)
+        self.assertNotIn("went on", r.stdout)
+        return r.returncode, r.stdout
+
+    @unittest.skipUnless(PWSH, "pwsh is not installed")
+    def test_the_tasks_are_turned_on_again(self):
+        for line in ("$script:tasksOff = $true; throw 'a file is in use'",
+                     "$script:tasksOff = $true; Get-Item -LiteralPath 'no such file'",
+                     "$script:tasksOff = $true; Fail 'Installing the Python packages failed'"):
+            with self.subTest(line=line):
+                code, out = self.stopped_by(line)
+                self.assertEqual(1, code)
+                self.assertEqual(1, out.count("enabled xrnmoni agent"))
+                self.assertEqual(1, out.count("started xrnmoni agent"))
+        code, out = self.stopped_by("throw 'before anything was changed'")
+        self.assertEqual(1, code)
+        self.assertNotIn("enabled", out)
+        self.assertNotIn("on again", out)
+
+    def test_every_way_out_goes_through_it(self):
+        text = read("install.ps1")
+        off = text.index("$script:tasksOff = $true")
+        self.assertLess(off, text.index("Disable-ScheduledTask"))
+        # registered again, they are on
+        self.assertLess(text.index("Register-XrnTask $XrnAgentTask"), text.index("$script:tasksOff = $false   #"))
+        middle = text[off:text.index("$script:tasksOff = $false   #")]
+        self.assertNotRegex(middle, r"\bexit\b")
+
+    def test_install_bat_opened_inside_the_zip_says_to_extract_it(self):
+        # Explorer unpacks only the file double-clicked: PowerShell then said that install.ps1
+        # "does not exist", in red, and the window waited for a key.
+        lines = [line.strip() for _, line in code_lines(os.path.join(WINDOWS, "install.bat"))]
+        self.assertTrue(lines[1].startswith('if not exist "%~dp0install.ps1" (echo Extract the zip first'))
+        self.assertTrue(lines[1].endswith("& pause& exit /b 1)"))
+        self.assertEqual(1, lines[1].count(")"))      # a ) in the text would end the block
+        self.assertIn("install.ps1\" %*", lines[2])
+
+    def test_folders_are_replaced_file_by_file(self):
+        # Remove-Item stopped at the first file in use, with the rest of the program already gone
+        text = read("install.ps1")
+        for folder in ("$XrnApp", "$XrnExtension", "$XrnBin"):
+            self.assertNotIn(f"if (Test-Path {folder}) {{ Remove-Item -Recurse -Force {folder} }}", text)
+        body = read("common.ps1")
+        body = body[body.index("function Copy-XrnFolder"):]
+        body = body[:body.index("\n}\n")]
+        for part in ("'robocopy.exe'", "'/MIR'", "'/R:5', '/W:2'", "$r.Code -ge 8", "throw ", "| Unblock-File"):
+            self.assertIn(part, body)
+
+
+@unittest.skipUnless(PWSH, "pwsh is not installed")
+class UpdaterTest(unittest.TestCase):
+    """update.ps1 against a made-up hub and a package whose install.ps1 only says it ran."""
+
+    TOKEN = "xrnmoni_good"
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.temp = os.path.join(self.dir, "temp")
+        self.package = self.zip({"xrnmoni-windows/windows/install.ps1":
+                                 "Write-Host \"installer ran in $PSScriptRoot\"; exit [int]$env:CASE_INSTALL\n"})
+        self.files, self.seen = [self.file("xrnmoni-windows-1.10.0.zip")], []
+        test = self
+
+        class Hub(BaseHTTPRequestHandler):
+            def do_GET(self):
+                test.seen.append(self.path)
+                status, body = 404, b"no"
+                if self.path == "/xrnmoni/api/downloads":
+                    status, body = 401, b"bad token"
+                    if self.headers["Authorization"] == f"Bearer {test.TOKEN}":
+                        status = 200
+                        body = json.dumps(test.files if isinstance(test.files, dict) else {"files": test.files}).encode()
+                elif self.path.startswith("/xrnmoni/downloads/xrnmoni-windows"):
+                    status, body = 200, test.package
+                self.send_response(status)
+                self.send_header("Content-Type", "application/octet-stream" if "?k=" in self.path else "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        self.hub = ThreadingHTTPServer(("127.0.0.1", 0), Hub)
+        threading.Thread(target=self.hub.serve_forever, args=(0.05,), daemon=True).start()
+        self.addCleanup(self.hub.server_close)
+        self.addCleanup(self.hub.shutdown)
+
+    def zip(self, files):
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w") as z:
+            for name, text in files.items():
+                z.writestr(name, text)
+        return out.getvalue()
+
+    def file(self, name, **changed):
+        return dict({"name": name, "kind": "Windows", "size": len(self.package),
+                     "sha256": hashlib.sha256(self.package).hexdigest(),
+                     "href": f"downloads/{name}?k=1830000000.0123456789abcdef"}, **changed)
+
+    def update(self, token=TOKEN, have="1.9.0", install=0, url=None):
+        scripts_dir = os.path.join(self.dir, "windows")
+        config, home = os.path.join(self.dir, "config.toml"), os.path.join(self.dir, "home")
+        for folder in (scripts_dir, self.temp, os.path.join(home, "extension")):
+            os.makedirs(folder, exist_ok=True)
+        url = url or f"http://127.0.0.1:{self.hub.server_address[1]}/xrnmoni"
+        with open(config, "w", encoding="utf-8") as f:
+            f.write(f'server_url = "{url}"\ntoken = "{token}"\n')
+        with open(os.path.join(home, "extension", "manifest.json"), "w", encoding="utf-8") as f:
+            json.dump({"version": have}, f)
+        shutil.copy(os.path.join(WINDOWS, "update.ps1"), scripts_dir)
+        with open(os.path.join(scripts_dir, "common.ps1"), "w", encoding="utf-8") as f:
+            f.write("\n".join(line for line in read("common.ps1").splitlines() if not line.startswith("$XrnStartup")) +
+                    "\n$XrnConfig, $XrnExtension = $env:CASE_CONFIG, (Join-Path $env:CASE_HOME 'extension')\n"
+                    "$XrnHubScript = Join-Path $env:CASE_HOME 'no-hub'\n"
+                    "function Test-XrnElevated { $false }\n")
+        env = dict(os.environ, CASE_CONFIG=config, CASE_HOME=home, CASE_INSTALL=str(install),
+                   LOCALAPPDATA=self.dir, APPDATA=self.dir, TMPDIR=self.temp, TEMP=self.temp, TMP=self.temp)
+        if os.name != "nt":   # its installer runs in powershell.exe, which is pwsh here
+            bin_dir = os.path.join(self.dir, "bin")
+            os.makedirs(bin_dir, exist_ok=True)
+            with open(os.path.join(bin_dir, "powershell.exe"), "w", encoding="utf-8") as f:
+                f.write(f'#!/bin/sh\nexec "{PWSH}" "$@"\n')
+            os.chmod(f.name, 0o755)
+            env["PATH"] = bin_dir + os.pathsep + env["PATH"]
+        r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", os.path.join(scripts_dir, "update.ps1")],
+                           env=env, capture_output=True, text=True, timeout=90)
+        self.assertEqual("", r.stderr)
+        self.assertEqual([], [n for n in os.listdir(self.temp) if n.startswith("xrnmoni")])   # nothing left behind
+        return r.returncode, r.stdout
+
+    def test_a_newer_package_is_fetched_checked_and_installed(self):
+        code, out = self.update()          # 1.10.0 is newer than 1.9.0
+        self.assertEqual(0, code, out)
+        self.assertIn("installer ran in", out)
+        self.assertIn("xrnmoni 1.10.0 is on this PC.", out)
+
+    def test_the_same_or_an_older_one_is_left(self):
+        for have in ("1.10.0", "2.0.0"):
+            code, out = self.update(have=have)
+            self.assertEqual((0, f"Up to date: xrnmoni {have}."), (code, out.strip()))
+        self.assertEqual({"/xrnmoni/api/downloads"}, set(self.seen))
+
+    def test_a_download_that_is_not_the_listed_file_is_not_run(self):
+        self.files = [self.file("xrnmoni-windows-1.10.0.zip", sha256="0" * 64)]
+        code, out = self.update()
+        self.assertEqual(1, code)
+        self.assertIn("SHA-256 differs", out)
+        self.assertNotIn("installer ran", out)
+
+    def test_nothing_is_fetched_from_anywhere_else(self):
+        for href in ("https://other.example/downloads/xrnmoni-windows-1.10.0.zip?k=1.a",
+                     "//other.example/xrnmoni-windows-1.10.0.zip?k=1.a", "downloads/../../x.zip?k=1.a"):
+            self.files = [self.file("xrnmoni-windows-1.10.0.zip", href=href)]
+            code, out = self.update()
+            self.assertEqual(1, code)
+            self.assertIn("not one this version understands", out)
+        self.assertEqual({"/xrnmoni/api/downloads"}, set(self.seen))
+
+    def test_a_plain_http_hub_that_isnt_this_pc_is_asked_nothing(self):
+        for url in ("http://192.0.2.7:5240/xrnmoni", "HTTP://hub.invalid/xrnmoni", "http://localhost.hub.invalid"):
+            code, out = self.update(url=url)
+            self.assertEqual((1, 1), (code, len(out.strip().splitlines())), out)
+            self.assertIn("is plain HTTP", out)
+        # https is never held up by it, whatever the address; nor is a hub on this PC
+        for url in ("https://hub.invalid/xrnmoni", "HTTPS://127.0.0.1:9/xrnmoni", "http://localhost:9", "http://[::1]:9"):
+            self.assertNotIn("plain HTTP", self.update(url=url)[1])
+
+    def test_what_it_says_when_it_cannot(self):
+        self.assertIn("refuses this PC's token", self.update(token="xrnmoni_old")[1])
+        self.assertIn("No answer from the hub", self.update(url="http://127.0.0.1:9/xrnmoni")[1])
+        code, out = self.update(install=1)
+        self.assertEqual(1, code)
+        self.assertIn("The update is not finished", out)
+        self.files = [self.file("xrnmoni-windows.zip")]
+        self.assertIn("has no version in its name", self.update()[1])
+        self.files = []
+        self.assertIn("no Windows file", self.update()[1])
+        self.files = {"hello": "a page of something else"}
+        self.assertIn("not as an xrnmoni hub", self.update()[1])
+
+
+class PlainHttpTest(unittest.TestCase):
+    def test_the_updater_refuses_plain_http_before_it_asks_anything(self):
+        # The package and the SHA-256 it is checked against came over the same plain connection:
+        # anyone on the way could swap both, and the update ran.
+        code = "".join(line for _, line in code_lines(os.path.join(WINDOWS, "update.ps1")))
+        rule = "if ($url -match '^\\s*http:' -and -not ([Uri]$url).IsLoopback) {\n    Fail "
+        self.assertIn(rule, code)
+        for later in ("Read-XrnConfigSecret", "Invoke-WebRequest"):
+            self.assertLess(code.index(rule), code.index(later))
+        self.assertNotRegex("https://hub.example/xrnmoni", r"(?i)^\s*http:")   # an https hub never meets the rest
+        self.assertIn("if ($uri.Scheme -eq 'http' -and -not $uri.IsLoopback)", read("install.ps1"))   # the same rule
+
+
+class UpdateBatTest(unittest.TestCase):
+    def test_one_line_away_from_the_folder_it_replaces(self):
+        # cmd reads a .bat on from where it was after each command, and this one is replaced meanwhile
+        lines = [line.strip() for _, line in code_lines(os.path.join(WINDOWS, "update.bat"))]
+        self.assertEqual(2, len(lines))
+        # and it looks for a bare "powershell" in the folder it is in first: %TEMP%, where anything lands
+        self.assertTrue(lines[1].startswith('cd /d "%TEMP%" & "%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" '))
+        self.assertTrue(lines[1].endswith('-File "%~dp0update.ps1" & pause & exit /b'))
 
 
 class TokenAtRestTest(unittest.TestCase):
@@ -317,7 +694,7 @@ class BrowserBridgeTest(unittest.TestCase):
     def test_extension_is_loaded_from_a_folder_that_stays_put(self):
         self.assertIn("$XrnExtension = Join-Path $XrnHome 'extension'", read("common.ps1"))
         text = read("install.ps1")
-        self.assertIn("Copy-Item -Recurse -Path $extSource -Destination $XrnExtension", text)
+        self.assertIn("Copy-XrnFolder $extSource $XrnExtension", text)
 
     def test_installer_lists_the_id_the_manifest_key_gives(self):
         # The manifest has a "key", so Chrome, Edge and Brave name the extension after that
@@ -348,6 +725,32 @@ class BrowserBridgeTest(unittest.TestCase):
         self.assertIn("check.py bridge", ci)
 
 
+with open(os.path.join(ROOT, "server", "xrnmoni.py"), encoding="utf-8") as f:
+    HUB_REFUSES_A_NAME_IN_USE = "is in use" in f.read()   # and has --again for it
+
+
+class HubTokenTest(unittest.TestCase):
+    """-WithHub makes this PC's token on its own hub."""
+
+    @unittest.skipUnless(HUB_REFUSES_A_NAME_IN_USE, "this hub takes any name again")
+    def test_a_reinstall_that_kept_the_hubs_data_gets_a_token(self):
+        # uninstall.ps1 can leave the hub's data with no config: the name is in use there, and the
+        # install stopped at "Could not make a device token".
+        call = re.search(r"Invoke-Native \$XrnVenvPy @\((\$XrnHubScript, 'token', 'add'.*?)\)", read("install.ps1"))[1]
+        with tempfile.TemporaryDirectory() as data:
+            values = {"$XrnHubScript": os.path.join(ROOT, "server", "xrnmoni.py"), "$device": "den-pc", "$XrnHubData": data}
+            args = [values.get(a.strip()) or a.strip().strip("'") for a in call.split(",")]
+            tokens = []
+            for _ in range(2):
+                r = subprocess.run([sys.executable, *args], capture_output=True, text=True, timeout=60)
+                self.assertEqual(0, r.returncode, r.stdout + r.stderr)
+                tokens += [line for line in r.stdout.splitlines() if line.startswith("xrnmoni_")]
+        self.assertEqual(2, len(set(tokens)))
+
+    def test_it_asks_for_a_token_though_the_name_is_in_use(self):
+        self.assertIn("@($XrnHubScript, 'token', 'add', $device, '--again', '--data', $XrnHubData)", read("install.ps1"))
+
+
 class HubOptionsTest(unittest.TestCase):
     """-WithHub runs server/xrnmoni.py with options the scripts and the guide name."""
 
@@ -372,6 +775,8 @@ class HubOptionsTest(unittest.TestCase):
                         for opt in re.findall(r"(?<![\w-])--[a-z][a-z0-9-]*", line):
                             mentioned.setdefault(opt, []).append(f"{os.path.basename(path)}:{n}")
         self.assertIn("--data", mentioned)   # the scan sees them
+        if not HUB_REFUSES_A_NAME_IN_USE:
+            mentioned.pop("--again", None)
         known = self.hub_options()
         self.assertEqual({}, {o: where for o, where in mentioned.items() if o not in known})
 
@@ -469,10 +874,10 @@ class ExeTest(unittest.TestCase):
         self.assertRegex(text, r"Join-Path \$PSScriptRoot 'admin'")
         self.assertRegex(text, r"Copy-Item -Recurse \$admin")
 
-    def test_the_private_windows_step_raises_itself_and_is_installed(self):
+    def test_the_private_windows_step_raises_itself_and_is_not_installed(self):
         # The step needs an administrator, and the guide said to open PowerShell with Run as
-        # administrator and type a path into the package: on the child's PC, where the parent
-        # isn't signed in, and after the package folder was gone, nobody could find it.
+        # administrator and type a path into the package. A double-click does it; but installed
+        # in the child's folder, as it was, it could be changed there before a parent ran it.
         path = os.path.join(WINDOWS, "admin", "private-windows.bat")
         with open(path, "rb") as f:
             raw = f.read()
@@ -493,9 +898,91 @@ class ExeTest(unittest.TestCase):
         self.assertNotRegex(bat, r"(?im)^\s*(goto|:\w)")   # LF line endings: no labels to miss
         ps1 = read(os.path.join("admin", "private-windows.ps1"))
         self.assertIn("private-windows.bat", ps1)
+        text = "".join(line for _, line in code_lines(os.path.join(WINDOWS, "install.ps1")))
+        self.assertIn(self.leftovers(), text)                  # the only place it is named in:
+        self.assertNotRegex(text.replace(self.leftovers(), ""), r"windows\\admin|private-windows")
+        # and the folder it lies in is copied without the folders in it
+        self.assertIn("Copy-XrnFolder (Join-Path $src $d) (Join-Path $XrnApp $d) @('/LEV:1',", text)
+
+    def test_the_private_windows_step_stops_in_one_line_without_an_administrator(self):
+        # In the child's standard account Windows asked for an administrator's password, and with it
+        # ran the file lying there, which the child could have changed. Refusing the question went on
+        # to list every browser, as if something had been done.
+        path = os.path.join(WINDOWS, "admin", "private-windows.bat")
+        lines = [line.strip() for _, line in code_lines(path)]
+        change = lines.index('if /i not "%~1"=="-Status" (')
+        groups, standard = lines[change + 1:change + 3]
+        # Listed for an administrator who isn't raised too (used to deny only), so by number and not
+        # by IsInRole; by full path, not whatever whoami lies in the folder.
+        self.assertEqual(r'"%SystemRoot%\System32\whoami.exe" /groups /fo csv /nh | '
+                         r'"%SystemRoot%\System32\findstr.exe" /l /c:"S-1-5-32-544" >nul', groups)
+        self.assertEqual("if errorlevel 1 (", standard)
+        self.assertEqual(["echo Nothing changed: sign in to your own administrator account and run this there.",
+                          "pause", "exit /b 1", ")"], lines[change + 3:change + 7])
+        asks = next(n for n, line in enumerate(lines) if "-Verb RunAs" in line)
+        self.assertLess(change + 6, asks)
+        self.assertRegex(lines[asks], r"catch \{ Write-Host 'Nothing changed: [^']+' -ForegroundColor Red; exit 1223 \}\"$")
+        self.assertEqual(["if errorlevel 1223 (", "pause", "exit /b 1", ")", ")"], lines[asks + 1:asks + 6])
+        # -Status is past all that: it asks for no rights, and is shown after a change.
+        self.assertEqual(['powershell -NoProfile -ExecutionPolicy Bypass -File "%XRN_PS1%" -Status', "pause"],
+                         lines[asks + 6:])
+        # A bracket in what a block echoes would end the block.
+        for line in lines[change:]:
+            if line.startswith("echo "):
+                self.assertNotRegex(line, r"[()]")
+
+    @staticmethod
+    def leftovers():
+        """install.ps1's part that takes away what an earlier installer left."""
         text = read("install.ps1")
-        self.assertIn("$adminSrc = Join-Path $src 'windows\\admin'", text)
-        self.assertIn("Copy-Item -Recurse -Path $adminSrc -Destination (Join-Path $XrnApp 'windows\\admin')", text)
+        start = text.index("foreach ($name in 'private-windows.bat', 'private-windows.ps1') {")
+        return text[start:text.index("\n}\n", start) + 3]
+
+    @unittest.skipUnless(PWSH, "pwsh is not installed")
+    def test_an_update_takes_away_the_private_windows_step_an_earlier_one_left(self):
+        app = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, app, True)
+        admin = os.path.join(app, "windows", "admin")
+        run = [PWSH, "-NoProfile", "-NonInteractive", "-Command",
+               "$ErrorActionPreference = 'Stop'; $XrnApp = $env:CASE_APP\n" + self.leftovers()]
+        for left in (("private-windows.bat", "private-windows.ps1", "mine.txt"), ("private-windows.ps1",), (), None):
+            shutil.rmtree(admin, True)
+            if left is not None:      # None: not even the folder
+                os.makedirs(admin)
+            for name in left or ():
+                with open(os.path.join(admin, name), "w", encoding="utf-8") as f:
+                    f.write("changed\n")
+            r = subprocess.run(run, env=dict(os.environ, CASE_APP=app), capture_output=True, text=True, timeout=60)
+            self.assertEqual((0, "", ""), (r.returncode, r.stdout, r.stderr), left)
+            there = os.listdir(admin) if os.path.isdir(admin) else None
+            self.assertEqual(None if left is None else [n for n in left if n == "mine.txt"], there)
+
+    def test_nothing_the_childs_account_can_write_is_ever_told_to_be_run_as_administrator(self):
+        # Whatever lies in the child's profile may have been changed by the child, and is run with
+        # an administrator's rights by whoever does as they are told.
+        childs = r"(?i)%LOCALAPPDATA%|%APPDATA%|\$env:(LOCAL)?APPDATA|\$Xrn(Home|App|Bin|Extension)\b|\$privateBat"
+        raised = r"(?i)administrator|elevat|\bRunAs\b"
+        # The guides: no step or paragraph that has something run names such a folder and an
+        # administrator's rights together, but to say never to, or that none is needed.
+        for path in (os.path.join(ROOT, "README.md"), os.path.join(WINDOWS, "README-WINDOWS.md")):
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            for part in re.split(r"\n\s*\n|\n(?=\d+\. |- |\|)", text):
+                said = re.sub(r"(?i)never \*\*Run as administrator\*\*|needs no administrator", "", part)
+                if re.search(raised, said) and re.search(r"(?i)double-click|\.bat\b|\.ps1\b", said):
+                    self.assertNotRegex(said, childs, os.path.basename(path))
+                if re.search(r"double-click\s+`windows\\admin", part):
+                    self.assertRegex(part, r"your own\s+administrator account")
+                    self.assertRegex(part, r"Never run a copy from the child's\s+account")
+        # The scripts: none says it, and only the parent's own step asks Windows for those rights.
+        asks = []
+        for path in scripts("*.ps1", "*.bat", "admin/*"):
+            for n, line in code_lines(path):
+                if re.search(r"(?i)-Verb\s+RunAs", line):
+                    asks.append(os.path.basename(path))
+                if re.search(r"Write-Host|echo|Fail ", line) and re.search(raised, line):
+                    self.assertNotRegex(line, childs, f"{os.path.basename(path)}:{n}")
+        self.assertEqual(["private-windows.bat"], asks)
 
     def test_installer_can_use_the_exe_instead_of_python(self):
         text = read("install.ps1")

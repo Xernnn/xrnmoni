@@ -216,8 +216,20 @@ class SenderTest {
         assertEquals("http://127.0.0.1:5245/xrnmoni", hubAddress("http://127.0.0.1:5245/xrnmoni", local = true))
         assertEquals("http://10.0.2.2:5245", hubAddress("http://10.0.2.2:5245", local = true))
         assertNull(hubAddress("https://alex:secret@hub.example.org/xrnmoni", local = false))
-        assertNull(hubAddress("hub.example.org/xrnmoni", local = false))
         assertNull(hubAddress("", local = false))
+        assertNull(hubAddress(" ", local = false))
+        assertNull(hubAddress("ftp://hub.example.org/xrnmoni", local = false))
+    }
+
+    @Test fun theHubsAddressIsTakenAsItIsTypedOrCopied() {
+        val hub = "https://hub.example.org/xrnmoni"
+        for (text in listOf(
+            "hub.example.org/xrnmoni", "hub.example.org/xrnmoni/", "$hub/get", "$hub/get/", "$hub/#devices", "$hub/?day=2026-12-28#day",
+            "$hub/get?k=1", "hub.example.org/xrnmoni/get",
+        )) assertEquals(text, hub, hubAddress(text, local = false))
+        assertEquals("https://hub.example.org", hubAddress("https://hub.example.org/get", local = false))
+        // Not every word is an address, nor is a name and password before one.
+        for (text in listOf("hub", "get", "my hub.example.org", "alex@hub.example.org/xrnmoni", token)) assertNull(text, hubAddress(text, local = false))
     }
 
     @Test fun onlyATokenShapedLikeTheHubsIsTaken() {

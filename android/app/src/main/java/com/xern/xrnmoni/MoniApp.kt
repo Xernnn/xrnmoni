@@ -7,6 +7,7 @@ import com.xern.xrnmoni.data.Outbox
 import com.xern.xrnmoni.data.Prefs
 import com.xern.xrnmoni.data.Recorder
 import com.xern.xrnmoni.data.TrackFile
+import com.xern.xrnmoni.data.Updates
 import com.xern.xrnmoni.data.UsageSource
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
@@ -22,6 +23,8 @@ class MoniApp : Application() {
         private set
     lateinit var recorder: Recorder
         private set
+    lateinit var updates: Updates
+        private set
     lateinit var usage: UsageSource
         private set
 
@@ -29,6 +32,7 @@ class MoniApp : Application() {
         super.onCreate()
         outbox = Outbox(File(filesDir, "outbox"))
         prefs = Prefs(this) { outbox.size }
+        updates = Updates(prefs)
         usage = UsageSource(this)
         recorder = Recorder(this, prefs, outbox, TrackFile(File(filesDir, "track.json")), usage)
         getSystemService(NotificationManager::class.java).createNotificationChannel(

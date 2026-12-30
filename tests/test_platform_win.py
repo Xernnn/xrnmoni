@@ -182,6 +182,21 @@ class ActiveWindowTest(Base):
         self.api.foreground = 30
         self.assertEqual(platform_win.get_active_window(), ("Contoso.SomeApp", "Some App"))
 
+    def test_a_game_in_a_program_named_for_something_else_has_its_own_name(self):
+        # Minecraft Java runs in Java's own javaw.exe and the Store's Roblox in Windows10Universal.exe:
+        # neither name says a game, so the starter rules' *minecraft* and *roblox* missed both.
+        cases = [("javaw.exe", "Minecraft 1.21.4 - Singleplayer", "Minecraft"),
+                 ("java.exe", "Minecraft* 1.20.1 - Multiplayer (3rd-party Server)", "Minecraft"),
+                 ("Windows10Universal.exe", "Roblox", "Roblox"),
+                 ("javaw.exe", "Eclipse IDE - Minecraft mod", "javaw.exe"),
+                 ("Windows10Universal.exe", "Some App", "Windows10Universal.exe"),
+                 ("notepad.exe", "Minecraft seeds.txt - Notepad", "notepad.exe")]
+        for n, (exe, title, app) in enumerate(cases):
+            with self.subTest(exe=exe, title=title):
+                self.window(70 + n, 700 + n, title, exe)
+                self.api.foreground = 70 + n
+                self.assertEqual(platform_win.get_active_window(), (app, title))
+
     def test_frame_host_without_an_app_child_stays_the_frame_host(self):
         self.window(40, 200, "Settings", "ApplicationFrameHost.exe", children=[])
         self.api.foreground = 40

@@ -286,6 +286,32 @@ class IngestTest(HubTest):
         self.post([ev("app", T0, T0 + 1, app="a" * 500, title="t" * 5000)])
         self.assertEqual([(200, 1000)], self.rows("SELECT length(app), length(title) FROM events"))
 
+    def test_half_a_character_is_stored_as_a_mark_and_holds_nothing_up(self):
+        # A page that cut its title in the middle of an emoji: the post went unanswered, and the
+        # agent sent the same batch again forever.
+        half = "Holiday \ud83d"
+        batch = [ev("web", T0, T0 + 5, title=half, url="https://a.example/\udc4b", domain="a.example"),
+                 ev("app", T0 + 5, T0 + 10, app="code", title="whole \U0001f44b"),
+                 ev("app", T0 + 10, T0 + 20, app="code", id=half)]
+        status, answer = self.post(batch, os_name="linux\ud83d", version="1.2\ud83d")
+        self.assertEqual((200, 2, ["Holiday \ufffd"]),
+                         (status, answer["inserted"], [r["id"] for r in answer["rejected"]]))
+        self.assertEqual([("Holiday \ufffd", "https://a.example/\ufffd"), ("whole \U0001f44b", None)],
+                         self.rows("SELECT title, url FROM events ORDER BY ts_start"))
+        self.assertEqual(["linux\ufffd"], [d["os"] for d in self.get("/api/devices")["devices"]])
+        # Not escaped, as a client writing UTF-8 itself would send it.
+        raw = json.dumps({"events": [ev("app", T0 + 20, T0 + 30, app="x\ud83dy")]}, ensure_ascii=False)
+        status, _, _ = self.call("POST", "/api/events", raw.encode("utf-8", "surrogatepass"), raw=True,
+                                 auth="Bearer " + self.token)
+        self.assertEqual(200, status)
+        self.assertEqual([("x\ufffdy",)], self.rows("SELECT app FROM events WHERE ts_start = %f" % (T0 + 20)))
+
+    def test_a_time_too_large_for_a_float_is_refused_like_any_bad_one(self):
+        good = ev("app", T0, T0 + 10, app="code")
+        status, answer = self.post([ev("app", 10 ** 400), good])
+        self.assertEqual((200, 1, ["ts_start must be a number"]),
+                         (status, answer["inserted"], [r["error"] for r in answer["rejected"]]))
+
     def test_an_oversized_body_is_refused(self):
         with unittest.mock.patch.object(srv, "MAX_BODY", 2000):
             status, _ = self.post([ev("app", T0, T0 + 1, title="x" * 3000)])
@@ -336,6 +362,65 @@ class IngestTest(HubTest):
         _, log = self.cut_upload(reset=True)
         self.assertNotIn("Traceback", log)
         self.assertIn("connection dropped", log)
+
+
+class QuotaTest(HubTest):
+    """A device's token sits on the device, where it can send anything: 34 MB took 0.7 s, and the
+    hub's disk is a phone's."""
+
+    def many(self, n, at=T0):
+        return [ev("app", at + i, at + i + 1, app="code") for i in range(n)]
+
+    def test_a_device_sends_so_many_events_a_day_and_waits_with_the_rest(self):
+        with unittest.mock.patch.object(srv, "DAY_EVENTS", 100):
+            self.assertEqual(200, self.post(self.many(60))[0])
+            rest = self.many(60, T0 + 1000)
+            status, raw, headers = self.call("POST", "/api/events", {"events": rest}, auth="Bearer " + self.token)
+            self.assertEqual(429, status, raw)
+            self.assertTrue(0 < int(headers["Retry-After"]) <= 86400, headers["Retry-After"])
+            self.assertEqual([(60,)], self.rows("SELECT COUNT(*) FROM events"))
+            # What fits is still taken, an empty post (a token check) too, and another device's.
+            self.assertEqual(200, self.post(rest[:40])[0])
+            self.assertEqual(200, self.post([])[0])
+            self.assertEqual(429, self.post(rest[40:41])[0])
+            self.assertEqual(200, self.post(self.many(60), token=self.pc_token)[0])
+            # The next day it sends the rest: agents keep what a 429 refuses.
+            with unittest.mock.patch.object(srv.time, "time", return_value=time.time() + 86400):
+                self.assertEqual(200, self.post(rest[40:])[0])
+        self.assertEqual([("laptop", 120), ("pc", 60)], self.rows("SELECT device, COUNT(*) FROM events GROUP BY device ORDER BY device"))
+
+    def test_and_so_many_bytes(self):
+        with unittest.mock.patch.object(srv, "DAY_BYTES", 20000):
+            long = [ev("web", T0, T0 + 1, domain="a.example", url="https://a.example/" + "x" * 3000) for _ in range(5)]
+            self.assertEqual([200, 429], [self.post(long)[0], self.post(long[:3])[0]])
+
+    def test_a_packed_post_counts_as_what_it_unpacks_to(self):
+        # The size on the wire was counted: 7.5 MB of titles, all alike, packed to 47 KB, so what a
+        # device could put on the disk in a day was a hundred times the limit.
+        with unittest.mock.patch.object(srv, "DAY_BYTES", 20000):
+            long = [ev("web", T0, T0 + 1, domain="a.example", url="https://a.example/" + "x" * 3000) for _ in range(5)]
+            packed = [gzip.compress(json.dumps({"events": e}).encode()) for e in (long, long[:3])]
+            self.assertLess(sum(map(len, packed)), 2000)
+            self.assertEqual([200, 429], [self.call("POST", "/api/events", p, {"Content-Encoding": "gzip"}, raw=True,
+                                                    auth="Bearer " + self.token)[0] for p in packed])
+
+    def test_a_post_the_database_couldnt_take_isnt_counted(self):
+        # A full disk is answered 503 and tried again for hours; it would use up the day.
+        with unittest.mock.patch.object(srv, "DAY_EVENTS", 100):
+            events = self.many(60)
+            with unittest.mock.patch.object(self.app.store, "insert", side_effect=srv.sqlite3.OperationalError("disk full")):
+                for _ in range(3):
+                    self.assertEqual(503, self.post(events)[0])
+            self.assertEqual(200, self.post(events)[0])
+
+    def test_a_week_of_backlog_fits_in_a_day(self):
+        # An agent looks every 2 s and sends a stretch each time a title changes, as an emulator's
+        # with its frame rate does: seven hours of that a day, for the week a laptop was away.
+        self.assertGreater(srv.DAY_EVENTS, 7 * 7 * 1800)
+        batch = [{**ev("app", T0 + i, T0 + i + 2, app="emulator.exe", title="Some Game | 59.9 FPS | a longer name than most of them"),
+                  "url": None, "domain": None, "duration": 2.0} for i in range(250)]
+        size = len(json.dumps({"device": "laptop", "os": "windows", "version": "1.2.3", "events": batch}))
+        self.assertGreater(srv.DAY_BYTES, size / 250 * srv.DAY_EVENTS)
 
 
 class LegacyTokenTest(HubTest):
@@ -882,6 +967,69 @@ class SessionTest(HubTest):
                          [secure(a) for a in ("127.0.0.1", "::1", "192.168.1.20", "100.64.0.7")])
 
 
+class FullDiskTest(HubTest):
+    """The hub's disk is an old phone's, and fills. What can't be written is said not to be."""
+
+    def files(self):
+        out = {}
+        for name in os.listdir(self.data):
+            if not name.startswith("xrnmoni.db") and not name.endswith(".lock"):
+                with open(os.path.join(self.data, name), "rb") as f:
+                    out[name] = f.read()
+        return out
+
+    def test_a_change_that_cant_be_written_is_answered_503_and_leaves_nothing_behind(self):
+        # Saving the rules, revoking a token and removing a monitor were cut off with no answer.
+        self.assertEqual(200, self.call("POST", "/api/viewers", {"name": "gran", "password": "a-long-password"})[0])
+        page = {"X-Xrn-Client": "xrnmoni"}
+        cookie = self.call("POST", "/api/session", headers=page)[2]["Set-Cookie"].split(";")[0]
+        before = self.files()
+        with unittest.mock.patch.object(srv.os, "fsync", side_effect=OSError(28, "No space left on device")), \
+                unittest.mock.patch.object(srv, "log"):
+            for method, path, body, said in (
+                    ("PUT", "/api/categories", {"rules": []}, b"categories.json can't be written"),
+                    ("PUT", "/api/targets", {"targets": []}, b"targets.json can't be written"),
+                    ("POST", "/api/tokens", {"device": "new"}, None),
+                    ("DELETE", "/api/tokens/" + self.token[8:16], None, b"tokens.json can't be written"),
+                    ("DELETE", "/api/devices/laptop", None, None),
+                    ("POST", "/api/viewers", {"name": "sis", "password": "a-long-password"}, None),
+                    ("DELETE", "/api/viewers/gran", None, b"viewers.json can't be written"),
+                    ("DELETE", "/api/sessions", None, None)):
+                status, raw, _ = self.call(method, path, body, headers={"If-Match": "*"})
+                self.assertEqual(503, status, (method, path, raw))
+                if said:
+                    self.assertEqual(said, raw)
+            # Signing out said OK, and the cookie signed in all the same.
+            status, raw, headers = self.call("DELETE", "/api/session", auth=None, headers={**page, "Cookie": cookie})
+            self.assertEqual((503, b"signed-out.json can't be written", None), (status, raw, headers.get("Set-Cookie")))
+        self.assertEqual(before, self.files())
+        self.assertEqual(200, self.post([])[0])
+        self.assertEqual(200, self.call("DELETE", "/api/session", auth=None, headers={**page, "Cookie": cookie})[0])
+        self.assertEqual(401, self.call("GET", "/api/devices", auth=None, headers={**page, "Cookie": cookie})[0])
+
+    def test_a_session_key_cut_short_is_made_again(self):
+        # Written straight to its place, it was left empty by a full disk or a power cut on the very
+        # first start, and the hub never started again: "too short to sign with".
+        path = os.path.join(self.data, "session.key")
+        os.remove(path)
+        with unittest.mock.patch.object(srv.os, "fsync", side_effect=OSError(28, "No space left on device")):
+            self.assertRaises(OSError, srv.load_session_key, path)
+        self.assertFalse(os.path.exists(path))
+        with open(path, "wb") as f:
+            f.write(b"short")
+        made = []
+        with unittest.mock.patch.object(srv.time, "sleep"):
+            threads = [threading.Thread(target=lambda: made.append(srv.load_session_key(path))) for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        with open(path, "rb") as f:
+            self.assertEqual({f.read()}, set(made))  # the servers sharing it agree on one
+        self.assertEqual(32, len(made[0]))
+        self.assertEqual(made[0], srv.load_session_key(path))
+
+
 class ViewerTest(HubTest):
     viewers = ("guest",)
 
@@ -1053,7 +1201,7 @@ class DeviceTokenTest(HubTest):
         listed = self.get("/api/tokens")["tokens"]
         mine = [t for t in listed if t["id"] == made["id"]]
         self.assertEqual(1, len(mine))
-        self.assertEqual({"id", "device", "created", "last_seen"}, set(mine[0]))
+        self.assertEqual({"id", "device", "created", "last_seen", "code", "used"}, set(mine[0]))
         self.assertIsNotNone(mine[0]["last_seen"])
         self.assertNotIn(made["token"][17:], json.dumps(listed))
 
@@ -1124,6 +1272,174 @@ class DeviceTokenTest(HubTest):
         self.assertEqual(set(made), {t["id"] for t in self.app.tokens.read()} - {self.token[8:16], self.pc_token[8:16]})
 
 
+class DamagedListsTest(HubTest):
+    """tokens.json and viewers.json, damaged by a bad disk or a bad restore."""
+
+    def damage(self, name, text):
+        path = os.path.join(self.data, name)
+        with open(path, encoding="utf-8") as f:
+            whole = f.read()
+        with open(path, "w") as f:
+            f.write(whole[:len(whole) // 2] if text is None else text)
+        return path, whole
+
+    def test_damaged_tokens_at_the_start_turn_no_device_away_and_arent_written_over(self):
+        # After a restart every agent was told 401, which stops a phone posting until a token is
+        # saved on it again, and the next Add left its own token as the only one in the file.
+        made = json.loads(self.call("POST", "/api/tokens", {"device": "sam"})[1])
+        for text in (None, "", "[]", '{"tokens": null}'):
+            path, whole = self.damage("tokens.json", text)
+            with open(path) as f:
+                left = f.read()
+            self.app.tokens = srv.Tokens(path)
+            with unittest.mock.patch.object(srv, "log"):
+                for _ in range(srv.FAIL_LIMIT + 1):  # no wrong login, so no lockout either
+                    self.assertEqual(503, self.post([])[0], text)
+                    self.assertEqual((503, b"tokens.json can't be read"), self.call("POST", "/api/setup", auth="Code " + made["code"])[:2])
+                for method, where, body in (("GET", "/api/tokens", None), ("POST", "/api/tokens", {"device": "new"}),
+                                            ("POST", "/api/tokens", {"device": "laptop", "again": True}),
+                                            ("DELETE", "/api/tokens/" + self.token[8:16], None), ("DELETE", "/api/devices/laptop", None)):
+                    self.assertEqual((503, b"tokens.json can't be read"), self.call(method, where, body)[:2], (method, where))
+            with open(path) as f:
+                self.assertEqual(left, f.read())
+            with open(path, "w") as f:
+                f.write(whole)
+            self.assertEqual(200, self.post([])[0])  # put right, without a restart
+
+    def test_tokens_read_before_the_damage_hold(self):
+        self.assertEqual(200, self.post([])[0])
+        self.damage("tokens.json", None)
+        with unittest.mock.patch.object(srv, "log"):
+            self.assertEqual(200, self.post([])[0])
+            self.assertEqual(401, self.post([], token="xrnmoni_00000000_" + "A" * 43)[0])
+            self.assertEqual(200, self.call("POST", "/api/tokens", {"device": "new"})[0])
+        self.assertEqual({"laptop", "pc", "new"}, {t["device"] for t in srv.Tokens(os.path.join(self.data, "tokens.json")).read()})
+
+    def test_a_damaged_monitors_list_isnt_written_over_and_the_owner_still_sees_the_day(self):
+        self.app.monitors.add("guest")
+        path, _ = self.damage("viewers.json", None)
+        with open(path) as f:
+            left = f.read()
+        self.app.monitors = srv.Monitors(path)
+        with unittest.mock.patch.object(srv, "log"):
+            self.assertEqual(200, self.call("GET", "/api/devices")[0])
+            self.assertEqual((503, b"viewers.json can't be read"), self.call("GET", "/api/devices", auth=("guest", GUEST))[:2])
+            self.assertEqual(503, self.call("POST", "/api/viewers", {"name": "gran", "password": "a-long-password"})[0])
+            self.assertEqual(503, self.call("DELETE", "/api/viewers/guest")[0])
+        with open(path) as f:
+            self.assertEqual(left, f.read())
+        with open(self.users) as f:
+            self.assertEqual(["alex", "guest"], [line.split(":")[0] for line in f])  # nor half done
+
+
+class NewCodeTest(HubTest):
+    """One device, one name, one token: Add refuses a name in use, and New code gives the device there
+    another token, its old one going on until the new one works."""
+
+    def make(self, device, **more):
+        status, raw, _ = self.call("POST", "/api/tokens", {"device": device, **more}, auth=("alex", RIGHT))
+        return status, (json.loads(raw) if raw.startswith(b"{") else raw.decode())
+
+    def tokens_of(self, device):
+        return [t["id"] for t in self.app.tokens.read() if t["device"] == device]
+
+    def row(self, device):
+        rows = [t for t in self.get("/api/tokens")["tokens"] if t["device"] == device]
+        self.assertEqual(1, len(rows), rows)
+        return rows[0]
+
+    def test_a_name_in_use_is_refused(self):
+        # Two phones both added as "sam" were one device on the hub: 120 minutes used showed as 112,
+        # and neither card said why.
+        self.assertEqual((409, "laptop is in use"), self.make("laptop"))
+        self.assertEqual((409, "laptop is in use"), self.make(" Laptop "))
+        self.assertEqual(1, len(self.tokens_of("laptop")))
+        # A device whose token was revoked still has its days here.
+        self.post([ev("app", T0, T0 + 60, app="code")], token=self.pc_token)
+        self.app.tokens.revoke(self.pc_token[8:16])
+        self.assertEqual((409, "pc is in use"), self.make("pc"))
+        self.assertEqual(200, self.make("pc", again=True)[0])
+        # Removed with everything it sent, the name is free.
+        self.assertEqual(200, self.call("DELETE", "/api/devices/pc")[0])
+        self.assertEqual(200, self.make("pc")[0])
+
+    def test_two_adds_of_a_name_at_once_make_one_device(self):
+        answers = []
+        threads = [threading.Thread(target=lambda: answers.append(self.make("sam")[0])) for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual([200, 409, 409, 409, 409, 409], sorted(answers))
+        self.assertEqual(1, len(self.tokens_of("sam")))
+
+    def test_the_old_token_works_until_the_new_one_posts(self):
+        status, made = self.make("laptop", again=True)
+        self.assertEqual((200, "laptop"), (status, made["device"]))
+        self.assertEqual(200, self.post([ev("app", T0, T0 + 60, app="code")])[0])
+        self.assertEqual(self.token[8:16], self.row("laptop")["id"])
+        # Typing the code and opening the Get page is not the device working yet, nor is the empty
+        # post an installer checks a token with: it used to end the old one, and an install that
+        # failed after it left the copy that was there refused.
+        new = json.loads(self.call("POST", "/api/setup", auth="Code " + made["code"])[1])["token"]
+        self.assertEqual(200, self.call("GET", "/api/downloads", auth="Bearer " + new)[0])
+        self.assertEqual(200, self.post([], token=new)[0])
+        self.assertEqual(200, self.post([ev("app", T0 + 60, T0 + 120, app="code")])[0])
+        self.assertEqual(self.token[8:16], self.row("laptop")["id"])
+        self.assertEqual(200, self.post([ev("boot", T0 + 120)], token=new)[0])
+        self.assertEqual(401, self.post([ev("app", T0 + 120, T0 + 180, app="code")])[0])
+        self.assertEqual(new[8:16], self.row("laptop")["id"])
+        self.assertEqual([new[8:16]], self.tokens_of("laptop"))
+        self.assertEqual(200, self.post([], token=self.pc_token)[0])  # another device's stays
+
+    def test_a_code_not_used_goes_when_another_is_made(self):
+        first, second = self.make("laptop", again=True)[1], self.make("laptop", again=True)[1]
+        self.assertEqual([self.token[8:16], second["id"]], self.tokens_of("laptop"))
+        self.assertEqual(401, self.call("POST", "/api/setup", auth="Code " + first["code"])[0])
+        self.assertEqual(200, self.post([])[0])
+        self.assertEqual(200, self.post([ev("boot", T0)], token=second["token"])[0])
+        self.assertEqual([second["id"]], self.tokens_of("laptop"))
+
+    def test_revoke_ends_the_one_waiting_too(self):
+        made = self.make("laptop", again=True)[1]
+        self.assertEqual(200, self.call("DELETE", "/api/tokens/" + self.row("laptop")["id"])[0])
+        for token in (self.token, made["token"]):
+            self.assertEqual(401, self.post([], token=token)[0])
+        self.assertEqual(401, self.call("POST", "/api/setup", auth="Code " + made["code"])[0])
+
+    def test_new_codes_and_posts_at_once_leave_one_token(self):
+        made, answers = [], []
+        def again():
+            made.append(self.make("laptop", again=True)[1])
+        def post(token):
+            answers.append(self.post([ev("boot", T0)], token=token)[0])
+        for t in [threading.Thread(target=again) for _ in range(6)] + [threading.Thread(target=post, args=(self.token,)) for _ in range(6)]:
+            t.start()
+            self.addCleanup(t.join)
+        while len(made) < 6 or len(answers) < 6:
+            time.sleep(0.01)
+        self.assertEqual([200] * 6, answers)
+        self.assertEqual(2, len(self.tokens_of("laptop")))
+        newest = next(m["token"] for m in made if m["id"] == self.tokens_of("laptop")[1])
+        answers.clear()
+        threads = [threading.Thread(target=post, args=(newest,)) for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual([200] * 6, answers)
+        self.assertEqual([newest[8:16]], self.tokens_of("laptop"))
+        self.assertEqual(200, self.post([], token=self.pc_token)[0])
+
+    def test_a_full_disk_leaves_both_until_the_next_post(self):
+        made = self.make("laptop", again=True)[1]
+        with unittest.mock.patch.object(srv, "write_private", side_effect=OSError(28, "No space left on device")):
+            self.assertEqual(200, self.post([ev("boot", T0)], token=made["token"])[0])
+        self.assertEqual(2, len(self.tokens_of("laptop")))
+        self.assertEqual(200, self.post([ev("boot", T0 + 60)], token=made["token"])[0])
+        self.assertEqual([made["id"]], self.tokens_of("laptop"))
+
+
 class RemoveDeviceTest(HubTest):
     """The parents try xrnmoni on their own devices first, then remove those before the child's."""
 
@@ -1153,6 +1469,169 @@ class RemoveDeviceTest(HubTest):
         self.assertEqual(["laptop"], [d["device"] for d in self.get("/api/devices")["devices"]])
 
 
+class SetupCodeTest(HubTest):
+    """A short code typed on the device being set up, traded there for a token, until that device posts."""
+
+    def make(self, device="kid-phone", again=False):
+        status, raw, _ = self.call("POST", "/api/tokens", {"device": device, "again": again}, auth=("alex", RIGHT))
+        self.assertEqual(200, status, raw)
+        return json.loads(raw)
+
+    def tokens_of(self, device="kid-phone"):
+        return [t["id"] for t in self.app.tokens.read() if t["device"] == device]
+
+    def row(self, device="kid-phone"):
+        return next(t for t in self.get("/api/tokens")["tokens"] if t["device"] == device)
+
+    def trade(self, code):
+        status, raw, headers = self.call("POST", "/api/setup", auth="Code " + code)
+        return status, (json.loads(raw) if status == 200 else raw), headers
+
+    def test_a_new_device_gets_a_code_that_is_traded_for_a_token(self):
+        made = self.make()
+        self.assertRegex(made["code"], srv.CODE)
+        self.assertEqual(srv.CODE_S, made["code_s"])
+        # As it is shown, as it may be typed, and again after the page was closed by mistake.
+        dashed = made["code"][:4] + "-" + made["code"][4:]
+        for typed in (made["code"], dashed, dashed.lower(), " " + dashed.replace("-", " ") + " "):
+            status, got, _ = self.trade(typed)
+            self.assertEqual((200, "kid-phone"), (status, got["device"]))
+            status, said = self.post([], token=got["token"], device="x")
+            self.assertEqual((200, "kid-phone"), (status, said["device"]))
+        self.assertEqual(200, self.post([ev("app", T0, T0 + 60, app="YouTube")], token=got["token"])[0])
+
+    def test_a_code_works_for_a_second_try_until_the_device_posts(self):
+        made = self.make()
+        first = self.trade(made["code"])[1]["token"]
+        # The installer asks whether the hub takes the token, then finds no Python, or the antivirus
+        # takes the agent: the owner is away, and the code on the paper must open the page again.
+        self.assertEqual(200, self.post([], token=first)[0])
+        self.assertFalse(self.row()["used"])
+        second = self.trade(made["code"])[1]["token"]
+        self.assertEqual(200, self.post([], token=second)[0])
+        self.assertEqual(200, self.post([ev("boot", T0)], token=second)[0])
+        row = self.row()
+        self.assertEqual((second[8:16], made["id"], True), (row["id"], row["code"], row["used"]))
+        # Set up: the code is over, well within its hour, and says so rather than "wrong".
+        self.assertEqual((410, b"code already used"), self.trade(made["code"])[:2])
+        self.assertEqual([second[8:16]], self.tokens_of())
+        self.assertEqual(200, self.post([ev("app", T0, T0 + 60, app="YouTube")], token=second)[0])
+
+    def test_of_two_devices_given_one_code_the_first_to_post_has_the_name(self):
+        made = self.make()
+        pc, tablet = (self.trade(made["code"])[1]["token"] for _ in range(2))
+        self.assertNotEqual(pc, tablet)
+        self.assertEqual([200, 200], [self.post([], token=t)[0] for t in (pc, tablet)])
+        self.assertEqual(200, self.post([ev("app", T0, T0 + 60, app="code")], token=pc)[0])
+        # The other's token was for the same code: it neither posts as the first nor ends it.
+        for events in ([], [ev("app", T0, T0 + 600, app="game")]):
+            self.assertEqual(401, self.post(events, token=tablet)[0])
+        self.assertEqual(401, self.post([ev("boot", T0)], token=made["token"])[0])
+        self.assertEqual(410, self.trade(made["code"])[0])
+        self.assertEqual(200, self.post([ev("app", T0 + 60, T0 + 120, app="code")], token=pc)[0])
+        self.assertEqual([("app", 2)], self.rows("SELECT type, COUNT(*) FROM events WHERE device='kid-phone' GROUP BY type"))
+
+    def test_a_used_code_is_no_wrong_one(self):
+        made = self.make()
+        self.assertEqual(200, self.post([ev("boot", T0)], token=self.trade(made["code"])[1]["token"])[0])
+        for _ in range(srv.FAIL_LIMIT + 1):
+            self.assertEqual(410, self.trade(made["code"])[0])
+        self.assertEqual(200, self.trade(self.make("kid-pc")["code"])[0])
+
+    def test_a_new_code_leaves_the_token_a_device_was_just_given(self):
+        # Set up but not heard from yet, and the owner, seeing Waiting, made another code: the
+        # device's token holds until the new one is used, as an older device's does.
+        first = self.trade(self.make()["code"])[1]["token"]
+        again = self.make(again=True)
+        self.assertEqual(200, self.post([ev("boot", T0)], token=first)[0])
+        self.assertEqual(200, self.post([ev("boot", T0 + 60)], token=self.trade(again["code"])[1]["token"])[0])
+        self.assertEqual(401, self.post([], token=first)[0])
+        self.assertEqual(1, len(self.tokens_of()))
+
+    def test_revoke_by_the_id_it_was_made_with_ends_the_one_its_code_gave(self):
+        made = self.make()
+        got = self.trade(made["code"])[1]["token"]
+        self.assertEqual(200, self.post([ev("boot", T0)], token=got)[0])
+        self.assertEqual(200, self.call("DELETE", "/api/tokens/" + made["id"])[0])
+        self.assertEqual(401, self.post([], token=got)[0])
+        with unittest.mock.patch.object(srv, "FAIL_DELAY_S", 0):
+            self.assertEqual(401, self.trade(made["code"])[0])
+
+    def test_a_code_typed_over_and_over_doesnt_fill_the_list(self):
+        made = self.make()
+        got = [self.trade(made["code"]) for _ in range(srv.CODE_TOKENS + 2)]
+        self.assertEqual([200] * srv.CODE_TOKENS + [410] * 2, [status for status, _, _ in got])
+        self.assertEqual(200, self.post([ev("boot", T0)], token=got[0][1]["token"])[0])  # the first still holds
+        self.assertEqual(1, len(self.tokens_of()))
+
+    def test_codes_typed_and_posts_at_once_leave_one_token(self):
+        made = self.make()
+        tokens = [self.trade(made["code"])[1]["token"] for _ in range(4)]
+        answers = []
+        threads = [threading.Thread(target=lambda t=t: answers.append(self.post([ev("boot", T0)], token=t)[0])) for t in tokens]
+        threads += [threading.Thread(target=lambda: self.trade(made["code"])) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        left = self.tokens_of()
+        self.assertEqual(1, len(left), left)
+        self.assertIn(left[0], [t[8:16] for t in tokens])
+        self.assertIn(200, answers)
+        self.assertEqual(410, self.trade(made["code"])[0])
+
+    def test_tokens_kept_by_an_older_hub_go_on(self):
+        # tokens.json as 1.2.3 and older wrote it: a device's token, and one waiting beside another's.
+        old = [{k: t[k] for k in ("id", "device", "sha256", "created")} for t in self.app.tokens.read()]
+        waiting = self.app.tokens.add("laptop", again=True)
+        old.append({k: v for k, v in self.app.tokens.read()[-1].items() if k in ("id", "device", "sha256", "created")})
+        srv.write_private(self.app.tokens.path, json.dumps({"tokens": old}))
+        self.assertEqual([200, 200, 200], [self.post([ev("boot", T0)], token=t)[0] for t in (self.token, self.pc_token, waiting)])
+        self.assertEqual(401, self.post([ev("boot", T0 + 60)])[0])
+        self.assertEqual([200, 200], [self.post([ev("boot", T0 + 60)], token=t)[0] for t in (self.pc_token, waiting)])
+        with unittest.mock.patch.object(srv, "write_private", side_effect=AssertionError("written again")):
+            self.assertEqual(200, self.post([ev("boot", T0 + 120)], token=waiting)[0])
+
+    def test_a_code_runs_out_and_dies_with_its_token(self):
+        made = self.make()
+        now = time.time()
+        self.assertEqual(made["id"], self.app.codes.token_id(made["code"], now + srv.CODE_S - 5))
+        self.assertIsNone(self.app.codes.token_id(made["code"], now + srv.CODE_S + 5))
+        self.assertEqual(200, self.call("DELETE", "/api/tokens/" + made["id"], auth=("alex", RIGHT))[0])
+        with unittest.mock.patch.object(srv, "FAIL_DELAY_S", 0):
+            self.assertEqual(401, self.trade(made["code"])[0])
+
+    def test_wrong_codes_lock_out_codes_only(self):
+        made = self.make()
+        with unittest.mock.patch.object(srv, "FAIL_DELAY_S", 0):
+            for i in range(srv.FAIL_LIMIT):
+                self.assertEqual(401, self.trade("2222222" + srv.CODE_LETTERS[i])[0])
+            status, _, headers = self.trade(made["code"])
+        self.assertEqual(429, status)
+        self.assertGreater(int(headers["Retry-After"]), 0)
+        # A child guessing codes at home stops neither the parents' sign-in nor a device's posts.
+        self.assertEqual(200, self.call("GET", "/api/devices", auth=("alex", RIGHT))[0])
+        self.assertEqual(200, self.post([ev("app", T0, T0 + 60, app="code")], token=made["token"])[0])
+
+    def test_no_file_keeps_a_code_or_its_token(self):
+        made = self.make()
+        got = self.trade(made["code"])[1]["token"]
+        for folder, _, names in os.walk(self.data):
+            for name in names:
+                with open(os.path.join(folder, name), "rb") as f:
+                    held = f.read()
+                self.assertNotIn(made["code"].encode(), held, name)
+                for token in (made["token"], got):
+                    self.assertNotIn(token[17:].encode(), held, name)
+
+    def test_nothing_but_a_code_is_traded(self):
+        self.assertEqual(401, self.call("POST", "/api/setup")[0])
+        self.assertEqual(401, self.call("POST", "/api/setup", auth=("alex", RIGHT))[0])
+        status, _, _ = self.call("POST", "/api/setup", auth="Code 22222222",
+                                 headers={"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"})
+        self.assertEqual(403, status)
+
+
 class DownloadsTest(HubTest):
     """The Get page: the agents' installers, the extension and the phone app, from DIR/downloads."""
 
@@ -1178,6 +1657,7 @@ class DownloadsTest(HubTest):
         self.assertEqual([("Windows", "xrnmoni-windows-1.1.0.zip"), ("Linux", "xrnmoni-linux-1.1.0.tar.gz"),
                           ("Android", "xrnmoni-1.1.0.apk"), ("Chrome, Edge", "xrnmoni-extension-1.1.0.zip"),
                           ("Firefox", "xrnmoni-extension-1.1.0.xpi")], [(f["kind"], f["name"]) for f in files])
+        self.assertEqual({"1.1.0"}, {f["version"] for f in files})  # a device compares its own with it
         for f in files:
             data = self.FILES[f["name"]]
             self.assertEqual((len(data), hashlib.sha256(data).hexdigest()), (f["size"], f["sha256"]))
@@ -1220,6 +1700,14 @@ class DownloadsTest(HubTest):
                     f"downloads/xrnmoni-windows-1.1.0.zip?k={key}", f"downloads/notes.txt?k={key}",
                     f"downloads/..%2Fxrnmoni.db?k={key}", f"downloads/.partial.apk?k={key}"):
             self.assertIn(self.call("GET", "/" + bad, auth=None)[0], (403, 404), bad)
+
+    def test_a_link_with_a_key_that_couldnt_be_one_is_answered_like_any_wrong_one(self):
+        # Anyone can ask: each of these left a traceback in the log and the caller without an answer.
+        name = "/downloads/xrnmoni-1.1.0.apk"
+        with unittest.mock.patch("sys.stderr", new_callable=io.StringIO) as log:
+            for key in (f"{int(time.time()) + 60}.%C3%A9", "%C2%B2.x", "9" * 5000 + ".x", ".", ""):
+                self.assertEqual(403, self.call("GET", f"{name}?k={key}", auth=None)[0], key[:30])
+        self.assertNotIn("Traceback", log.getvalue())
 
     def test_no_downloads_folder_is_an_empty_list(self):
         import shutil
@@ -1772,6 +2260,22 @@ class GapTest(HubTest):
                      ev("app", T0 + 7800, T0 + 8400, app="code"), ev("shutdown", T0 + 8400)], T0 + 8400, device="pc")
         self.assertEqual([[T0 + 7200, T0 + 7800]], self.day(device="pc")["gaps"])
 
+    def test_nothing_is_missing_from_before_a_device_was_first_heard_from(self):
+        # The PC started at 7:00 and xrnmoni was put on it at 9:00. Its agent says when the PC
+        # started, and those two hours, before there was anything to record them, showed as No data;
+        # a PC left on for four days showed 16 hours of it on each.
+        nine = T0 + 9 * 3600
+        for name, boot in (("laptop", nine - 7200), ("pc", nine - 4 * 86400)):
+            self.stored([ev("boot", boot), ev("app", nine, nine + 600, app="game.exe"), ev("shutdown", nine + 600, title="system")],
+                        nine + 600, device=name)
+            for back in range(5):
+                since = T0 - back * 86400
+                self.assertEqual([], self.day(since, since + 86400, device=name)["gaps"], (name, back))
+        # The next morning the same quiet after a start is.
+        self.stored([ev("boot", nine + 79200), ev("app", nine + 86400, nine + 87000, app="game.exe"),
+                     ev("shutdown", nine + 87000, title="system")], nine + 87000)
+        self.assertEqual([[nine + 79200, nine + 86400]], self.day(T0 + 86400, T0 + 2 * 86400)["gaps"])
+
     def test_a_phone_asleep_overnight_is_neither_no_data_nor_silent(self):
         # Android holds a phone's posts back while its screen is off: its last word is a stretch
         # asleep, and nothing more comes until morning.
@@ -1785,6 +2289,90 @@ class GapTest(HubTest):
                      ev("locked", now - 4 * 3600 + 60, now - 4 * 3600 + 120)], now - 4 * 3600 + 120,
                     device="tablet", os_name="android")
         self.assertIsNone(self.device("tablet")["silent"])
+
+    def test_a_second_of_a_phones_sleep_says_as_much_as_a_minute_of_it(self):
+        # The phone sends its sleep's first second within seconds of the screen going off, and is then
+        # let go; until 0.3.0 it was held awake until a whole minute of it was over. The rest comes
+        # when the phone is next awake.
+        now = time.time()
+        for hours, silent in ((3, False), (12.1, True)):
+            off = now - hours * 3600
+            for name, word in (("second", 1), ("minute", 60)):
+                name = f"{name}-{hours}"
+                self.stored([ev("app", off - 600, off, app="com.example.game"), ev("sleep", off, off + word)], off + word + 6,
+                            device=name, os_name="android")
+                got = self.device(name)
+                self.assertEqual(silent, got["silent"] is not None, name)
+                if silent:
+                    self.assertIsNone(got["rest"], name)
+                else:
+                    self.assertEqual("asleep", got["rest"]["type"], name)
+                    self.assertAlmostEqual(off, got["rest"]["since"], delta=0.2, msg=name)
+        night, woken = T0 + 22 * 3600, T0 + 86400 + 7 * 3600
+        cuts = {"minute": [night + 60 * i for i in range(9 * 60 + 1)]}
+        cuts["second"] = sorted([*cuts["minute"], night + 1])
+        for name, at in cuts.items():
+            phone = {"device": name, "os_name": "android"}
+            sleep = [ev("sleep", a, b) for a, b in zip(at, at[1:])]
+            self.stored([ev("app", night - 600, night, app="com.example.game"), sleep[0]], at[1] + 6, **phone)
+            self.assertEqual([], self.day(device=name)["gaps"])
+            self.stored([ev("wake", woken), *sleep[1:], ev("app", woken, woken + 300, app="com.example.chat")], woken + 302, **phone)
+        for since in (T0, T0 + 86400):
+            days = [self.day(since, since + 86400, device=name) for name in cuts]
+            for key in ("active", "totals", "apps", "first", "last", "sittings", "longest", "segments", "gaps"):
+                self.assertEqual(days[0][key], days[1][key], key)
+        self.assertEqual(7 * 3600, days[1]["totals"]["sleep"])
+
+    def test_a_device_whose_quiet_is_explained_says_since_when_it_is_off_or_asleep(self):
+        now = time.time()
+        on = [ev("app", now - 9000, now - 7200, app="game.exe")]
+        cases = {"off": (on + [ev("shutdown", now - 7200, title="system")], "windows", ("off", now - 7200)),
+                 "lid shut": (on + [ev("sleep", now - 7000, now - 7000), ev("idle", now - 7000, now - 6940)], "windows", ("asleep", now - 7000)),
+                 # A phone's sleep comes in minutes, the lock screen among them: since it was put down.
+                 "phone": ([ev("app", now - 9000, now - 7200, app="com.example.game"),
+                            *(ev("locked" if i % 7 == 3 else "sleep", now - 7200 + i * 60, now - 7140 + i * 60) for i in range(20))],
+                           "android", ("asleep", now - 7200)),
+                 "in use": (on, "windows", None), "signed out": (on + [ev("shutdown", now - 7200, title="logoff")], "windows", None),
+                 "started again": (on + [ev("shutdown", now - 7200, title="system"), ev("boot", now - 7000)], "windows", None)}
+        for name, (events, os_name, rest) in cases.items():
+            self.stored(events, now - 5900, device=name, os_name=os_name)
+            got = self.device(name)["rest"]
+            if rest is None:
+                self.assertIsNone(got, name)
+            else:
+                self.assertEqual(rest[0], got["type"], name)
+                self.assertAlmostEqual(rest[1], got["since"], delta=0.2, msg=name)
+        # Past the time a sleep explains, it is silent instead.
+        self.stored([ev("sleep", now - 50000, now - 49940)], now - 49940, device="gone", os_name="android")
+        self.assertIsNone(self.device("gone")["rest"])
+        self.assertIsNotNone(self.device("gone")["silent"])
+
+    def test_a_phones_sleep_explains_half_a_day_and_no_more(self):
+        # xrnmoni was uninstalled with the screen off: the phone's last word was a stretch asleep, and
+        # nearly 59 hours later the card was still quiet and its days showed no No data.
+        phone = {"device": "phone", "os_name": "android"}
+        now = time.time()
+        for hours, silent in ((11.9, False), (12.1, True), (58.7, True)):
+            for kind in ("sleep", "locked"):
+                name = f"{kind}-{hours}"
+                at = now - hours * 3600
+                self.stored([ev("app", at - 600, at - 60, app="com.example.game"), ev(kind, at - 60, at)], at, device=name, os_name="android")
+                self.assertEqual(silent, self.device(name)["silent"] is not None, name)
+        # Asleep from 21:00: a night, and No data from 9:00 until it is heard from again.
+        night = T0 + 21 * 3600
+        self.stored([ev("app", night - 600, night, app="com.example.game"), ev("sleep", night, night + 60)], night + 60, **phone)
+        day = 86400
+        self.assertEqual([], self.day(device="phone")["gaps"])
+        self.assertEqual([[night + 60 + 12 * 3600, T0 + 2 * day]], self.day(T0 + day, T0 + 2 * day, device="phone")["gaps"])
+        self.assertEqual([[T0 + 2 * day, T0 + 3 * day]], self.day(T0 + 2 * day, T0 + 3 * day, device="phone")["gaps"])
+        # Inside one day too. A shutdown, or a boot after it (the battery ran out), explains any length.
+        self.stored([ev("sleep", T0, T0 + 60), ev("app", T0 + 50000, T0 + 50060, app="com.example.game"),
+                     ev("shutdown", T0 + 50060, title="system")], T0 + 50060, device="tablet", os_name="android")
+        self.assertEqual([[T0 + 60 + 12 * 3600, T0 + 50000]], self.day(device="tablet")["gaps"])
+        self.stored([ev("sleep", T0, T0 + 60), ev("boot", T0 + 49900), ev("app", T0 + 50000, T0 + 50060, app="com.example.game"),
+                     ev("shutdown", T0 + 50060, title="system")], T0 + 50060, device="flat", os_name="android")
+        self.assertEqual([], self.day(device="flat")["gaps"])
+        self.assertEqual([], self.day(T0 + day, T0 + 2 * day, device="flat")["gaps"])
 
     def test_a_phone_that_cant_read_its_history_isnt_excused_by_its_last_stretch(self):
         # Usage access turned off: the phone reads nothing more of what it does, so it posts nothing
@@ -1925,6 +2513,20 @@ class CategoryTest(HubTest):
         self.assertIn("can't be read", log.getvalue())
         with open(path) as f:
             self.assertEqual('{"version": 1, "rules": [{"ki', f.read())
+
+    def test_a_category_on_two_devices_at_once_is_that_time_once(self):
+        # Videos on the laptop from 0 to 60 minutes and on the phone from 30 to 90: an hour and a half
+        # of the child's day. The target's bar, and the week's categories, had two hours.
+        self.call("PUT", "/api/categories", {"rules": [{"kind": "app", "pattern": "vlc.exe", "category": "Video"},
+                                                       {"kind": "site", "pattern": "video.example", "category": "Video"}]}, {"If-Match": "*"})
+        self.post([ev("app", T0, T0 + 3600, app="vlc.exe"), ev("app", T0 + 7200, T0 + 7500, app="code")])
+        self.post([ev("web", T0 + 1800, T0 + 5400, domain="video.example")], token=self.pc_token)
+        day = self.get(f"/api/day?since={T0}&until={T0 + 86400}")
+        self.assertEqual([["Video", 5400.0], ["", 300.0]], day["categories"])
+        self.assertEqual([["Video", 3600.0]], [c for d in day["devices"] for c in d["categories"] if d["device"] == "pc"])
+        self.assertEqual([["Video", 3600.0], ["", 300.0]], self.get(f"/api/day?since={T0}&until={T0 + 86400}&device=laptop")["categories"])
+        days = self.get(f"/api/days?bounds={T0 - 86400},{T0},{T0 + 86400}")["days"]
+        self.assertEqual([[], [["Video", 5400.0], ["", 300.0]]], [d["categories"] for d in days])
 
 
 class TargetTest(HubTest):
@@ -2137,6 +2739,23 @@ class WebTest(HubTest):
         status, _, _ = self.call("GET", "/app.js", auth=None, headers={"If-None-Match": headers["ETag"]})
         self.assertEqual(304, status)
 
+    def test_answers_are_gzipped_for_a_caller_that_takes_it(self):
+        self.post([ev("app", T0 + 60 * i, T0 + 60 * i + 50, app="code", title=f"file {i}.py") for i in range(200)])
+        takes = {"Accept-Encoding": "gzip, deflate, br"}
+        font = next(n for n in sorted(os.listdir(self.app.web)) if n.endswith(".woff2"))
+        for path in (f"/api/day?since={T0 - 60}&until={T0 + 86400}", "/app.js", "/style.css"):
+            plain, packed = self.call("GET", path)[1:], self.call("GET", path, headers=takes)[1:]
+            self.assertEqual((None, "gzip"), (plain[1]["Content-Encoding"], packed[1]["Content-Encoding"]), path)
+            self.assertEqual(plain[0], gzip.decompress(packed[0]), path)
+            self.assertLess(len(packed[0]) * 2, len(plain[0]), path)
+            self.assertEqual("Accept-Encoding", packed[1]["Vary"], path)
+            _, nothing, head = self.call("HEAD", path, headers=takes)
+            self.assertEqual((b"", str(len(packed[0]))), (nothing, head["Content-Length"]), path)
+        for path in ("/" + font, "/api/health"):  # packed already, and too small to be worth it
+            self.assertIsNone(self.call("GET", path, headers=takes)[2]["Content-Encoding"], path)
+        tag = self.call("GET", "/app.js", headers=takes)[2]["ETag"]
+        self.assertEqual(304, self.call("GET", "/app.js", headers={**takes, "If-None-Match": tag})[0])
+
     def test_nothing_outside_the_page_is_served(self):
         for path in ("/../xrnmoni.py", "/%2e%2e/xrnmoni.py", "/xrnmoni.py", "/.hidden.js", "/test/x.js",
                      "/users", "/xrnmoni.db", "/tokens.json", "/app.js.map"):
@@ -2268,6 +2887,19 @@ class ProcessTest(unittest.TestCase):
         self.assertIn("laptop", listed)
         with open(os.path.join(self.tmp.name, "data", "tokens.json")) as f:
             self.assertNotIn(token[17:], f.read())
+        # The name is that device's: another token for it is asked for, and the first works until then.
+        r = self.cli("token", "add", "laptop")
+        self.assertNotEqual(0, r.returncode)
+        self.assertIn("laptop is in use", r.stderr)
+        self.assertEqual(listed, self.cli("token", "list").stdout)
+        again = self.cli("token", "add", "laptop", "--again").stdout.strip()
+        self.assertRegex(again, srv.TOKEN.pattern)
+        self.assertIn(token[8:16], self.cli("token", "list").stdout)
+        # So is one that only has data here, its token revoked.
+        store = srv.Store(os.path.join(self.tmp.name, "data", "xrnmoni.db"))
+        store.insert("old-pc", "windows", [], time.time())
+        store.db.close()
+        self.assertIn("old-pc is in use", self.cli("token", "add", "old-pc").stderr)
         self.assertEqual(0, self.cli("token", "revoke", token[8:16]).returncode)
         self.assertNotIn("laptop", self.cli("token", "list").stdout)
 

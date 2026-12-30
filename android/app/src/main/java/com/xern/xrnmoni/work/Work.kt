@@ -14,6 +14,7 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.xern.xrnmoni.MoniApp
+import com.xern.xrnmoni.data.Updates
 import java.util.concurrent.TimeUnit
 
 /**
@@ -26,6 +27,8 @@ class CollectWorker(context: Context, params: WorkerParameters) : CoroutineWorke
         val app = applicationContext as MoniApp
         app.recorder.tick()
         if (!RecorderService.running) RecorderService.start(applicationContext)
+        // Asked only where the hub answers, or the twelve hours would go by for nothing.
+        if (app.prefs.status.value.lastPost in 200..299) app.updates.ask(every = Updates.BACKGROUND_MS)
         if (app.recorder.needsNetwork) SendWorker.enqueue(applicationContext)
         return Result.success()
     }

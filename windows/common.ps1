@@ -1,4 +1,4 @@
-# Shared by install.ps1, start.ps1, stop.ps1, uninstall.ps1 and status.ps1 (dot-source it).
+# Shared by install.ps1, update.ps1, start.ps1, stop.ps1, uninstall.ps1 and status.ps1 (dot-source it).
 # Written for Windows PowerShell 5.1, which Windows 10 and 11 ship, and PowerShell 7.
 # Everything is per user: nothing here needs an administrator.
 
@@ -91,6 +91,22 @@ function Stop-XrnProcesses {
         }
     }
     return $procs.Count
+}
+
+function Copy-XrnFolder([string]$From, [string]$To, [string[]]$Options = @()) {
+    # Make $To hold what $From holds, file by file (robocopy, part of Windows), trying again for
+    # 10 seconds where a file is in use. Deleting $To first and copying anew stopped halfway, with
+    # part of the program gone, when an antivirus or another window had something in it open.
+    # The copies then lose the "downloaded from the internet" mark that a browser's zip gives
+    # every file in it, or Windows would ask about status.bat every time.
+    New-Item -ItemType Directory -Force -Path $To | Out-Null
+    $r = Invoke-Native 'robocopy.exe' (@($From.TrimEnd('\'), $To.TrimEnd('\'), '/MIR', '/R:5', '/W:2',
+        '/NFL', '/NDL', '/NJH', '/NJS', '/NP') + $Options)
+    if ($r.Code -lt 0 -or $r.Code -ge 8) {   # below 8 is robocopy's "copied", "nothing to copy" and so on
+        $said = @(($r.Output -split "`n") | Where-Object { $_.Trim() } | Select-Object -First 2) -join ' '
+        throw "a file in $To could not be replaced. $said"
+    }
+    Get-ChildItem -LiteralPath $To -Recurse -File -Force | Unblock-File
 }
 
 function Get-XrnTasks {
@@ -208,6 +224,17 @@ function Get-XrnExtensionId([string]$Folder) {
     -join ($hash[0..15] | ForEach-Object { [string][char](97 + ($_ -shr 4)) + [char](97 + ($_ -band 15)) })
 }
 
+function Get-XrnVersion([string]$Extension) {
+    # The version of the package whose extension is in this folder: a release gives the agent and
+    # the extension one number, and the exe doesn't show its own. $null when there is none.
+    try { ([IO.File]::ReadAllText((Join-Path $Extension 'manifest.json')) | ConvertFrom-Json).version } catch { $null }
+}
+
+function Test-XrnNewer([string]$There, [string]$Here) {
+    # Whether version $There is newer than $Here: by number, so 1.10.0 is newer than 1.9.0.
+    try { return [version]$There -gt [version]$Here } catch { return $false }
+}
+
 function Test-XrnToken([string]$Hub, [string]$Token, [string]$Device) {
     # Ask the hub whether it takes this device token: an empty batch posted with it, as the
     # agent posts. .Result is 'accepted' (200 and the hub's own answer), 'refused' (401 or
@@ -249,8 +276,35 @@ function Show-XrnToken([string]$Result) {
         'refused'       { Write-Host '  token refused by the hub' -ForegroundColor Red }
         'locked out'    { Write-Host '  the hub refuses this address for 15 minutes after too many wrong tokens' -ForegroundColor Red }
         'wrong address' { Write-Host '  that address answers, but not as an xrnmoni hub: the Get page on the hub shows its address' -ForegroundColor Red }
-        default         { Write-Host '  hub not reachable: check the address and this PC''s internet; the agent keeps what it records until it is' -ForegroundColor Yellow }
+        default         { Write-Host '  no answer from the hub: check the address and this PC''s internet' -ForegroundColor Red }
     }
+}
+
+function Get-XrnNow {
+    [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000   # as the agent writes times
+}
+
+function Wait-XrnPost([double]$Since, [int]$TimeoutSec = 60) {
+    # Wait until the hub has taken a post from the agent started at $Since: 'ok', from what the
+    # agent writes beside its spool (hub-state.json) after each answer. Otherwise 'stopped' (it
+    # runs no longer), or once the time is up the hub's last answer to it ('refused',
+    # 'unreachable') or 'silent' (it runs, and has posted nothing).
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    $last = 'silent'
+    $gone = 0
+    while ((Get-Date) -lt $deadline) {
+        try {
+            $s = [IO.File]::ReadAllText((Join-Path $XrnHome 'hub-state.json')) | ConvertFrom-Json
+            if ($s.at -ge $Since) {
+                if ($s.hub -eq 'ok') { return 'ok' }
+                if ($s.hub) { $last = "$($s.hub)" }
+            }
+        } catch {}   # not there yet, or being replaced
+        if (@(Get-XrnProcesses -Role agent).Count -gt 0) { $gone = 0 } else { $gone++ }
+        if ($gone -ge 5) { return 'stopped' }
+        Start-Sleep -Seconds 1
+    }
+    return $last
 }
 
 function Test-XrnElevated {

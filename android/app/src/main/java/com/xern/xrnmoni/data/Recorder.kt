@@ -24,8 +24,8 @@ class Recorder(
 ) {
     private val mutex = Mutex()
     private val collector = Collector(prefs, outbox, track, usage::label)
-    private var failures = 0
-    private var nextTry = 0L
+    @Volatile private var failures = 0
+    @Volatile private var nextTry = 0L
 
     /** The last send failed for want of a network: the work that waits for one should try. */
     @Volatile var needsNetwork = false
@@ -65,7 +65,7 @@ class Recorder(
         // Without a boot count, the boot time to the nearest 10 s stands for the boot, as on the desktop.
         val key = if (count >= 0) "count $count" else "time ${(now - elapsed) / 10_000}"
         val canAsk = prefs.token != null && hubAddress(prefs.hub, local = com.xern.xrnmoni.BuildConfig.DEBUG) != null &&
-            !prefs.tokenRefused
+            !prefs.tokenHeld(now)
         val allowed = usage.allowed()
         collector.collect(
             Round(
@@ -92,11 +92,11 @@ class Recorder(
         val gen = prefs.tokenGen
         val token = prefs.token ?: return HubAnswer.None
         val hub = hubAddress(prefs.hub, local = com.xern.xrnmoni.BuildConfig.DEBUG) ?: return HubAnswer.None
-        if (prefs.tokenRefused) return HubAnswer.Refused
+        if (prefs.tokenHeld(now)) return HubAnswer.Refused
         if (!force && now < nextTry) return HubAnswer.None
         val sender = sender(hub, token)
         val post = sender.post(emptyList())
-        prefs.posted(System.currentTimeMillis(), post.status)
+        prefs.posted(System.currentTimeMillis(), post)
         return when (post) {
             is Post.Ok -> {
                 failures = 0
@@ -104,7 +104,7 @@ class Recorder(
                 HubAnswer.Clock(sender.skewMs)
             }
             Post.Unauthorized -> {
-                prefs.refuse(gen)
+                prefs.refuse(gen, now)
                 HubAnswer.Refused
             }
             is Post.Keep -> {
@@ -143,14 +143,22 @@ class Recorder(
         val gen = prefs.tokenGen
         val token = prefs.token ?: return
         val hub = hubAddress(prefs.hub, local = com.xern.xrnmoni.BuildConfig.DEBUG) ?: return
-        if (prefs.tokenRefused || (!force && now < nextTry)) return
+        if (prefs.tokenHeld(now) || (!force && now < nextTry)) return
         val sender = sender(hub, token)
         try {
             repeat(MAX_BATCHES) {
                 when (val sent = sender.sendOnce()) {
                     Sent.Empty -> {
-                        if (check && sender.last == null && sender.post(emptyList()) == Post.Unauthorized) {
-                            prefs.refuse(gen)
+                        // A refused token is asked about with nothing to send too, or it would stay refused.
+                        if ((check || prefs.tokenRefused) && sender.last == null) {
+                            when (val post = sender.post(emptyList())) {
+                                Post.Unauthorized -> prefs.refuse(gen, now)
+                                is Post.Keep -> {
+                                    backOff(post, now)
+                                    return
+                                }
+                                else -> {}
+                            }
                         }
                         failures = 0
                         needsNetwork = false
@@ -162,13 +170,13 @@ class Recorder(
                         return
                     }
                     Sent.Stopped -> {
-                        prefs.refuse(gen)
+                        prefs.refuse(gen, now)
                         return
                     }
                 }
             }
         } finally {
-            sender.last?.let { prefs.posted(System.currentTimeMillis(), it.status) }
+            sender.last?.let { prefs.posted(System.currentTimeMillis(), it) }
             sender.skewMs?.let { skew ->
                 track.read()?.let { state ->
                     val anchored = Tracker.anchor(state, skew)
@@ -177,6 +185,14 @@ class Recorder(
             }
         }
     }
+
+    /**
+     * Whether the round after the screen went off left the hub without the word that the phone sleeps,
+     * and one at [at] (System.currentTimeMillis) may send it: the send failed and backs off no longer
+     * than to then, or the history didn't have the screen off yet.
+     */
+    fun sleepUnsent(at: Long): Boolean =
+        if (failures > 0) nextTry <= at else prefs.usageAccess && track.read()?.screenOn == true
 
     /** A new token or hub: try at once. */
     fun reset() {

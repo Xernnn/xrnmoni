@@ -15,11 +15,12 @@ function listener() {
 
 // Loads background.js with [tab] in front; returns the posts it makes and a way to move the clock.
 // `session` is what session storage already holds (a service worker woken again); `woken` runs
-// right after the script, before anything it started has settled (the event that woke it).
-async function load(tab, { session: saved = {}, woken = null } = {}) {
+// right after the script, before anything it started has settled (the event that woke it). `api` and
+// `agent` are the milliseconds the browser and the agent take to answer, on this file's own clock.
+async function load(tab, { session: saved = {}, woken = null, api = 0, agent = 0 } = {}) {
   const posts = [];
-  let clock = Date.parse("2027-01-15T12:00:00Z");
-  const session = typeof saved === "function" ? saved(clock) : { ...saved };
+  let clock = Date.parse("2027-01-15T12:00:00Z") - elapsed;
+  const session = typeof saved === "function" ? saved(clock + elapsed) : { ...saved };
   const local = { bridgePort: 8129, bridgeSecret: "test-secret" };
   const events = {
     onActivated: listener(), onUpdated: listener(), onFocusChanged: listener(),
@@ -27,28 +28,33 @@ async function load(tab, { session: saved = {}, woken = null } = {}) {
     onClicked: listener(),
   };
   const opened = [];
+  const after = async (ms, answer) => { if (ms) await sleep(ms); return answer; };
   const chrome = {
     tabs: {
       onActivated: events.onActivated, onUpdated: events.onUpdated,
-      query: async () => (state.tab ? [state.tab] : []),
+      query: () => after(api, state.tab ? [state.tab] : []),
     },
-    windows: { onFocusChanged: events.onFocusChanged, getLastFocused: async () => ({ focused: true }) },
+    windows: { onFocusChanged: events.onFocusChanged, getLastFocused: () => after(api, { focused: state.focused }) },
     idle: { setDetectionInterval() {}, onStateChanged: events.onStateChanged },
-    runtime: { onStartup: events.onStartup, onInstalled: events.onInstalled, openOptionsPage: () => opened.push("options") },
+    runtime: {
+      onStartup: events.onStartup, onInstalled: events.onInstalled, openOptionsPage: () => opened.push("options"),
+      getManifest: () => ({ version: "1.9.0" }), reload: () => opened.push("reload"),
+    },
     action: { onClicked: events.onClicked },
     alarms: { create() {}, onAlarm: events.onAlarm },
     storage: {
-      session: { get: async () => ({ ...session }), set: async (o) => Object.assign(session, o) },
-      local: { get: async (d) => ({ ...d, ...local }), set: async (o) => Object.assign(local, o) },
+      session: { get: () => after(api, { ...session }), set: (o) => after(api, Object.assign(session, o)) },
+      local: { get: (d) => after(api, { ...d, ...local }), set: (o) => after(api, Object.assign(local, o)) },
     },
   };
-  const state = { tab };
+  const state = { tab, focused: true };
   const context = {
-    chrome, crypto, URL, console,
-    Date: { now: () => clock },
+    chrome, crypto, URL, console, AbortSignal,
+    Date: { now: () => clock + elapsed },
     fetch: async (url, init) => {
+      await after(agent);
       posts.push({ url, headers: init.headers, body: JSON.parse(init.body) });
-      return { status: 200, json: async () => ({ ok: true, accepted: 1, hub: state.hub }) };
+      return { status: 200, json: async () => ({ ok: true, accepted: 1, hub: state.hub, extension: state.onDisk }) };
     },
   };
   vm.runInNewContext(SOURCE, context);
@@ -60,7 +66,25 @@ async function load(tab, { session: saved = {}, woken = null } = {}) {
   };
 }
 
-const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+// The time these tests run on. No timer of the machine's is used: Windows' tick every 15 ms or so, and
+// a page then started after the test had moved the clock on. `pass` lets that many ms go by, `settle`
+// all that is under way end.
+let elapsed = 0;
+const waiting = [];
+const sleep = (ms) => new Promise((resolve) => waiting.push({ at: elapsed + ms, resolve }));
+async function pass(ms) {
+  const end = elapsed + ms;
+  for (;;) {
+    await new Promise(setImmediate);   // everything that needs no time is done
+    const next = waiting.reduce((a, b) => (a && a.at <= b.at ? a : b), null);
+    if (!next || next.at > end) break;
+    waiting.splice(waiting.indexOf(next), 1);
+    elapsed = next.at;
+    next.resolve();
+  }
+  if (end < Infinity) elapsed = end;
+}
+const settle = () => pass(Infinity);
 
 test("a private window's tab is posted as its time and Private, never its address or title", async () => {
   const ext = await load({ url: "https://mail.example.com/inbox/42", title: "Inbox (3) - alex", incognito: true });
@@ -197,4 +221,109 @@ test("the toolbar button opens the options", async () => {
   await ext.events.onClicked.fire({});
   assert.deepEqual(ext.opened, ["options"]);
   assert.equal(ext.posts.length, 0);
+});
+
+test("a title that comes after its address is the one recorded", async () => {
+  // A video site changes the address first and the title a moment later, with no page load between:
+  // only the title's own event told of it, and that was let pass, so a video had the last one's name.
+  const ext = await load({ url: "https://www.youtube.com/watch?v=a", title: "Video A", incognito: false });
+  ext.advance(20);
+  ext.state.tab = { url: "https://www.youtube.com/watch?v=b", title: "Video A", incognito: false };
+  await ext.events.onUpdated.fire(1, { url: ext.state.tab.url }, Object.assign({ active: true }, ext.state.tab));
+  await settle();
+  ext.state.tab = Object.assign({}, ext.state.tab, { title: "Video B" });
+  await ext.events.onUpdated.fire(1, { title: "Video B" }, Object.assign({ active: true }, ext.state.tab));
+  await settle();
+  ext.advance(25);
+  await ext.events.onStateChanged.fire("locked");
+  await settle();
+  assert.deepEqual(ext.posts.map((p) => [p.body.url.slice(-1), p.body.title, p.body.duration]),
+    [["a", "Video A", 20], ["b", "Video B", 25]]);
+});
+
+test("a page isn't recorded behind a game its Play button started, however the two events fall", async () => {
+  // "Play" opens a page and starts the game. The page's event and the focus's shared one variable
+  // while each waited for the browser (`api` ms) and the agent, and the page was put back after the
+  // focus had ended it: every half minute of the game was then posted as that page.
+  const wrong = [];
+  for (const [api, agent] of [[1, 5], [20, 5], [1, 60], [60, 200]]) {
+    const span = 8 * api + agent + 10;
+    for (let gap = 0; gap <= span; gap += Math.ceil(span / 60)) {
+      const ext = await load({ url: "https://play.example.com/games/1", title: "Game", incognito: false }, { api, agent });
+      ext.advance(20);
+      ext.state.tab = { url: "https://play.example.com/start", title: "Starting", incognito: false };
+      ext.events.onUpdated.fire(1, { url: ext.state.tab.url }, Object.assign({ active: true }, ext.state.tab));
+      await pass(gap);
+      ext.state.focused = false;
+      ext.events.onFocusChanged.fire(-1);
+      for (let n = 0; n < 4; n++) {
+        await pass(30000);
+        ext.events.onAlarm.fire({ name: "heartbeat" });
+      }
+      await settle();
+      const time = (part) => ext.posts.filter((p) => p.body.url.includes(part)).reduce((sum, p) => sum + p.body.duration, 0);
+      // both to within what the browser and the agent took to answer: the page before keeps its 20 s
+      if (time("/start") > 1.5 || Math.abs(time("/games/1") - 20) > 1.5) wrong.push({ api, agent, gap, start: time("/start"), before: time("/games/1") });
+    }
+  }
+  assert.deepEqual(wrong, []);
+});
+
+test("a focus change the browser never told of ends the page at the next heartbeat", async () => {
+  const ext = await load({ url: "https://news.example.com/today", title: "Today", incognito: false });
+  ext.state.focused = false;
+  for (let n = 0; n < 5; n++) {
+    ext.advance(30);
+    await ext.events.onAlarm.fire({ name: "heartbeat" });
+    await settle();
+  }
+  assert.deepEqual(ext.posts.map((p) => p.body.duration), [30]);
+});
+
+for (const [what, wake] of [
+  ["the heartbeat", (ext) => ext.events.onAlarm.fire({ name: "heartbeat" })],
+  ["the machine turning active", (ext) => ext.events.onStateChanged.fire("active")],
+  ["another tab", (ext) => {
+    ext.state.tab = { url: "https://mail.example.com/", title: "Mail", incognito: false };
+    return ext.events.onActivated.fire({});
+  }],
+  ["the browser losing the front", (ext) => { ext.state.focused = false; return ext.events.onFocusChanged.fire(-1); }],
+]) {
+  test(`a night asleep isn't page time when ${what} comes first after it`, async () => {
+    const ext = await load({ url: "https://news.example.com/today", title: "Today", incognito: false });
+    ext.advance(30);
+    await ext.events.onAlarm.fire({ name: "heartbeat" });
+    await settle();
+    ext.advance(8 * 3600);
+    await wake(ext);
+    await settle();
+    ext.advance(30);
+    await ext.events.onAlarm.fire({ name: "heartbeat" });
+    await settle();
+    const total = ext.posts.reduce((sum, p) => sum + p.body.duration, 0);
+    assert.ok(total <= 90, `${total} s recorded`);
+    assert.ok(ext.posts.every((p) => p.body.ts_end - p.body.ts_start === p.body.duration));
+  });
+}
+
+test("a newer copy of the extension on disk is loaded, once, after what was open is posted", async () => {
+  // An update replaces the files in the folder the browser loaded, and the browser runs the old ones
+  // until somebody presses the reload arrow, on the child's PC. The agent says what lies there.
+  const ext = await load({ url: "https://news.example.com/today", title: "Today", incognito: false });
+  const beat = async (onDisk) => {
+    ext.state.onDisk = onDisk;
+    ext.advance(30);
+    await ext.events.onAlarm.fire({ name: "heartbeat" });
+    await settle();
+  };
+  for (const same of [undefined, null, "1.9.0", "1.8.9", "nonsense"]) await beat(same);
+  assert.deepEqual(ext.opened, []);
+  await beat("1.10.0");
+  assert.deepEqual(ext.opened, ["reload"]);
+  assert.equal(ext.posts.length, 6);
+  // Loaded from some other folder, it is still the old one: it doesn't reload for ever.
+  await beat("1.10.0");
+  assert.deepEqual(ext.opened, ["reload"]);
+  await beat("1.11.0");
+  assert.deepEqual(ext.opened, ["reload", "reload"]);
 });

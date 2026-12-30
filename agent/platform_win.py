@@ -27,6 +27,9 @@ log = logging.getLogger("xrnmoni.platform_win")
 FRAME_HOST = "applicationframehost.exe"   # hosts the window frame of every UWP app
 LOCK_APPS = {"lockapp.exe"}               # the lock screen
 GENERIC_HOSTS = {"wwahost.exe"}           # runs JavaScript UWP apps: the app id names the app
+# Games in a program named for something else, known by how their window's title starts:
+# Minecraft Java runs in Java's own javaw.exe, the Store's Roblox in Windows10Universal.exe.
+GAME_TITLES = {("javaw.exe", "Minecraft"), ("java.exe", "Minecraft"), ("windows10universal.exe", "Roblox")}
 MAX_TITLE = 1024
 
 ERROR_ACCESS_DENIED = 5
@@ -171,6 +174,9 @@ def get_active_window():
     except Exception as e:
         _warn_once("window title", e)
         title = ""
+    for exe, game in GAME_TITLES:
+        if app.lower() == exe and title.startswith(game):
+            app = game
     return app, title
 
 

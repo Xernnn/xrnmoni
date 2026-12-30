@@ -169,6 +169,22 @@ class HubStateFileTest(unittest.TestCase):
             self.assertEqual(json.load(f)["hub"], "ok")
         self.assertFalse(os.path.exists(path + ".tmp"))
 
+    def test_a_state_that_could_not_be_written_is_written_at_the_next_answer(self):
+        # Windows refuses to replace a file another program is reading: install.ps1 and status.bat
+        # read this one, and the next try came 5 minutes later.
+        import contextlib, io, json, os, shutil, tempfile, unittest.mock
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        spool = agent.Spool(os.path.join(d, "spool.sqlite"))
+        self.addCleanup(spool.close)
+        s = agent.Sender(config(), spool)
+        with contextlib.redirect_stdout(io.StringIO()), \
+                unittest.mock.patch.object(agent.os, "replace", side_effect=PermissionError("in use")):
+            s._set_hub("ok", 200)
+        s._set_hub("ok", 200)
+        with open(os.path.join(d, agent.HUB_STATE_FILE), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["hub"], "ok")
+
     def test_no_file_for_an_in_memory_spool(self):
         s = agent.Sender(config(), agent.Spool(":memory:"))
         self.assertIsNone(s.state_path)
@@ -278,6 +294,26 @@ class VersionTest(unittest.TestCase):
         self.assertRegex(agent.VERSION, r"^\d+\.\d+\.\d+$")
         manifest = json.load(open(os.path.join(os.path.dirname(AGENT), "extension", "manifest.json")))
         self.assertEqual(agent.VERSION, manifest["version"])
+
+
+class TagTest(unittest.TestCase):
+    """release.yml asks this before it builds anything."""
+
+    def check(self, tag):
+        script = os.path.join(os.path.dirname(AGENT), "scripts", "check-tag.py")
+        return subprocess.run([sys.executable, script, tag], capture_output=True, text=True)
+
+    def test_only_the_version_in_the_files_is_a_good_tag(self):
+        self.assertEqual(0, self.check("v" + agent.VERSION).returncode)
+        for tag in ("v99.0.0", agent.VERSION, "v" + agent.VERSION + ".1"):
+            r = self.check(tag)
+            self.assertEqual(1, r.returncode, tag)
+            self.assertIn(f"agent/agent.py says {agent.VERSION} and extension/manifest.json says {agent.VERSION}", r.stderr)
+
+    def test_the_release_checks_its_tag_before_it_tests_or_drafts(self):
+        with open(os.path.join(os.path.dirname(AGENT), ".github", "workflows", "release.yml"), encoding="utf-8") as f:
+            steps = f.read()
+        self.assertLess(steps.index('python scripts/check-tag.py "$GITHUB_REF_NAME"'), steps.index("- name: Tests"))
 
 
 FAKE_MAIN = textwrap.dedent("""
