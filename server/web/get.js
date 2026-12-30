@@ -2,9 +2,10 @@
 // app), each with its size and SHA-256, this device's own first. It opens for a signed-in viewer, or
 // with the setup code the dashboard shows for a new device (typed, or after the # of the address a
 // QR code opens), so the owner's password never has to be typed on a child's device. The code is
-// traded for the token that device will post with, which stays in this page's memory only, and on
-// screen with its own Copy, for the installer asking for it on the same machine. The token itself
-// opens the page too.
+// traded for a token that device will post with, which stays in this page's memory only, and on
+// screen with its own Copy, for the installer asking for it on the same machine. It is one device's:
+// the code gives another each time, until the first post from any of them. A token itself opens the
+// page too.
 import { appLink, kindFor, setupCode } from "./setup.js";
 
 const CLIENT = { "X-Xrn-Client": "xrnmoni" };
@@ -77,7 +78,7 @@ function show(files, token, device) {
     h("header", { class: "gethead" }, h("img", { class: "tile", src: "icon.svg", alt: "xrnmoni" }), h("h1", { text: device || "Get" })),
     mine ? h("section", { class: "card files" }, fileRow(mine, fill)) : null,
     copyRow("Hub", hub),
-    token ? copyRow("Token", token) : null,
+    token ? copyRow("Token · one device", token) : null,
     mine && rest ? h("details", { class: "others" }, h("summary", { text: "Other devices" }), rest) : rest,
     files.length ? null : h("section", { class: "card files" }, h("div", { class: "none", text: "No downloads" })),
   ]));
@@ -104,6 +105,7 @@ function askCode(message = "", given = "") {
 // A lockout says the minutes left that the hub gives, as the dashboard's sign-in does.
 function refusal(res, wrong) {
   if (res.status === 429) return `Too many tries · ${Math.max(1, Math.ceil((Number(res.headers.get("Retry-After")) || 900) / 60))} min`;
+  if (res.status === 410) return "Code already used";
   return res.status === 401 ? wrong : `Error ${res.status}`;
 }
 

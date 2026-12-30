@@ -14,8 +14,8 @@ main [README](../README.md)).
 ## 1. Before you start
 
 - **A setup code for this PC.** On your own device, on the dashboard: **Devices**, type a
-  name (`den-pc`), **Add**. It shows a code such as `ABCD-2345`, good for an hour. The PC
-  takes that name on the dashboard.
+  name (`den-pc`), **Add**. It shows a code such as `ABCD-2345`, good for an hour or until
+  this PC's first report. The PC takes that name on the dashboard.
 - **The hub's address and the device token.** On this PC open `<hub>/get`, type the code,
   **Show**: the page has **Hub** and **Token**, each with **Copy**, for the installer. Leave
   it open. (Or on the hub: `python3 server/xrnmoni.py token add den-pc --data <hub data

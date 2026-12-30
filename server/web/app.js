@@ -1143,7 +1143,7 @@ async function devicesView() {
   };
   const known = (device) => devices.find((x) => x.device === device);
   const setup = async (res) => {
-    const t = { ...(await res.json()), since: nowS() };
+    const t = await res.json();
     setups.get(t.device)?.remove();
     const card = h("div", { class: "made" }, setupCard(t, put));
     setups.set(t.device, card);
@@ -1228,14 +1228,16 @@ async function devicesView() {
 }
 
 // What a new device needs: the Get page's address and the code to type there, which gives that page
-// the token, or for a phone the two as a QR code. Shown this once; New code on its row makes another.
-// It says Connected once the device has posted with that token, and gives its row to [connected].
+// a token, or for a phone the two as a QR code. Shown this once; New code on its row makes another.
+// It says Connected once a device set up with the code has posted, which ends the code, and gives its
+// row to [connected].
 function setupCard(t, connected) {
   const code = `${t.code.slice(0, 4)}-${t.code.slice(4)}`;
   const address = new URL("get", document.baseURI).href;
   const link = `${address}#${code}`;
   const at = h("code", { class: "address", text: address });
   const typed = h("code", { class: "code", text: code });
+  const once = h("div", { class: "k", text: "One device" });
   const image = qrImage(link);
   const copy = h("button", {
     type: "button", text: "Copy link",
@@ -1250,20 +1252,23 @@ function setupCard(t, connected) {
   });
   const state = h("span", { class: "msg", text: `Waiting · ${Math.round(t.code_s / 60)} min` });
   const until = Date.now() + t.code_s * 1000;
+  const over = () => { for (const el of [at, typed, once, copy, image]) el?.remove(); }; // no use now; New code makes another
   const look = async () => {
     if (!state.isConnected || !signedIn) return;
     const found = await getJSON("api/tokens").then((doc) => doc.tokens.find((d) => d.device === t.device), () => null);
-    // Not by its posts alone: with a new code it goes on posting with the token it had.
-    if (found && found.id === t.id && found.last_seen >= t.since) {
+    // Not by its posts alone: with a new code it goes on posting with the token it had, and an
+    // installer only asking about its token posts too.
+    if (found && found.code === t.id && found.used) {
       state.textContent = "Connected";
       state.classList.add("ok");
+      over();
       await loadDevices().catch(() => null);
       connected(found);
       return;
     }
     const left = Math.ceil((until - Date.now()) / 60000);
     state.textContent = left > 0 ? `Waiting · ${left} min` : "Code expired";
-    if (left <= 0) for (const el of [at, typed, copy, image]) el?.remove(); // no use now; New code makes another
+    if (left <= 0) over();
     setTimeout(look, 5000);
   };
   setTimeout(look, 5000);
@@ -1272,6 +1277,7 @@ function setupCard(t, connected) {
       h("div", { class: "k", text: t.device }),
       at,
       typed,
+      once,
       h("div", { class: "actions" }, copy, state)),
     image,
   ];

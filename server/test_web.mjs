@@ -293,7 +293,7 @@ test("the Get page keeps the token on screen, with its own Copy, so it can be pa
   await settle();
   const cards = [...root.walk()].filter((el) => el.tag === "section" && el.className === "card hub");
   const shown = cards.map((card) => card.children.map((el) => el.textContent));
-  assert.deepEqual(shown, [["Hub", "https://hub.example/xrnmoni", "Copy"], ["Token", token, "Copy"]]);
+  assert.deepEqual(shown, [["Hub", "https://hub.example/xrnmoni", "Copy"], ["Token · one device", token, "Copy"]]);
   await cards[1].children[2].listeners.click();
   assert.deepEqual(copied, [token]);
 });
@@ -352,6 +352,24 @@ test("the code after the # opens the Get page with the device's name, and leaves
   assert.deepEqual(out.kinds, ["Android", "Windows"]); // this device's own first
   assert.deepEqual(out.folded, ["Windows"]);
   assert.deepEqual(out.buttons, ["Download", "Open in app", "Download"]);
+});
+
+test("a code whose device is set up already says so, not that it is wrong", () => {
+  // Typed on a second device: "wrong" would have it typed again and again, and it is right.
+  const script = `const FakeElement = ${FakeElement};
+    const root = new FakeElement("div");
+    const msg = new FakeElement("div");
+    globalThis.document = { getElementById: () => root, createElement: (tag) => new FakeElement(tag), querySelector: () => msg,
+      documentElement: { dataset: {} }, baseURI: "https://hub.example/xrnmoni/get" };
+    globalThis.localStorage = { getItem: () => null };
+    globalThis.location = { hash: "#ABCD-2345", pathname: "/xrnmoni/get", search: "" };
+    globalThis.history = { replaceState() {} };
+    const asked = [];
+    globalThis.fetch = async (url) => { asked.push(url); return { ok: false, status: 410, headers: { get: () => null } }; };
+    await import(${JSON.stringify(pathToFileURL(path.join(here, "web", "get.js")).href)});
+    await new Promise((r) => setTimeout(r, 20));
+    console.log(JSON.stringify([msg.textContent, asked]));`;
+  assert.deepEqual(JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8" })), ["Code already used", ["api/setup"]]);
 });
 
 // ---- the dashboard (web/app.js), in the same stand-in, in a node of its own ------------------------
@@ -604,24 +622,28 @@ test("a page that couldn't be read is read again once the hub answers", () => {
   assert.deepEqual(out, { failed: ["Server unreachable"], after: 0, rules: ["Targets", "Rules"] });
 });
 
-test("New code gives the device there another code, and Connected waits for the token it stands for", () => {
+test("New code gives the device there another code, and Connected waits for a post with a token it gave", () => {
   // The device goes on posting with the token it had, and "heard from since" alone said Connected at
-  // once, before the code was typed anywhere.
-  const out = onPage("#v=devices", DEVICES, `const card = () => byClass("made").map((el) => el.children[0].children); // name, address, code, its buttons
-    const said = () => [card().length, text(card()[0][0]), text(card()[0][2]), text(card()[0][3].children[1])];
+  // once, before the code was typed anywhere. An installer only asking about its token isn't the
+  // device either: the install may still fail, and the code is good for another try until then.
+  const out = onPage("#v=devices", DEVICES, `const card = () => byClass("made").map((el) => el.children[0].children); // name, address, code, its label, its buttons
+    const said = () => [...card().map((kids) => kids.map(text)), all().filter((el) => el.attrs.class === "qr").length];
     const posted = [];
     const real = fetch;
     globalThis.fetch = (url, opts = {}) => { if (opts.method === "POST") posted.push(JSON.parse(opts.body)); return real(url, opts); };
-    const heard = (id) => [200, { tokens: [{ id, device: "sam-phone", created: 1, last_seen: 1794000100 }] }];
+    const heard = (id, code, used) => [200, { tokens: [{ id, device: "sam-phone", created: 1, last_seen: 4e9, code, used }] }];
     say["POST api/tokens"] = [200, { id: "0000000b", device: "sam-phone", token: "xrnmoni_t", code: "ABCD2345", code_s: 3600 }];
     const again = button("New code");
     await again.listeners.click();
     const asked = [text(again), posted.length];
-    say["GET api/tokens"] = heard("00000001"); // the token it had
+    say["GET api/tokens"] = heard("00000001", "00000001", true); // the token it had
     await again.listeners.click();
     await settle(120);
     const waiting = said();
-    say["GET api/tokens"] = heard("0000000b");
+    say["GET api/tokens"] = heard("0000000b", "0000000b", false); // only asked about
+    await settle(120);
+    const checked = said();
+    say["GET api/tokens"] = heard("0000000c", "0000000b", true); // the one the code gave, posting
     await settle(120);
     const connected = said();
     const labels = byClass("btns").at(-1).children.map(text);
@@ -629,10 +651,11 @@ test("New code gives the device there another code, and Connected waits for the 
     all().find((el) => el.attrs["aria-label"] === "Device name").value = "sam-phone";
     const form = all().find((el) => el.tag === "form");
     await form.listeners.submit({ preventDefault() {} });
-    return { asked, posted, waiting, connected, labels, refused: text(form.children.at(-1)) };`);
+    return { asked, posted, waiting, checked, connected, labels, refused: text(form.children.at(-1)) };`);
+  const waiting = [["sam-phone", "https://hub.example/xrnmoni/get", "ABCD-2345", "One device", "Copy linkWaiting · 60 min"], 1];
   assert.deepEqual(out, {
     asked: ["New code?", 0], posted: [{ device: "sam-phone", again: true }, { device: "sam-phone" }],
-    waiting: [1, "sam-phone", "ABCD-2345", "Waiting · 60 min"], connected: [1, "sam-phone", "ABCD-2345", "Connected"],
+    waiting, checked: waiting, connected: [["sam-phone", "Connected"], 0],
     labels: ["New code", "Revoke", "Remove"], refused: "sam-phone is in use",
   });
 });
@@ -816,7 +839,7 @@ test("a code that ran out leaves its card, and the device can still connect", ()
     await settle(120);
     const expired = card();
     // It was typed in its last minute, and the installer ran after it.
-    say["GET api/tokens"] = [200, { tokens: [{ id: "0000000b", device: "sam-tablet", created: 1, last_seen: 1794003700 }] }];
+    say["GET api/tokens"] = [200, { tokens: [{ id: "0000000c", device: "sam-tablet", created: 1, last_seen: 1794003700, code: "0000000b", used: true }] }];
     await settle(120);
     return { first, expired, then: card() };`);
   assert.deepEqual(out, { first: [1, 1], expired: [0, 0, ["sam-tabletCode expired"]], then: [0, 0, ["sam-tabletConnected"]] });

@@ -56,8 +56,9 @@ files (`server/put-downloads.sh FILE...`).
 **For each device:**
 
 1. On your own device, sign in to the dashboard: **Devices**, type a name (`sam-laptop`),
-   **Add**. It shows a code such as `ABCD-2345` and a QR code, good for an hour, and
-   **Waiting** until the device's first post, then **Connected**.
+   **Add**. It shows a code such as `ABCD-2345` and a QR code, good for an hour and one device:
+   **Waiting** until the device's first post, which ends the code, then **Connected**. An
+   install that fails before that starts over with the same code.
 2. On the child's device, open `<hub>/get` and type the code, or scan the QR code with a
    phone's camera. The page has that device's download first, and the **Hub** address and the
    **Token**, each with **Copy**. Your password is never typed there.
@@ -225,9 +226,12 @@ file's other accounts aren't listed at all. `user remove` takes a monitor off Pe
 printed in that machine's agent config as `token`. The owner (the users file's first user)
 can also add a device on the dashboard's **Devices** page, which shows a code and a QR code
 good for an hour: opened on the new device, the hub's Get page gives it the download, the
-hub's address and its token. A name is one device: a name in use is refused, and **New code**
+hub's address and its token. Each time the code is typed it gives a token of its own. The first
+of them to post an event has the device: the others end, and the code answers **Code already
+used**. A name is one device: a name in use is refused, and **New code**
 beside it (or `token add NAME --again`) gives that device another token. Its old one works
-until the new one is first used. A hub restart ends the codes still waiting. **Revoke** ends
+until the new one first posts an event (an installer only asking about it doesn't count). A hub
+restart ends the codes still waiting. **Revoke** ends
 a device's token, and **Remove** also deletes everything it sent. A right token is taken before any lockout: its 32 random
 bytes can't be guessed, so wrong logins from the same address never stop it. A device token only posts events,
 always under its own device's name, and reads nothing; `token list` shows them and
@@ -693,10 +697,10 @@ cookie. Times are epoch seconds; each read takes `device=` for one device.
 | `GET /api/targets` | the daily targets per category; `ETag` is their version |
 | `PUT /api/targets` | the owner only: `{"targets": [{"category", "seconds", "weekend"}]}`, `seconds` for Monday to Friday and `weekend` for Saturday and Sunday (0 to 86400, or null for none those days; without `weekend`, `seconds` holds every day); `If-Match` as for the rules |
 | `GET /api/changes?seq=&wait=` | answers `{"seq"}` as soon as an agent posts, or after `wait` seconds (at most 30) |
-| `GET /api/tokens` | the owner only: one row per device: its token's `id`, `device`, `created` and the device's `last_seen` (never the token) |
-| `POST /api/tokens` | the owner only: `{"device"}` makes a token, answered `{"id", "device", "token", "code", "code_s"}` this once; `409` for a name in use, unless `"again": true`, which gives that device another, its old one ending when the new one is first used |
+| `GET /api/tokens` | the owner only: one row per device: its token's `id`, `device`, `created`, the device's `last_seen`, `code`: the `id` answered with the setup code it came from (its own without one), and `used`: whether it has posted an event (never the token) |
+| `POST /api/tokens` | the owner only: `{"device"}` makes a token, answered `{"id", "device", "token", "code", "code_s"}` this once; `409` for a name in use, unless `"again": true`, which gives that device another, its old one ending at the new one's first event |
 | `DELETE /api/tokens/<id>` | the owner only: revokes that device's token, and one still waiting to be used |
-| `POST /api/setup` | `Authorization: Code ABCD-2345`: a setup code's `{"device", "token"}`; `401` if wrong or expired, `429` after too many wrong ones |
+| `POST /api/setup` | `Authorization: Code ABCD-2345`: a setup code's `{"device", "token"}`, another token each time; `410` once one of them has posted an event (or after ten), `401` if wrong or expired, `429` after too many wrong ones |
 | `GET /api/viewers` | the owner only: who can sign in (`people`: each `name`, `owner`, when a monitor was `added`, and `watches`: whether they can open the dashboard; from a shared users file, only those who can), and whether the People page may change them (`manageable`: the hub keeps its own users file) |
 | `POST /api/viewers` | the owner only: `{"name", "password"}` adds a monitor, or gives one already there that password |
 | `DELETE /api/viewers/<name>` | the owner only: removes a monitor's sign-in (never the owner's) |

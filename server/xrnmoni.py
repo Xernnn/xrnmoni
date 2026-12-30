@@ -36,10 +36,13 @@ may not strip that prefix. Standard library only, plus `bcrypt` to read the user
     GET    /api/targets               the daily targets per category; ETag: "<version>"
     PUT    /api/targets               replaces them (the owner only), as the rules are
     GET    /api/changes?seq=&wait=    {"seq"}, as soon as it isn't [seq] or [wait] seconds pass
-    GET    /api/tokens                the device tokens (the owner only): id, device, made, last post
+    GET    /api/tokens                the device tokens (the owner only): id, device, made, last post,
+                                      the setup code's token and whether it has posted an event
     POST   /api/tokens                {"device"}: a new device token, answered once and never again; 409
                                       for a name in use, unless "again": true, which gives the device
-                                      there another, its old one ending at the new one's first post
+                                      there another, its old one ending at the new one's first event
+    POST   /api/setup                 Authorization: Code <setup code>: a token for the device being set
+                                      up; 410 once a device set up with that code has posted
     DELETE /api/tokens/<id>           revokes that device's, with one still waiting for its first post
     GET    /api/viewers               who can sign in (the owner only): the owner, then the monitors
     POST   /api/viewers               {"name", "password"}: adds a monitor who may watch, not manage
@@ -165,7 +168,8 @@ MAX_TOKENS = 50
 # A setup code: eight of these thirty, none of which reads as another (no 0 O, 1 I L, U).
 CODE_LETTERS = "23456789ABCDEFGHJKMNPQRSTVWXYZ"
 CODE = re.compile(f"[{CODE_LETTERS}]{{8}}")
-CODE_S = 3600  # how long one works: time to set the device up in
+CODE_S = 3600  # how long one works at most: time to set the device up in
+CODE_TOKENS = 10  # the tokens one code gives: enough to start over a few times, not to fill the list with
 DOWNLOAD_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,120}")
 LINK_KEY = re.compile(r"([0-9]{1,12})\.([0-9a-f]{32})")  # until when, and the hub's word for it
 DOWNLOAD_TYPES = {
@@ -1197,6 +1201,10 @@ class InUse(ValueError):
     """A device of this name is here already."""
 
 
+class CodeUsed(ValueError):
+    """The device this setup code was made for is set up."""
+
+
 class Tokens:
     """What an agent posts with in place of a password, shaped `xrnmoni_<id>_<secret>`, one per device, made
     and revoked with `xrnmoni.py token`. Only a SHA-256 of the secret is kept, in tokens.json, so a
@@ -1204,7 +1212,9 @@ class Tokens:
     fast hash is enough. A token posts events under its own device's name and reads nothing.
 
     A device has one, and while it is being given another, that one too, after it in the list: the
-    old goes on working until the new one's first post is taken (used()).
+    old goes on working until the new one's first post is taken (used()). Each time a setup code is
+    typed it gives a token of its own (trade()), listed after the one the code was made with, whose id
+    it names in "code"; the first of them to post ends the others and has the device.
 
     The first server had one shared token in XRNMONI_TOKEN; it still posts, under the name the
     agent sends."""
@@ -1267,13 +1277,17 @@ class Tokens:
     def _add(self, device, again, heard):
         found = self.read()
         if again:
-            waiting = [t.get("id") for t in found if t.get("device") == device][1:]
-            found = [t for t in found if t.get("id") not in waiting]
+            here = next((self.code_of(t) for t in found if t.get("device") == device), None)
+            found = [t for t in found if t.get("device") != device or self.code_of(t) == here]
         else:
             # Two devices added under one name were one on the dashboard, their time drawn over each other.
             used = next((n for n in [*(t.get("device") for t in found), *heard] if str(n).lower() == device.lower()), None)
             if used is not None:
                 raise InUse(f"{used} is in use")
+        return self.insert(found, len(found), device)
+
+    def insert(self, found, at, device, **more):
+        """Writes [found] with a new token for [device] in place [at]; that token."""
         if len(found) >= MAX_TOKENS:
             raise ValueError(f"there are {MAX_TOKENS} tokens already; revoke one first")
         taken = {t.get("id") for t in found}
@@ -1282,27 +1296,46 @@ class Tokens:
             token_id = secrets.token_hex(4)
         secret = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip("=")
         entry = {"id": token_id, "device": device, "sha256": hashlib.sha256(secret.encode()).hexdigest(),
-                 "created": int(time.time())}
-        write_private(self.path, json.dumps({"tokens": [*found, entry]}, ensure_ascii=False, indent=1))
+                 "created": int(time.time()), **more}
+        self.write([*found[:at], entry, *found[at:]])
         return f"xrnmoni_{token_id}_{secret}"
 
+    def write(self, found):
+        write_private(self.path, json.dumps({"tokens": found}, ensure_ascii=False, indent=1))
+
     @staticmethod
-    def older(found, token_id):
-        """The ids of the tokens token [token_id] came to replace."""
-        at = next((i for i, t in enumerate(found) if t.get("id") == token_id), 0)
-        return {t.get("id") for t in found[:at] if t.get("device") == found[at].get("device")}
+    def code_of(t):
+        """The id of the token the setup code token [t] belongs to was made with: its own, or the one
+        it was given beside."""
+        return t.get("code") or t.get("id")
+
+    def trade(self, token_id):
+        """(device, a new token for it) for the setup code made with token [token_id], or None once that
+        is revoked. CodeUsed once one of the code's tokens has posted, or CODE_TOKENS were given."""
+        with self.writing:
+            found = self.read()
+            given = [i for i, t in enumerate(found) if self.code_of(t) == token_id]
+            if not given:
+                return None
+            if len(given) > CODE_TOKENS or any(found[i].get("used") for i in given):
+                raise CodeUsed("code already used")
+            device = found[given[0]].get("device")
+            return device, self.insert(found, given[-1] + 1, device, code=token_id)
 
     def used(self, header):
-        """A post sent with this token was taken, so its device's older ones end."""
+        """A post with events in it was taken from this token: it is its device's from now on. The
+        device's older ones end, and so do the others its setup code gave, and the code."""
         m = TOKEN.fullmatch(header[7:].strip())
-        if not m or not self.older(self.read(), m[1]):
+        if not m or not any(t.get("id") == m[1] and not t.get("used") for t in self.read()):
             return
         with self.writing:
             found = self.read()
-            older = self.older(found, m[1])
-            if older:
-                kept = [t for t in found if t.get("id") not in older]
-                write_private(self.path, json.dumps({"tokens": kept}, ensure_ascii=False, indent=1))
+            at = next((i for i, t in enumerate(found) if t.get("id") == m[1]), None)
+            if at is None:
+                return
+            one = {**found[at], "used": int(time.time())}
+            after = [t for t in found[at + 1:] if t.get("device") != one.get("device") or self.code_of(t) != self.code_of(one)]
+            self.write([*(t for t in found[:at] if t.get("device") != one.get("device")), one, *after])
 
     def revoke(self, token_id):
         """Revokes token [token_id] and its device's others; whether it was there."""
@@ -1315,16 +1348,16 @@ class Tokens:
             found = self.read()
             kept = [t for t in found if t.get("device") != device]
             if len(kept) != len(found):
-                write_private(self.path, json.dumps({"tokens": kept}, ensure_ascii=False, indent=1))
+                self.write(kept)
             return len(found) - len(kept)
 
     def _revoke(self, token_id):
         found = self.read()
-        one = next((t for t in found if t.get("id") == token_id), None)
+        # By the id it was made with too, which is all its maker knows once the code has given another.
+        one = next((t for t in found if token_id in (t.get("id"), t.get("code"))), None)
         if not one:
             return False
-        kept = [t for t in found if t.get("device") != one.get("device")]
-        write_private(self.path, json.dumps({"tokens": kept}, ensure_ascii=False, indent=1))
+        self.write([t for t in found if t.get("device") != one.get("device")])
         return True
 
 
@@ -1384,29 +1417,30 @@ class Monitors:
 class SetupCodes:
     """A short code to type on the device being set up, in place of its token's 60 characters: the
     dashboard is open on the owner's device, and there is no way to paste from there to the child's.
-    The Get page trades it for the token (POST /api/setup). It works for CODE_S, as often as it is
-    typed, and is kept with its token in this process's memory only, so a restart ends it and no file
-    ever holds a token. Wrong ones count towards a lockout of their own (Login.bucket)."""
+    The Get page trades it for a token (POST /api/setup, Tokens.trade). It works for CODE_S, as often
+    as it is typed (an install that fails starts over), until a device set up with it posts. It is
+    kept in this process's memory only, so a restart ends it. Wrong ones count towards a lockout of
+    their own (Login.bucket)."""
 
     def __init__(self):
         self.lock = threading.Lock()
-        self.kept = {}  # code -> (token, when it runs out)
+        self.kept = {}  # code -> (the id of the token it was made with, when it runs out)
 
-    def make(self, token, now=None):
+    def make(self, token_id, now=None):
         now = time.time() if now is None else now
         with self.lock:
             self.kept = {c: k for c, k in self.kept.items() if k[1] > now}
             code = "".join(secrets.choice(CODE_LETTERS) for _ in range(8))
-            self.kept[code] = (token, now + CODE_S)
+            self.kept[code] = (token_id, now + CODE_S)
         return code
 
-    def token(self, given, now=None):
-        """The token a code stands for, or None. Typed in small letters, with a dash or spaces, it is
-        the same code."""
+    def token_id(self, given, now=None):
+        """The id of the token a code was made with, or None. Typed in small letters, with a dash or
+        spaces, it is the same code."""
         code = re.sub(r"[\s-]", "", given).upper()
         with self.lock:
-            token, until = self.kept.get(code, (None, 0)) if CODE.fullmatch(code) else (None, 0)
-        return token if until > (time.time() if now is None else now) else None
+            token_id, until = self.kept.get(code, (None, 0)) if CODE.fullmatch(code) else (None, 0)
+        return token_id if until > (time.time() if now is None else now) else None
 
 
 class Downloads:
@@ -2470,7 +2504,7 @@ class Handler(BaseHTTPRequestHandler):
             self.app.quota.give_back(*sent)
             log(f"database: {e}")
             return self.send(503, "the database can't be written")
-        if bound:
+        if bound and events:  # an installer's empty post only asks, and the install may still fail
             try:
                 self.app.tokens.used(self.headers.get("Authorization"))
             except OSError as e:
@@ -2528,11 +2562,12 @@ class Handler(BaseHTTPRequestHandler):
             log(f"tokens: {e}")
             return self.send(503, "the tokens can't be written")
         return self.send_json({"id": token[8:16], "device": device.strip(), "token": token,
-                               "code": self.app.codes.make(token), "code_s": CODE_S})
+                               "code": self.app.codes.make(token[8:16]), "code_s": CODE_S})
 
     def post_setup(self):
-        """Trades a setup code (`Authorization: Code ABCD-2345`) for its device's token, on the device
-        being set up. A code whose token was revoked meanwhile opens nothing."""
+        """Trades a setup code (`Authorization: Code ABCD-2345`) for a token of its device's, on the
+        device being set up: another each time, until the first post from one of them, which ends the
+        code. A code whose token was revoked meanwhile opens nothing."""
         login = self.app.login
         addr = client_address(self)
         header = self.headers.get("Authorization") or ""
@@ -2541,18 +2576,23 @@ class Handler(BaseHTTPRequestHandler):
         if not login.reserve_guess(addr, header):
             return self.send(429, "too many wrong codes; try again later",
                              headers={"Retry-After": str(login.retry_after(addr, header))})
-        ok, device, token = False, None, None
+        ok, given = False, None
         try:
-            token = self.app.codes.token(header[5:])
-            if token:
-                ok = None  # while tokens.json can't be read, a right code is no wrong one
-                ok, device = self.app.tokens.device_for("Bearer " + token)
+            token_id = self.app.codes.token_id(header[5:])
+            if token_id:
+                ok = None  # used, or while tokens.json can't be read or written, a right code is no wrong one
+                given = self.app.tokens.trade(token_id)
+                ok = given is not None
+        except CodeUsed as e:
+            return self.send(410, str(e))
+        except ValueError as e:
+            return self.send(409, str(e))
         finally:
             login.settle_guess(addr, header, ok)
-        if not ok:
+        if not given:
             login.hold_wrong_login()
             return self.send(401, "wrong or expired code")
-        return self.send_json({"device": device, "token": token})
+        return self.send_json({"device": given[0], "token": given[1]})
 
     def get_viewers(self):
         """The people who can sign in: the owner, then the monitors the owner added. For the owner only.
@@ -2845,7 +2885,8 @@ class Handler(BaseHTTPRequestHandler):
         rows = {}
         for t in self.app.tokens.read():  # one a device: the one it posts with
             rows.setdefault(t.get("device"), {"id": t.get("id"), "device": t.get("device"), "created": t.get("created"),
-                                              "last_seen": heard.get(t.get("device"))})
+                                              "last_seen": heard.get(t.get("device")),
+                                              "code": self.app.tokens.code_of(t), "used": bool(t.get("used"))})
         return self.send_json({"tokens": list(rows.values())})
 
     def get_downloads(self):

@@ -1201,7 +1201,7 @@ class DeviceTokenTest(HubTest):
         listed = self.get("/api/tokens")["tokens"]
         mine = [t for t in listed if t["id"] == made["id"]]
         self.assertEqual(1, len(mine))
-        self.assertEqual({"id", "device", "created", "last_seen"}, set(mine[0]))
+        self.assertEqual({"id", "device", "created", "last_seen", "code", "used"}, set(mine[0]))
         self.assertIsNotNone(mine[0]["last_seen"])
         self.assertNotIn(made["token"][17:], json.dumps(listed))
 
@@ -1378,15 +1378,18 @@ class NewCodeTest(HubTest):
         self.assertEqual((200, "laptop"), (status, made["device"]))
         self.assertEqual(200, self.post([ev("app", T0, T0 + 60, app="code")])[0])
         self.assertEqual(self.token[8:16], self.row("laptop")["id"])
-        # Typing the code and opening the Get page is not the device working yet.
-        self.assertEqual(200, self.call("POST", "/api/setup", auth="Code " + made["code"])[0])
-        self.assertEqual(200, self.call("GET", "/api/downloads", auth="Bearer " + made["token"])[0])
-        self.assertEqual(200, self.post([])[0])
-        # The empty post an installer checks a token with is.
-        self.assertEqual(200, self.post([], token=made["token"])[0])
-        self.assertEqual(401, self.post([ev("app", T0 + 60, T0 + 120, app="code")])[0])
-        self.assertEqual(made["id"], self.row("laptop")["id"])
-        self.assertEqual([made["id"]], self.tokens_of("laptop"))
+        # Typing the code and opening the Get page is not the device working yet, nor is the empty
+        # post an installer checks a token with: it used to end the old one, and an install that
+        # failed after it left the copy that was there refused.
+        new = json.loads(self.call("POST", "/api/setup", auth="Code " + made["code"])[1])["token"]
+        self.assertEqual(200, self.call("GET", "/api/downloads", auth="Bearer " + new)[0])
+        self.assertEqual(200, self.post([], token=new)[0])
+        self.assertEqual(200, self.post([ev("app", T0 + 60, T0 + 120, app="code")])[0])
+        self.assertEqual(self.token[8:16], self.row("laptop")["id"])
+        self.assertEqual(200, self.post([ev("boot", T0 + 120)], token=new)[0])
+        self.assertEqual(401, self.post([ev("app", T0 + 120, T0 + 180, app="code")])[0])
+        self.assertEqual(new[8:16], self.row("laptop")["id"])
+        self.assertEqual([new[8:16]], self.tokens_of("laptop"))
         self.assertEqual(200, self.post([], token=self.pc_token)[0])  # another device's stays
 
     def test_a_code_not_used_goes_when_another_is_made(self):
@@ -1394,7 +1397,7 @@ class NewCodeTest(HubTest):
         self.assertEqual([self.token[8:16], second["id"]], self.tokens_of("laptop"))
         self.assertEqual(401, self.call("POST", "/api/setup", auth="Code " + first["code"])[0])
         self.assertEqual(200, self.post([])[0])
-        self.assertEqual(200, self.post([], token=second["token"])[0])
+        self.assertEqual(200, self.post([ev("boot", T0)], token=second["token"])[0])
         self.assertEqual([second["id"]], self.tokens_of("laptop"))
 
     def test_revoke_ends_the_one_waiting_too(self):
@@ -1409,7 +1412,7 @@ class NewCodeTest(HubTest):
         def again():
             made.append(self.make("laptop", again=True)[1])
         def post(token):
-            answers.append(self.post([], token=token)[0])
+            answers.append(self.post([ev("boot", T0)], token=token)[0])
         for t in [threading.Thread(target=again) for _ in range(6)] + [threading.Thread(target=post, args=(self.token,)) for _ in range(6)]:
             t.start()
             self.addCleanup(t.join)
@@ -1431,9 +1434,9 @@ class NewCodeTest(HubTest):
     def test_a_full_disk_leaves_both_until_the_next_post(self):
         made = self.make("laptop", again=True)[1]
         with unittest.mock.patch.object(srv, "write_private", side_effect=OSError(28, "No space left on device")):
-            self.assertEqual(200, self.post([], token=made["token"])[0])
+            self.assertEqual(200, self.post([ev("boot", T0)], token=made["token"])[0])
         self.assertEqual(2, len(self.tokens_of("laptop")))
-        self.assertEqual(200, self.post([], token=made["token"])[0])
+        self.assertEqual(200, self.post([ev("boot", T0 + 60)], token=made["token"])[0])
         self.assertEqual([made["id"]], self.tokens_of("laptop"))
 
 
@@ -1467,18 +1470,24 @@ class RemoveDeviceTest(HubTest):
 
 
 class SetupCodeTest(HubTest):
-    """A short code typed on the device being set up, traded there for its token."""
+    """A short code typed on the device being set up, traded there for a token, until that device posts."""
 
-    def make(self, device="kid-phone"):
-        status, raw, _ = self.call("POST", "/api/tokens", {"device": device}, auth=("alex", RIGHT))
+    def make(self, device="kid-phone", again=False):
+        status, raw, _ = self.call("POST", "/api/tokens", {"device": device, "again": again}, auth=("alex", RIGHT))
         self.assertEqual(200, status, raw)
         return json.loads(raw)
+
+    def tokens_of(self, device="kid-phone"):
+        return [t["id"] for t in self.app.tokens.read() if t["device"] == device]
+
+    def row(self, device="kid-phone"):
+        return next(t for t in self.get("/api/tokens")["tokens"] if t["device"] == device)
 
     def trade(self, code):
         status, raw, headers = self.call("POST", "/api/setup", auth="Code " + code)
         return status, (json.loads(raw) if status == 200 else raw), headers
 
-    def test_a_new_device_gets_a_code_that_is_traded_for_its_token(self):
+    def test_a_new_device_gets_a_code_that_is_traded_for_a_token(self):
         made = self.make()
         self.assertRegex(made["code"], srv.CODE)
         self.assertEqual(srv.CODE_S, made["code_s"])
@@ -1486,14 +1495,108 @@ class SetupCodeTest(HubTest):
         dashed = made["code"][:4] + "-" + made["code"][4:]
         for typed in (made["code"], dashed, dashed.lower(), " " + dashed.replace("-", " ") + " "):
             status, got, _ = self.trade(typed)
-            self.assertEqual((200, {"device": "kid-phone", "token": made["token"]}), (status, got))
+            self.assertEqual((200, "kid-phone"), (status, got["device"]))
+            status, said = self.post([], token=got["token"], device="x")
+            self.assertEqual((200, "kid-phone"), (status, said["device"]))
         self.assertEqual(200, self.post([ev("app", T0, T0 + 60, app="YouTube")], token=got["token"])[0])
+
+    def test_a_code_works_for_a_second_try_until_the_device_posts(self):
+        made = self.make()
+        first = self.trade(made["code"])[1]["token"]
+        # The installer asks whether the hub takes the token, then finds no Python, or the antivirus
+        # takes the agent: the owner is away, and the code on the paper must open the page again.
+        self.assertEqual(200, self.post([], token=first)[0])
+        self.assertFalse(self.row()["used"])
+        second = self.trade(made["code"])[1]["token"]
+        self.assertEqual(200, self.post([], token=second)[0])
+        self.assertEqual(200, self.post([ev("boot", T0)], token=second)[0])
+        row = self.row()
+        self.assertEqual((second[8:16], made["id"], True), (row["id"], row["code"], row["used"]))
+        # Set up: the code is over, well within its hour, and says so rather than "wrong".
+        self.assertEqual((410, b"code already used"), self.trade(made["code"])[:2])
+        self.assertEqual([second[8:16]], self.tokens_of())
+        self.assertEqual(200, self.post([ev("app", T0, T0 + 60, app="YouTube")], token=second)[0])
+
+    def test_of_two_devices_given_one_code_the_first_to_post_has_the_name(self):
+        made = self.make()
+        pc, tablet = (self.trade(made["code"])[1]["token"] for _ in range(2))
+        self.assertNotEqual(pc, tablet)
+        self.assertEqual([200, 200], [self.post([], token=t)[0] for t in (pc, tablet)])
+        self.assertEqual(200, self.post([ev("app", T0, T0 + 60, app="code")], token=pc)[0])
+        # The other's token was for the same code: it neither posts as the first nor ends it.
+        for events in ([], [ev("app", T0, T0 + 600, app="game")]):
+            self.assertEqual(401, self.post(events, token=tablet)[0])
+        self.assertEqual(401, self.post([ev("boot", T0)], token=made["token"])[0])
+        self.assertEqual(410, self.trade(made["code"])[0])
+        self.assertEqual(200, self.post([ev("app", T0 + 60, T0 + 120, app="code")], token=pc)[0])
+        self.assertEqual([("app", 2)], self.rows("SELECT type, COUNT(*) FROM events WHERE device='kid-phone' GROUP BY type"))
+
+    def test_a_used_code_is_no_wrong_one(self):
+        made = self.make()
+        self.assertEqual(200, self.post([ev("boot", T0)], token=self.trade(made["code"])[1]["token"])[0])
+        for _ in range(srv.FAIL_LIMIT + 1):
+            self.assertEqual(410, self.trade(made["code"])[0])
+        self.assertEqual(200, self.trade(self.make("kid-pc")["code"])[0])
+
+    def test_a_new_code_leaves_the_token_a_device_was_just_given(self):
+        # Set up but not heard from yet, and the owner, seeing Waiting, made another code: the
+        # device's token holds until the new one is used, as an older device's does.
+        first = self.trade(self.make()["code"])[1]["token"]
+        again = self.make(again=True)
+        self.assertEqual(200, self.post([ev("boot", T0)], token=first)[0])
+        self.assertEqual(200, self.post([ev("boot", T0 + 60)], token=self.trade(again["code"])[1]["token"])[0])
+        self.assertEqual(401, self.post([], token=first)[0])
+        self.assertEqual(1, len(self.tokens_of()))
+
+    def test_revoke_by_the_id_it_was_made_with_ends_the_one_its_code_gave(self):
+        made = self.make()
+        got = self.trade(made["code"])[1]["token"]
+        self.assertEqual(200, self.post([ev("boot", T0)], token=got)[0])
+        self.assertEqual(200, self.call("DELETE", "/api/tokens/" + made["id"])[0])
+        self.assertEqual(401, self.post([], token=got)[0])
+        with unittest.mock.patch.object(srv, "FAIL_DELAY_S", 0):
+            self.assertEqual(401, self.trade(made["code"])[0])
+
+    def test_a_code_typed_over_and_over_doesnt_fill_the_list(self):
+        made = self.make()
+        got = [self.trade(made["code"]) for _ in range(srv.CODE_TOKENS + 2)]
+        self.assertEqual([200] * srv.CODE_TOKENS + [410] * 2, [status for status, _, _ in got])
+        self.assertEqual(200, self.post([ev("boot", T0)], token=got[0][1]["token"])[0])  # the first still holds
+        self.assertEqual(1, len(self.tokens_of()))
+
+    def test_codes_typed_and_posts_at_once_leave_one_token(self):
+        made = self.make()
+        tokens = [self.trade(made["code"])[1]["token"] for _ in range(4)]
+        answers = []
+        threads = [threading.Thread(target=lambda t=t: answers.append(self.post([ev("boot", T0)], token=t)[0])) for t in tokens]
+        threads += [threading.Thread(target=lambda: self.trade(made["code"])) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        left = self.tokens_of()
+        self.assertEqual(1, len(left), left)
+        self.assertIn(left[0], [t[8:16] for t in tokens])
+        self.assertIn(200, answers)
+        self.assertEqual(410, self.trade(made["code"])[0])
+
+    def test_tokens_kept_by_an_older_hub_go_on(self):
+        # tokens.json as 1.2.3 and older wrote it: a device's token, and one waiting beside another's.
+        old = [{k: t[k] for k in ("id", "device", "sha256", "created")} for t in self.app.tokens.read()]
+        waiting = self.app.tokens.add("laptop", again=True)
+        old.append({k: v for k, v in self.app.tokens.read()[-1].items() if k in ("id", "device", "sha256", "created")})
+        srv.write_private(self.app.tokens.path, json.dumps({"tokens": old}))
+        self.assertEqual([200, 200, 200], [self.post([ev("boot", T0)], token=t)[0] for t in (self.token, self.pc_token, waiting)])
+        self.assertEqual(401, self.post([ev("boot", T0 + 60)])[0])
+        self.assertEqual([200, 200], [self.post([ev("boot", T0 + 60)], token=t)[0] for t in (self.pc_token, waiting)])
+        with unittest.mock.patch.object(srv, "write_private", side_effect=AssertionError("written again")):
+            self.assertEqual(200, self.post([ev("boot", T0 + 120)], token=waiting)[0])
 
     def test_a_code_runs_out_and_dies_with_its_token(self):
         made = self.make()
         now = time.time()
-        self.assertEqual(made["token"], self.app.codes.token(made["code"], now + srv.CODE_S - 5))
-        self.assertIsNone(self.app.codes.token(made["code"], now + srv.CODE_S + 5))
+        self.assertEqual(made["id"], self.app.codes.token_id(made["code"], now + srv.CODE_S - 5))
+        self.assertIsNone(self.app.codes.token_id(made["code"], now + srv.CODE_S + 5))
         self.assertEqual(200, self.call("DELETE", "/api/tokens/" + made["id"], auth=("alex", RIGHT))[0])
         with unittest.mock.patch.object(srv, "FAIL_DELAY_S", 0):
             self.assertEqual(401, self.trade(made["code"])[0])
@@ -1512,12 +1615,14 @@ class SetupCodeTest(HubTest):
 
     def test_no_file_keeps_a_code_or_its_token(self):
         made = self.make()
+        got = self.trade(made["code"])[1]["token"]
         for folder, _, names in os.walk(self.data):
             for name in names:
                 with open(os.path.join(folder, name), "rb") as f:
                     held = f.read()
                 self.assertNotIn(made["code"].encode(), held, name)
-                self.assertNotIn(made["token"][17:].encode(), held, name)
+                for token in (made["token"], got):
+                    self.assertNotIn(token[17:].encode(), held, name)
 
     def test_nothing_but_a_code_is_traded(self):
         self.assertEqual(401, self.call("POST", "/api/setup")[0])
