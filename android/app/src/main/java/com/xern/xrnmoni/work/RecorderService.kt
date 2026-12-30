@@ -12,6 +12,7 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import com.xern.xrnmoni.MainActivity
 import com.xern.xrnmoni.MoniApp
@@ -32,9 +33,10 @@ import kotlinx.coroutines.launch
  * Keeps xrnmoni running in the open: a foreground service with a notification that stays while it
  * runs and says whether the phone is recorded ([com.xern.xrnmoni.data.Status.trouble]). It reads and
  * sends every minute while the phone is awake, when the screen comes on and when the phone is
- * unlocked (each a `wake` point first, sent at once), and twice just after the screen goes off
- * ([Tracker.SCREEN_OFF_ROUNDS_MS], with the CPU held awake for that minute), so the hub hears that
- * the phone sleeps before it dozes, and that it woke before anything could stop the recording.
+ * unlocked (each a `wake` point first, sent at once), and once just after the screen goes off
+ * ([Tracker.afterScreenOff], with the CPU held awake for those seconds; for a minute only where the
+ * sleep couldn't be sent), so the hub hears that the phone sleeps before it dozes, and that it woke before
+ * anything could stop the recording.
  * Its type is specialUse: dataSync would be stopped after 6 hours a day on Android 15.
  */
 class RecorderService : Service() {
@@ -63,19 +65,19 @@ class RecorderService : Service() {
     }
 
     private fun afterScreenOff() {
-        val rounds = Tracker.SCREEN_OFF_ROUNDS_MS
         val lock = getSystemService(PowerManager::class.java)?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "xrnmoni:screen-off")
         lock?.setReferenceCounted(false)
-        lock?.acquire(rounds.last() + 30_000)
+        lock?.acquire(Tracker.SCREEN_OFF_ROUNDS_MS.last() + 30_000)
         screenOff?.cancel()
         screenOff = scope.launch {
+            val off = SystemClock.elapsedRealtime()
+            fun left(at: Long) = off + at - SystemClock.elapsedRealtime()
             try {
-                var waited = 0L
-                for (at in rounds) {
-                    delay(at - waited)
-                    waited = at
-                    runCatching { app.recorder.tick() }
-                }
+                Tracker.afterScreenOff(
+                    wait = { at -> delay(left(at)) },
+                    round = { runCatching { app.recorder.tick() } },
+                    again = { at -> app.recorder.sleepUnsent(System.currentTimeMillis() + left(at)) },
+                )
             } finally {
                 if (lock?.isHeld == true) lock.release()
             }

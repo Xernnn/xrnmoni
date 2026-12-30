@@ -28,6 +28,7 @@ import org.junit.Test
  */
 class RandomDaysTest {
     private val zone = ZoneId.of("Pacific/Auckland")
+    private var putDown = 0 // rounds just after the screen went off that were looked at
     private val from = LocalDateTime.of(2026, 11, 20, 6, 0).atZone(zone).toInstant().toEpochMilli()
 
     @Test fun whatWasOnTheScreenIsWhatIsRecorded() {
@@ -50,6 +51,7 @@ class RandomDaysTest {
         }
         // Every kind of thing happened often enough for the days to mean something.
         assertEquals(Day.KINDS.toSet(), kinds.filterValues { it >= DAYS / 4 }.keys)
+        assertTrue("$putDown", putDown > DAYS * 5)
     }
 
     /** The day read as the Collector reads it, each round up to its time less the read lag. */
@@ -73,6 +75,12 @@ class RandomDaysTest {
                 var j = i
                 while (j < history.size && history[j].time < end) j++
                 s = tracker.run(s, history.subList(i, j), s.cursor, end).also { out += it.events }.state
+                val off = boot.putDown[now] ?: continue
+                if (history.any { it.time in off until end && it.type == SCREEN_INTERACTIVE }) continue
+                // The hub's pick of the phone's newest word, which its silence is held against.
+                val newest = out.takeLast(50).maxWith(compareBy({ it.end }, { it.end <= it.start }))
+                assertEquals("the word at +${(now - from) / 1000.0}, the screen off since +${(off - from) / 1000.0}", "sleep", newest.type)
+                putDown++
             }
         }
         return out to out.count { it.type == "boot" }
@@ -105,8 +113,11 @@ class RandomDaysTest {
     /** One record, the [boot] that wrote it, and whether it was saved before the power went. */
     private class Record(val usage: Usage, val boot: Int, val kept: Boolean = true)
 
-    /** One boot of the phone, and when xrnmoni read the history in it; never, where it wasn't started. */
-    private class Boot(val at: Long, startup: Long, val rounds: List<Long>) {
+    /**
+     * One boot of the phone, and when xrnmoni read the history in it; never, where it wasn't started.
+     * [putDown]: which of those rounds are the first after a screen-off, and when that was.
+     */
+    private class Boot(val at: Long, startup: Long, val rounds: List<Long>, val putDown: Map<Long, Long>) {
         /** A round of its own read its startup. */
         val known = rounds.any { it - LAG_MS > startup }
     }
@@ -390,9 +401,15 @@ class RandomDaysTest {
                 rounds += at
                 at += if (r.nextInt(60) == 0) r.nextLong(3 * 3_600_000L) else some(500, 240_000)
             }
+            val first = rounds.firstOrNull() ?: end
+            val putDown = records.filter { it.boot == boots.size && it.usage.type == SCREEN_NON_INTERACTIVE }
+                .associate { it.usage.time + some(0, 300) + Tracker.SCREEN_OFF_ROUNDS_MS.first() to it.usage.time }
+                .filterKeys { it in first until end }
+            rounds += putDown.keys
+            rounds.sort()
             // The last round of the day, once everything is over.
             if (end >= from + 24 * 3_600_000L) rounds += end
-            boots += Boot(bootAt, startup, rounds)
+            boots += Boot(bootAt, startup, rounds, putDown)
             // The lock screen of a boot xrnmoni didn't run in may be put down as the phone off.
             if (!boots.last().known) forget(bootAt, unlockedAt)
             return rounds

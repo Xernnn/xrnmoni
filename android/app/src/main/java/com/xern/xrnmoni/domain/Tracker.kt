@@ -88,6 +88,8 @@ data class Step(val state: TrackState, val events: List<Event>)
  * its start, and each piece's id comes from the install, the interval and the piece's start: the
  * same history read again, or read in two runs instead of one, gives the same events. An interval
  * still open at the end of a run sends its whole pieces; the last, partial one waits for the next.
+ * A sleep's first [WORD_MS] is a piece of its own, so the first run after the screen goes off has it
+ * to send: the hub's newest word from a phone put down is then a sleep.
  *
  * [install]: this install's own random id, so two phones never make the same event id (the hub's
  * ids are unique across devices).
@@ -324,7 +326,7 @@ class Tracker(
 
     private fun close(s: TrackState, t: Long, out: MutableList<Event>): TrackState {
         val open = s.open ?: return s
-        for ((a, b) in pieces(open.start, maxOf(t, open.sent))) {
+        for ((a, b) in pieces(open, maxOf(t, open.sent))) {
             if (a >= open.sent) out += piece(open, a, b, s.offset)
         }
         return s.copy(open = null)
@@ -334,15 +336,22 @@ class Tracker(
     private fun flushWhole(s: TrackState, end: Long, out: MutableList<Event>): TrackState {
         val open = s.open ?: return s
         var sent = open.sent
-        for ((a, b) in pieces(open.start, end)) {
-            val whole = b - a == CHUNK_MS || b == nextMidnight(a)
-            if (!whole) break
+        for ((a, b) in pieces(open, end + 1)) { // a piece that [end] would cut short reaches past it here
+            if (b > end) break
             if (a >= open.sent) {
                 out += piece(open, a, b, s.offset)
                 sent = b
             }
         }
         return s.copy(open = open.copy(sent = sent))
+    }
+
+    /** [open] up to [stop] in pieces, a sleep's first [WORD_MS] apart from the rest of its first. */
+    private fun pieces(open: Open, stop: Long): List<Pair<Long, Long>> {
+        val all = pieces(open.start, stop)
+        val (a, b) = all.firstOrNull() ?: return all
+        if (open.type != "sleep" || b - a <= WORD_MS) return all
+        return listOf(a to a + WORD_MS, a + WORD_MS to b) + all.drop(1)
     }
 
     /** [start, stop) cut into pieces of at most [CHUNK_MS] and at every local midnight (agent.py's pieces). */
@@ -384,12 +393,31 @@ class Tracker(
         const val ACTS = 8
 
         /**
+         * How long the first piece of a sleep is: over, with the read lag, by the first of
+         * [SCREEN_OFF_ROUNDS_MS], so that round can send it.
+         */
+        const val WORD_MS = 1_000L
+
+        /**
          * When to run after the screen goes off (ms after it): the first reads the screen going off,
-         * ends what was in front and opens the sleep; the second, past the sleep's first whole minute
-         * and the read lag, sends that minute. So within about a minute the hub's newest event from
-         * a phone put down is a sleep, and its silence overnight isn't taken for xrnmoni stopping.
+         * ends what was in front and sends that and the sleep's first second. So within seconds the
+         * hub's newest event from a phone put down is a sleep, and its silence overnight isn't taken
+         * for xrnmoni stopping. The second is only for when that didn't go ([afterScreenOff]).
          */
         val SCREEN_OFF_ROUNDS_MS = longArrayOf(5_000, 67_000)
+
+        /**
+         * Runs [round] at the first of [SCREEN_OFF_ROUNDS_MS], and at the next only where [again] says
+         * the hub hasn't had the sleep and may be sent it then. [wait] waits until so long (ms) after
+         * the screen went off.
+         */
+        suspend fun afterScreenOff(wait: suspend (Long) -> Unit, round: suspend () -> Unit, again: (Long) -> Boolean) {
+            for ((i, at) in SCREEN_OFF_ROUNDS_MS.withIndex()) {
+                if (i > 0 && !again(at)) return
+                wait(at)
+                round()
+            }
+        }
 
         /** A change of the clock this big moves Android's usage history (UsageStatsService's TIME_CHANGE_THRESHOLD_MILLIS). */
         const val SHIFT_SLACK_MS = 2_000L

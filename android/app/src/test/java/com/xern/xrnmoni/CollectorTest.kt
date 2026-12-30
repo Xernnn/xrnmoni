@@ -430,8 +430,7 @@ class CollectorTest {
         val phone = Phone(glance)
         phone.rounds(at(10, 1), at(10, 6))
         phone.on(at(10, 20) + 100, Intent.ACTION_SCREEN_ON)
-        phone.round(at(10, 20, 13)) // the rounds 5 s and 67 s after the screen goes off
-        phone.round(at(10, 21, 15))
+        phone.round(at(10, 20, 13)) // the round 5 s after the screen goes off
         val events = queued()
         assertEquals("sleep", newest(events).type)
         assertEquals(1, events.count { it.type == "wake" })

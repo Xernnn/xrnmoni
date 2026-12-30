@@ -24,8 +24,8 @@ class Recorder(
 ) {
     private val mutex = Mutex()
     private val collector = Collector(prefs, outbox, track, usage::label)
-    private var failures = 0
-    private var nextTry = 0L
+    @Volatile private var failures = 0
+    @Volatile private var nextTry = 0L
 
     /** The last send failed for want of a network: the work that waits for one should try. */
     @Volatile var needsNetwork = false
@@ -185,6 +185,14 @@ class Recorder(
             }
         }
     }
+
+    /**
+     * Whether the round after the screen went off left the hub without the word that the phone sleeps,
+     * and one at [at] (System.currentTimeMillis) may send it: the send failed and backs off no longer
+     * than to then, or the history didn't have the screen off yet.
+     */
+    fun sleepUnsent(at: Long): Boolean =
+        if (failures > 0) nextTry <= at else prefs.usageAccess && track.read()?.screenOn == true
 
     /** A new token or hub: try at once. */
     fun reset() {

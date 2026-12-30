@@ -1,5 +1,6 @@
 package com.xern.xrnmoni
 
+import com.xern.xrnmoni.data.Recorder
 import com.xern.xrnmoni.domain.Act
 import com.xern.xrnmoni.domain.Event
 import com.xern.xrnmoni.domain.Ids
@@ -18,6 +19,7 @@ import com.xern.xrnmoni.domain.UsageType.SCREEN_INTERACTIVE
 import com.xern.xrnmoni.domain.UsageType.SCREEN_NON_INTERACTIVE
 import java.time.LocalDateTime
 import java.time.ZoneId
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
@@ -92,10 +94,12 @@ class TrackerTest {
         assertEquals(
             listOf(
                 listOf("app", "Chat", secs(at(10, 0)), secs(at(10, 0, 30))),
-                listOf("sleep", null, secs(at(10, 0, 30)), secs(at(10, 1, 30))),
+                listOf("sleep", null, secs(at(10, 0, 30)), secs(at(10, 0, 31))),
+                listOf("sleep", null, secs(at(10, 0, 31)), secs(at(10, 1, 30))),
                 listOf("sleep", null, secs(at(10, 1, 30)), secs(at(10, 2))),
                 listOf("locked", null, secs(at(10, 2)), secs(at(10, 2, 5))),
                 listOf("app", "Chat", secs(at(10, 2, 6)), secs(at(10, 2, 20))),
+                listOf("sleep", null, secs(at(10, 2, 20)), secs(at(10, 2, 21))), // its first second, at once
             ),
             shape(step.events),
         )
@@ -114,7 +118,8 @@ class TrackerTest {
         assertEquals(
             listOf(
                 listOf("locked", null, secs(at(10, 0)), secs(at(10, 0, 10))),
-                listOf("sleep", null, secs(at(10, 0, 10)), secs(at(10, 0, 40))),
+                listOf("sleep", null, secs(at(10, 0, 10)), secs(at(10, 0, 11))),
+                listOf("sleep", null, secs(at(10, 0, 11)), secs(at(10, 0, 40))),
                 listOf("locked", null, secs(at(10, 0, 40)), secs(at(10, 0, 50))),
             ),
             shape(step.events),
@@ -237,7 +242,7 @@ class TrackerTest {
                 listOf("app", "Chat", secs(at(23, 59, 30)), secs(at(0, 0, day = 21))),
                 listOf("app", "Chat", secs(at(0, 0, day = 21)), secs(at(0, 0, 45, day = 21))),
             ),
-            shape(step.events),
+            shape(step.events.filter { it.type == "app" }),
         )
     }
 
@@ -280,7 +285,7 @@ class TrackerTest {
         assertEquals(listOf(listOf("app", "Chat", secs(at(10, 2)), secs(at(10, 3)))), shape(two.events))
         val end = listOf(Usage(at(10, 3, 40), SCREEN_NON_INTERACTIVE, "android"))
         val three = tracker.run(two.state, end, at(10, 3, 30), at(10, 4))
-        assertEquals(listOf(listOf("app", "Chat", secs(at(10, 3)), secs(at(10, 3, 40)))), shape(three.events))
+        assertEquals(listOf("app", "Chat", secs(at(10, 3)), secs(at(10, 3, 40))), shape(three.events).first())
     }
 
     @Test fun aShutdownIsAPointAndThePhoneSleepsUntilItStartsAgain() {
@@ -296,7 +301,8 @@ class TrackerTest {
             listOf(
                 listOf("app", "Chat", secs(at(10, 0)), secs(at(10, 0, 20))),
                 listOf("shutdown", null, secs(at(10, 0, 20)), secs(at(10, 0, 20))),
-                listOf("sleep", null, secs(at(10, 0, 20)), secs(at(10, 1, 20))),
+                listOf("sleep", null, secs(at(10, 0, 20)), secs(at(10, 0, 21))),
+                listOf("sleep", null, secs(at(10, 0, 21)), secs(at(10, 1, 20))),
                 listOf("sleep", null, secs(at(10, 1, 20)), secs(at(10, 1, 50))),
                 // an earlier boot than this one, so the history reports it
                 listOf("boot", null, secs(at(10, 1, 50)), secs(at(10, 1, 50))),
@@ -315,7 +321,7 @@ class TrackerTest {
         val kinds = shape(two.events)
         assertEquals(listOf("app", "Chat", secs(at(10, 1)), secs(at(10, 1, 30))), kinds.first())
         val sleep = two.events.filter { it.type == "sleep" }
-        assertEquals(listOf("sleep", null, secs(at(10, 1, 30)), secs(at(10, 2, 30))), shape(sleep).first())
+        assertEquals(secs(at(10, 1, 30)), sleep.first().start, 0.0)
         assertEquals(listOf("boot", null, secs(at(12, 0)), secs(at(12, 0))), shape(two.events.filter { it.type == "boot" }).single())
         assertEquals(secs(at(12, 0)), sleep.last().end, 0.0)
         assertEquals(secs(at(12, 0) - at(10, 1, 30)), sleep.sumOf { it.duration }, 1e-6)
@@ -348,7 +354,7 @@ class TrackerTest {
         val later = at(10, 0, day = 28)
         val usage = listOf(Usage(later + ahead, ACTIVITY_RESUMED, "com.example.maps"), Usage(later + ahead + 30_000, SCREEN_NON_INTERACTIVE, "android"))
         val step = tracker.run(before, usage, later + ahead, later + ahead + 60_000)
-        assertEquals(listOf(listOf("app", "Maps", secs(later), secs(later + 30_000))), shape(step.events))
+        assertEquals(listOf("app", "Maps", secs(later), secs(later + 30_000)), shape(step.events).first())
         assertEquals(ahead, step.state.offset)
         assertEquals("count 5", step.state.anchored)
     }
@@ -532,21 +538,56 @@ class TrackerTest {
         assertEquals("+2d", Tracker.jumpLabel(2 * 86_400_000L + 10_000))
     }
 
-    @Test fun theRoundsAfterTheScreenGoesOffSendTheSleep() {
-        // Chat until the screen goes off at 10:00:20; the rounds the service runs after that, each
-        // reading up to its time less the read lag, as the Recorder does.
+    @Test fun theFirstRoundAfterTheScreenGoesOffSendsTheSleep() {
+        // Chat until the screen goes off at 10:00:20. It took a second round, the phone held awake for
+        // more than a minute after every screen-off, for the hub to have a whole minute of the sleep.
         val off = at(10, 0, 20)
-        val usage = listOf(Usage(at(10, 0), ACTIVITY_RESUMED, "com.example.chat"), Usage(off, SCREEN_NON_INTERACTIVE, "android"))
-        var s = tracker.run(state(at(9, 59)), usage, at(9, 59), off - 1_000).state
-        val sent = mutableListOf<Event>()
-        for (after in Tracker.SCREEN_OFF_ROUNDS_MS) {
-            val end = off + after - com.xern.xrnmoni.data.Recorder.LAG_MS
-            val step = tracker.run(s, usage, s.cursor, end)
-            sent += step.events
-            s = step.state
+        val on = at(10, 30, 45)
+        val usage = listOf(
+            Usage(at(10, 0), ACTIVITY_RESUMED, "com.example.chat"),
+            Usage(off, SCREEN_NON_INTERACTIVE, "android"),
+            Usage(on, SCREEN_INTERACTIVE, "android"),
+        )
+        val before = tracker.run(state(at(9, 59)), usage, at(9, 59), off - 1_000)
+        val first = tracker.run(before.state, usage, before.state.cursor, off + Tracker.SCREEN_OFF_ROUNDS_MS.first() - Recorder.LAG_MS)
+        assertEquals(
+            listOf(listOf("app", "Chat", secs(at(10, 0)), secs(off)), listOf("sleep", null, secs(off), secs(off + 1_000))),
+            shape(first.events),
+        )
+        // Woken half an hour on, the rest of the sleep follows, whole and once.
+        val rest = tracker.run(first.state, usage, first.state.cursor, at(10, 31)).events
+        val sleep = (first.events + rest).filter { it.type == "sleep" }
+        sleep.zipWithNext().forEach { (a, b) -> assertEquals(a.end, b.start, 0.0) }
+        assertEquals(listOf(secs(off), secs(on)), listOf(sleep.first().start, sleep.last().end))
+        assertEquals(secs(on - off), sleep.sumOf { it.duration }, 1e-6)
+        // Read in one go instead, in the morning say, it is the same events.
+        val whole = tracker.run(state(at(9, 59)), usage, at(9, 59), at(10, 31)).events
+        assertEquals(whole.map { it.id }, (before.events + first.events + rest).map { it.id })
+    }
+
+    @Test fun thePhoneIsHeldAwakeForASecondRoundOnlyWhereTheSleepWasNotSent() {
+        fun rounds(unsent: Boolean): List<Any> {
+            val did = mutableListOf<Any>()
+            runBlocking {
+                Tracker.afterScreenOff(wait = { did += it }, round = { did += "round" }, again = { did += "again by $it"; unsent })
+            }
+            return did
         }
-        assertEquals(listOf("app", "Chat", secs(at(10, 0)), secs(off)), shape(sent).first())
-        assertEquals("sleep", sent.last().type)
-        assertEquals(secs(off), sent.last().start, 0.0)
+        assertEquals(listOf(5_000L, "round", "again by 67000"), rounds(unsent = false))
+        assertEquals(listOf(5_000L, "round", "again by 67000", 67_000L, "round"), rounds(unsent = true))
+    }
+
+    @Test fun aSleepAnOlderXrnmoniBeganGoesOnWhereItStopped() {
+        // Updated while the phone slept: 0.3.0 and older had sent whole minutes from the sleep's start,
+        // or nothing of it yet.
+        val off = at(10, 0, 20)
+        for (minutes in 0..2) {
+            val sent = off + minutes * 60_000L
+            val open = Open("sleep", start = off, sent = sent)
+            val step = tracker.run(state(sent + 5_000).copy(screenOn = false, open = open), listOf(Usage(at(10, 10), SCREEN_INTERACTIVE, "android")), sent + 5_000, at(10, 11))
+            assertEquals("$minutes", secs(sent), step.events.first().start, 0.0)
+            assertEquals("$minutes", secs(at(10, 10) - sent), step.events.sumOf { it.duration }, 1e-6)
+            step.events.zipWithNext().forEach { (a, b) -> assertEquals("$minutes", a.end, b.start, 0.0) }
+        }
     }
 }

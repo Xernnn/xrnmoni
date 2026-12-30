@@ -2290,6 +2290,39 @@ class GapTest(HubTest):
                     device="tablet", os_name="android")
         self.assertIsNone(self.device("tablet")["silent"])
 
+    def test_a_second_of_a_phones_sleep_says_as_much_as_a_minute_of_it(self):
+        # The phone sends its sleep's first second within seconds of the screen going off, and is then
+        # let go; until 0.3.0 it was held awake until a whole minute of it was over. The rest comes
+        # when the phone is next awake.
+        now = time.time()
+        for hours, silent in ((3, False), (12.1, True)):
+            off = now - hours * 3600
+            for name, word in (("second", 1), ("minute", 60)):
+                name = f"{name}-{hours}"
+                self.stored([ev("app", off - 600, off, app="com.example.game"), ev("sleep", off, off + word)], off + word + 6,
+                            device=name, os_name="android")
+                got = self.device(name)
+                self.assertEqual(silent, got["silent"] is not None, name)
+                if silent:
+                    self.assertIsNone(got["rest"], name)
+                else:
+                    self.assertEqual("asleep", got["rest"]["type"], name)
+                    self.assertAlmostEqual(off, got["rest"]["since"], delta=0.2, msg=name)
+        night, woken = T0 + 22 * 3600, T0 + 86400 + 7 * 3600
+        cuts = {"minute": [night + 60 * i for i in range(9 * 60 + 1)]}
+        cuts["second"] = sorted([*cuts["minute"], night + 1])
+        for name, at in cuts.items():
+            phone = {"device": name, "os_name": "android"}
+            sleep = [ev("sleep", a, b) for a, b in zip(at, at[1:])]
+            self.stored([ev("app", night - 600, night, app="com.example.game"), sleep[0]], at[1] + 6, **phone)
+            self.assertEqual([], self.day(device=name)["gaps"])
+            self.stored([ev("wake", woken), *sleep[1:], ev("app", woken, woken + 300, app="com.example.chat")], woken + 302, **phone)
+        for since in (T0, T0 + 86400):
+            days = [self.day(since, since + 86400, device=name) for name in cuts]
+            for key in ("active", "totals", "apps", "first", "last", "sittings", "longest", "segments", "gaps"):
+                self.assertEqual(days[0][key], days[1][key], key)
+        self.assertEqual(7 * 3600, days[1]["totals"]["sleep"])
+
     def test_a_device_whose_quiet_is_explained_says_since_when_it_is_off_or_asleep(self):
         now = time.time()
         on = [ev("app", now - 9000, now - 7200, app="game.exe")]
