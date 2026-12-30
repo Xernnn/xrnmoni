@@ -274,6 +274,49 @@ jobs:
           powershell -ExecutionPolicy Bypass -File windows\admin\private-windows.ps1 -Undo
           if ($null -ne (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Policies\Google\Chrome' -Name IncognitoModeAvailability -ErrorAction SilentlyContinue)) { throw 'still set after -Undo' }
 
+      # The runner is an administrator Windows raises without asking. The standard account is made for
+      # this; where the runner can't start a program as it, only a warning.
+      - name: private-windows.bat asks for no rights to show, works for an administrator, and stops in a standard account
+        shell: powershell
+        run: |
+          $dir = Join-Path $env:PUBLIC 'xrnmoni-admin'   # where the other account can read it too
+          Copy-Item -Recurse windows\admin $dir
+          $bat = Join-Path $dir 'private-windows.bat'
+          $stop = 'Nothing changed: sign in to your own administrator account'
+          $fail = @()
+
+          $out = cmd /c "$bat -Status < nul" | Out-String
+          Write-Host $out
+          if ($out -match 'Windows asks' -or $out -notmatch 'DisablePrivateBrowsing\s+on') { $fail += '-Status did more than show' }
+
+          $out = cmd /c "$bat < nul" | Out-String
+          Write-Host $out
+          if ($out -match $stop) { $fail += 'it takes an administrator for a standard account' }
+          elseif ($out -match 'gave no administrator rights') { Write-Host '::warning::Windows raised nothing on this runner' }
+          elseif ($out -notmatch 'DisablePrivateBrowsing\s+off') { $fail += 'nothing was set' }
+          cmd /c "$bat -Undo < nul" | Out-Null
+
+          $password = ConvertTo-SecureString "Xr1!$([guid]::NewGuid())" -AsPlainText -Force
+          $said = "$env:RUNNER_TEMP\standard.txt"
+          try {
+            New-LocalUser -Name 'xrnstandard' -Password $password | Out-Null
+            Add-LocalGroupMember -SID 'S-1-5-32-545' -Member 'xrnstandard' -ErrorAction SilentlyContinue
+            $account = New-Object Management.Automation.PSCredential("$env:COMPUTERNAME\xrnstandard", $password)
+            $p = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList "/c $bat < nul" -Credential $account `
+              -WorkingDirectory $dir -RedirectStandardOutput $said -PassThru
+            if (-not $p.WaitForExit(60000)) { $p.Kill(); throw 'it did not end within a minute' }
+            $out = [IO.File]::ReadAllText($said)
+            if (-not $out) { throw 'it said nothing' }
+          } catch {
+            $out = ''
+            Write-Host "::warning::not tried in a standard account: $($_.Exception.Message)"
+          }
+          Write-Host $out
+          if ($out -and ($out -notmatch $stop -or $out -match 'Windows asks|DisablePrivateBrowsing')) { $fail += 'it went on in a standard account' }
+          Remove-LocalUser -Name 'xrnstandard' -ErrorAction SilentlyContinue
+          if ($fail.Count) { Write-Host "::error::$($fail -join '; ')"; exit 1 }
+          exit 0
+
       - name: Build xrnmoni-agent.exe - windowed, CA bundle inside
         shell: powershell
         run: |

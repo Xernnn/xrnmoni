@@ -153,7 +153,8 @@ policy that a standard (not administrator) account can't change. Sign in to your
 administrator account on that PC, download **Windows** from `<hub>/get` there, and double-click
 `windows\admin\private-windows.bat` in the extracted folder. Never run a copy from the child's
 account: the child could have changed it. It runs `private-windows.ps1` as administrator and
-shows the result. From an administrator PowerShell in your own account instead:
+shows the result. In a standard account, or if you refuse Windows' question, it says so in one
+line and changes nothing. From an administrator PowerShell in your own account instead:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File <folder>\windows\admin\private-windows.ps1
@@ -207,8 +208,9 @@ Firefox reload it in `about:debugging`, or install the new `.xpi`.
 ## 6. Uninstall
 
 1. Remove the extension from each browser.
-2. Double-click `windows\uninstall.bat`. It stops xrnmoni, removes its task, program,
-   venv, exe and extension folder, and keeps the settings, logs and unsent events.
+2. Double-click `windows\uninstall.bat` in the account it records; never **Run as
+   administrator** (it refuses). It stops xrnmoni, removes its task, program, venv, exe and
+   extension folder, and keeps the settings, logs and unsent events.
 3. To remove those too:
    `powershell -ExecutionPolicy Bypass -File windows\uninstall.ps1 -RemoveData`.
 

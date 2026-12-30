@@ -1,6 +1,8 @@
 # Remove xrnmoni for this user: stops it, removes its logon tasks, program, venv and the
 # extension folder (remove the extension from the browser first).
 # Keeps the settings, logs, unsent events and any hub data, unless -RemoveData.
+# Run it in the account xrnmoni records. It needs no administrator, and refuses to run raised:
+# it would take that account's task away, and look for the rest in the administrator's folders.
 #
 #   powershell -ExecutionPolicy Bypass -File uninstall.ps1 [-RemoveData]
 [CmdletBinding()]
@@ -8,6 +10,10 @@ param([switch]$RemoveData)
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'common.ps1')
+if (Test-XrnElevated) {
+    Write-Host "Double-click uninstall.bat in the child's account; don't use Run as administrator." -ForegroundColor Red
+    exit 1
+}
 Set-Location $env:TEMP   # this script may be inside the folder it deletes
 
 foreach ($t in @(Get-XrnTasks)) {

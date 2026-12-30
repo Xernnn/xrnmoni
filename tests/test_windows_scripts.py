@@ -186,6 +186,18 @@ class PerUserInstallTest(unittest.TestCase):
         self.assertIn("return $type -eq 2", body)   # TokenElevationTypeFull
         self.assertIn("\n'@\n", body)              # the here-string ends at the line's start
 
+    def test_uninstall_refuses_run_as_administrator_before_it_touches_anything(self):
+        # Raised in the child's standard account it ran as the administrator who typed the password:
+        # it took the child's logon task away, found nothing else in that administrator's folders,
+        # left the program running and said "xrnmoni is removed".
+        text = "".join(line for _, line in code_lines(os.path.join(WINDOWS, "uninstall.ps1")))
+        start = text.index("if (Test-XrnElevated) {")
+        refuse = text[start:text.index("\n}", start)]
+        self.assertIn("Double-click uninstall.bat in the child's account; don't use Run as administrator.", refuse)
+        self.assertEqual("exit 1", refuse.split("\n")[-1].strip())
+        for touches in ("Get-XrnTasks", "Disable-ScheduledTask", "Stop-XrnProcesses", "Remove-Item"):
+            self.assertLess(start, text.index(touches), touches)
+
 
 class TokenCheckTest(unittest.TestCase):
     """install.ps1 and status.ps1 ask the hub whether it takes the token, not just whether it
@@ -891,6 +903,33 @@ class ExeTest(unittest.TestCase):
         self.assertNotRegex(text.replace(self.leftovers(), ""), r"windows\\admin|private-windows")
         # and the folder it lies in is copied without the folders in it
         self.assertIn("Copy-XrnFolder (Join-Path $src $d) (Join-Path $XrnApp $d) @('/LEV:1',", text)
+
+    def test_the_private_windows_step_stops_in_one_line_without_an_administrator(self):
+        # In the child's standard account Windows asked for an administrator's password, and with it
+        # ran the file lying there, which the child could have changed. Refusing the question went on
+        # to list every browser, as if something had been done.
+        path = os.path.join(WINDOWS, "admin", "private-windows.bat")
+        lines = [line.strip() for _, line in code_lines(path)]
+        change = lines.index('if /i not "%~1"=="-Status" (')
+        groups, standard = lines[change + 1:change + 3]
+        # Listed for an administrator who isn't raised too (used to deny only), so by number and not
+        # by IsInRole; by full path, not whatever whoami lies in the folder.
+        self.assertEqual(r'"%SystemRoot%\System32\whoami.exe" /groups /fo csv /nh | '
+                         r'"%SystemRoot%\System32\findstr.exe" /l /c:"S-1-5-32-544" >nul', groups)
+        self.assertEqual("if errorlevel 1 (", standard)
+        self.assertEqual(["echo Nothing changed: sign in to your own administrator account and run this there.",
+                          "pause", "exit /b 1", ")"], lines[change + 3:change + 7])
+        asks = next(n for n, line in enumerate(lines) if "-Verb RunAs" in line)
+        self.assertLess(change + 6, asks)
+        self.assertRegex(lines[asks], r"catch \{ Write-Host 'Nothing changed: [^']+' -ForegroundColor Red; exit 1223 \}\"$")
+        self.assertEqual(["if errorlevel 1223 (", "pause", "exit /b 1", ")", ")"], lines[asks + 1:asks + 6])
+        # -Status is past all that: it asks for no rights, and is shown after a change.
+        self.assertEqual(['powershell -NoProfile -ExecutionPolicy Bypass -File "%XRN_PS1%" -Status', "pause"],
+                         lines[asks + 6:])
+        # A bracket in what a block echoes would end the block.
+        for line in lines[change:]:
+            if line.startswith("echo "):
+                self.assertNotRegex(line, r"[()]")
 
     @staticmethod
     def leftovers():
