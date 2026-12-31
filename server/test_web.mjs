@@ -6,6 +6,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
 
@@ -344,7 +345,7 @@ test("the code after the # opens the Get page with the device's name, and leaves
     const all = [...root.walk()];
     const text = (cls) => all.filter((el) => el.className === cls).map((el) => el.textContent);
     console.log(JSON.stringify({ asked, gone, title: all.find((el) => el.tag === "h1").textContent, kinds: text("kind"), buttons: text("button"),
-      folded: [...all.find((el) => el.tag === "details").walk()].filter((el) => el.className === "kind").map((el) => el.textContent) }));`;
+      next: all.filter((el) => el.tag === "li").map((el) => el.textContent), folded: [...all.find((el) => el.tag === "details").walk()].filter((el) => el.className === "kind").map((el) => el.textContent) }));`;
   const out = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8" }));
   assert.deepEqual(out.asked, [["api/setup", "POST", "Code ABCD2345"], ["api/downloads", "GET", "Bearer xrnmoni_t"]]);
   assert.deepEqual(out.gone, ["/xrnmoni/get"]);
@@ -352,6 +353,8 @@ test("the code after the # opens the Get page with the device's name, and leaves
   assert.deepEqual(out.kinds, ["Android", "Windows"]); // this device's own first
   assert.deepEqual(out.folded, ["Windows"]);
   assert.deepEqual(out.buttons, ["Download", "Open in app", "Download"]);
+  // "Open in app" before the app is there leads to a store that doesn't have it: what comes when is beside it.
+  assert.deepEqual(out.next, ["Install", "Open in app", "Save"]);
 });
 
 test("a code whose device is set up already says so, not that it is wrong", () => {
@@ -504,13 +507,15 @@ test("a QR code is the one its text makes, whatever its length", async () => {
 });
 
 test("a setup code is taken however it is typed, and a token isn't one", async () => {
-  const { appLink, kindFor, setupCode } = await import(pathToFileURL(path.join(here, "web", "setup.js")).href);
+  const { appLink, kindFor, NEXT, setupCode } = await import(pathToFileURL(path.join(here, "web", "setup.js")).href);
   for (const typed of ["ABCD2345", "abcd-2345", " ABCD 2345 "]) assert.equal(setupCode(typed), "ABCD2345");
   for (const typed of ["", null, "ABCD-234", "ABCD-2341", "ABCO-2345", "UBCD-2345", `xrnmoni_0a1b2c3d_${"x".repeat(43)}`]) assert.equal(setupCode(typed), null);
   assert.equal(kindFor("Mozilla/5.0 (Linux; Android 15; K) AppleWebKit/537.36 Chrome/143.0.0.0 Mobile"), "Android");
   assert.equal(kindFor("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/143.0.0.0 Edg/143.0.0.0"), "Windows");
   assert.equal(kindFor("Mozilla/5.0 (X11; Linux x86_64) Chrome/143.0.0.0"), "Linux");
   assert.equal(kindFor("Mozilla/5.0 (iPhone; CPU iPhone OS 19_0 like Mac OS X)"), null);
+  // What is in the zip, by the name it has there.
+  assert.ok(NEXT.Windows.some((step) => step.split(" › ").join("/") === "windows/install.bat" && existsSync(path.join(here, "..", "windows", "install.bat"))));
   assert.equal(appLink("https://hub.example.net/xrnmoni", "xrnmoni_1_a-b"),
     "intent://setup?hub=https%3A%2F%2Fhub.example.net%2Fxrnmoni&token=xrnmoni_1_a-b#Intent;scheme=xrnmoni;package=com.xern.xrnmoni;end");
 });

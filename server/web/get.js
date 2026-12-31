@@ -6,7 +6,7 @@
 // screen with its own Copy, for the installer asking for it on the same machine. It is one device's:
 // the code gives another each time, until the first post from any of them. A token itself opens the
 // page too.
-import { appLink, kindFor, setupCode } from "./setup.js";
+import { appLink, kindFor, NEXT, setupCode } from "./setup.js";
 
 const CLIENT = { "X-Xrn-Client": "xrnmoni" };
 const $app = document.getElementById("app");
@@ -59,12 +59,13 @@ function copyRow(label, text) {
   return h("section", { class: "card hub" }, h("div", { class: "k", text: label }), h("code", { class: "secret", text }), copyButton(text));
 }
 
-function fileRow(f, extra) {
+function fileRow(f, extra, next) {
   return h("div", { class: "file" },
     h("div", { class: "head" }, h("span", { class: "kind", text: f.kind }), h("span", { class: "size", text: size(f.size) })),
     h("div", { class: "name", text: f.name }),
     h("code", { class: "sum", text: f.sha256, title: "SHA-256" }),
-    h("div", { class: "steps" }, h("a", { class: "button", href: f.href, download: f.name, text: "Download" }), extra));
+    h("div", { class: "steps" }, h("a", { class: "button", href: f.href, download: f.name, text: "Download" }), extra),
+    next ? h("ol", { class: "next" }, next.map((text) => h("li", { text }))) : null);
 }
 
 function show(files, token, device) {
@@ -76,7 +77,7 @@ function show(files, token, device) {
   const rest = others.length ? h("section", { class: "card files" }, others.map((f) => fileRow(f))) : null;
   $app.replaceChildren(h("main", { class: "get" }, [
     h("header", { class: "gethead" }, h("img", { class: "tile", src: "icon.svg", alt: "xrnmoni" }), h("h1", { text: device || "Get" })),
-    mine ? h("section", { class: "card files" }, fileRow(mine, fill)) : null,
+    mine ? h("section", { class: "card files" }, fileRow(mine, fill, token && NEXT[kind])) : null,
     copyRow("Hub", hub),
     token ? copyRow("Token · one device", token) : null,
     mine && rest ? h("details", { class: "others" }, h("summary", { text: "Other devices" }), rest) : rest,
