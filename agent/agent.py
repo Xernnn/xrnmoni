@@ -56,7 +56,7 @@ else:
 
 # The agent's version, sent with every post (the hub shows it on its Devices page). Keep it
 # with the extension's (extension/manifest.json) when releasing.
-VERSION = "1.4.0"
+VERSION = "2.0.0"
 
 
 def log(msg):
