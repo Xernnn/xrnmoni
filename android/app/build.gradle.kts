@@ -39,8 +39,8 @@ android {
         // theirs from 29 only; the tracker goes by the boot's own time.
         minSdk = 28
         targetSdk = 37
-        versionCode = 8
-        versionName = "0.4.0"
+        versionCode = 9
+        versionName = "1.0.0"
         buildConfigField("String", "DEFAULT_HUB", "\"${filled("xrnmoni.hub")}\"")
     }
 
