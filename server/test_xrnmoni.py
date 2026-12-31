@@ -1601,6 +1601,54 @@ class SetupCodeTest(HubTest):
         with unittest.mock.patch.object(srv, "FAIL_DELAY_S", 0):
             self.assertEqual(401, self.trade(made["code"])[0])
 
+    def restarted(self):
+        """The hub, started again on the same folder."""
+        self.app.close()
+        self.app = srv.App(self.data, self.users, viewers=self.viewers, legacy_token=self.legacy)
+        self.httpd.RequestHandlerClass.app = self.app
+
+    def test_a_hub_that_restarts_halfway_through_a_setup_goes_on_with_it(self):
+        # The hub is an old phone: it started again between Add on the dashboard, which went on showing
+        # the code, and typing it on the new PC, which was told it is wrong.
+        folder = os.path.join(self.data, "downloads")
+        os.makedirs(folder)
+        with open(os.path.join(folder, "xrnmoni-windows-1.3.0.zip"), "wb") as f:
+            f.write(b"win")
+        made = self.make()
+        self.restarted()
+        status, got, _ = self.trade(made["code"])
+        self.assertEqual((200, "kid-phone"), (status, got["device"]))
+        # And between opening the Get page and Download on it.
+        files = json.loads(self.call("GET", "/api/downloads", auth="Bearer " + got["token"])[1])["files"]
+        self.restarted()
+        self.assertEqual((200, b"win"), self.call("GET", "/" + files[0]["href"])[:2])
+        self.assertEqual(200, self.post([ev("boot", T0)], token=got["token"])[0])
+        self.restarted()
+        self.assertEqual(410, self.trade(made["code"])[0])
+
+    def test_a_restart_keeps_a_codes_hour_and_a_damaged_file_only_ends_the_codes(self):
+        made = self.make()
+        self.restarted()
+        now = time.time()
+        self.assertEqual(made["id"], self.app.codes.token_id(made["code"], now + srv.CODE_S - 5))
+        self.assertIsNone(self.app.codes.token_id(made["code"], now + srv.CODE_S + 5))
+        for damaged in ("", "[]", '{"codes": [{"mac": 1}]}', '{"codes": [{"mac": "a", "id": "b", "until": "soon"}]}'):
+            with open(self.app.codes.path, "w") as f:
+                f.write(damaged)
+            self.restarted()
+            self.assertIsNone(self.app.codes.token_id(made["code"]))
+        self.assertEqual(200, self.trade(self.make("kid-pc")["code"])[0])
+
+    def test_a_code_the_disk_has_no_room_for_works_until_a_restart(self):
+        real = srv.write_private
+        def full(path, text):
+            if path == self.app.codes.path:
+                raise srv.Unwritable(path, OSError(28, "No space left on device"))
+            real(path, text)
+        with unittest.mock.patch.object(srv, "write_private", full):
+            made = self.make()
+        self.assertEqual(200, self.trade(made["code"])[0])
+
     def test_wrong_codes_lock_out_codes_only(self):
         made = self.make()
         with unittest.mock.patch.object(srv, "FAIL_DELAY_S", 0):

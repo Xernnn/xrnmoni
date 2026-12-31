@@ -1418,20 +1418,37 @@ class SetupCodes:
     """A short code to type on the device being set up, in place of its token's 60 characters: the
     dashboard is open on the owner's device, and there is no way to paste from there to the child's.
     The Get page trades it for a token (POST /api/setup, Tokens.trade). It works for CODE_S, as often
-    as it is typed (an install that fails starts over), until a device set up with it posts. It is
-    kept in this process's memory only, so a restart ends it. Wrong ones count towards a lockout of
-    their own (Login.bucket)."""
+    as it is typed (an install that fails starts over), until a device set up with it posts. What
+    [path] keeps of it is a keyed hash, so it outlives a restart, or the dashboard went on showing a
+    code that the new device was told is wrong. Wrong ones count towards a lockout of their own
+    (Login.bucket)."""
 
-    def __init__(self):
+    def __init__(self, path, key):
+        self.path = path
+        self.key = key
         self.lock = threading.Lock()
-        self.kept = {}  # code -> (the id of the token it was made with, when it runs out)
+        self.kept = {}  # mac of a code -> (the id of the token it was made with, when it runs out)
+        try:
+            with open(path, encoding="utf-8") as f:
+                self.kept = {c["mac"]: (c["id"], float(c["until"])) for c in json.load(f)["codes"]}
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            log(f"{path} can't be read, so the setup codes in it have ended: {e}")
+
+    def mac(self, code):
+        return hmac.new(self.key, code.encode(), hashlib.sha256).hexdigest()
 
     def make(self, token_id, now=None):
         now = time.time() if now is None else now
         with self.lock:
             self.kept = {c: k for c, k in self.kept.items() if k[1] > now}
             code = "".join(secrets.choice(CODE_LETTERS) for _ in range(8))
-            self.kept[code] = (token_id, now + CODE_S)
+            self.kept[self.mac(code)] = (token_id, now + CODE_S)
+            try:
+                write_private(self.path, json.dumps({"codes": [{"mac": m, "id": i, "until": u} for m, (i, u) in self.kept.items()]}))
+            except OSError as e:
+                log(f"a setup code ends with this process: {e}")
         return code
 
     def token_id(self, given, now=None):
@@ -1439,7 +1456,7 @@ class SetupCodes:
         spaces, it is the same code."""
         code = re.sub(r"[\s-]", "", given).upper()
         with self.lock:
-            token_id, until = self.kept.get(code, (None, 0)) if CODE.fullmatch(code) else (None, 0)
+            token_id, until = self.kept.get(self.mac(code), (None, 0)) if CODE.fullmatch(code) else (None, 0)
         return token_id if until > (time.time() if now is None else now) else None
 
 
@@ -1449,9 +1466,9 @@ class Downloads:
     for LINK_S, so a plain link (a phone's download manager, which sends no login) can fetch it, while
     the list itself needs a viewer's login or a device token."""
 
-    def __init__(self, folder):
+    def __init__(self, folder, key):
         self.folder = folder
-        self.key = secrets.token_bytes(32)  # this process's only: a restart ends the links
+        self.key = key
         self.lock = threading.Lock()
         self.sums = {}  # name -> (file stamp, sha256)
 
@@ -2032,11 +2049,14 @@ class App:
         elif legacy_token and len(legacy_token) < 16:
             log("XRNMONI_TOKEN is short; device tokens (token add) are safer")
         self.tokens = Tokens(os.path.join(data, "tokens.json"), legacy_token)
-        self.codes = SetupCodes()
+        # Keys of their own, out of the one that signs the sign-ins, so that a device being set up while
+        # the hub restarts goes on with the code and the links it has.
+        code_key, link_key = (hmac.digest(self.login.session_key, b"xrnmoni " + what, "sha256") for what in (b"setup codes", b"links"))
+        self.codes = SetupCodes(os.path.join(data, "setup-codes.json"), code_key)
         self.categories = Categories(os.path.join(data, "categories.json"))
         self.targets = Kept(os.path.join(data, "targets.json"), "targets", clean_targets)
         self.kept_lock = threading.Lock()
-        self.downloads = Downloads(os.path.join(data, "downloads"))
+        self.downloads = Downloads(os.path.join(data, "downloads"), link_key)
         self.monitors = Monitors(os.path.join(data, "viewers.json"))
         self.changes = Changes()
         self.quota = Quota()

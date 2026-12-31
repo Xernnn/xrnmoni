@@ -230,8 +230,7 @@ hub's address and its token. Each time the code is typed it gives a token of its
 of them to post an event has the device: the others end, and the code answers **Code already
 used**. A name is one device: a name in use is refused, and **New code**
 beside it (or `token add NAME --again`) gives that device another token. Its old one works
-until the new one first posts an event (an installer only asking about it doesn't count). A hub
-restart ends the codes still waiting. **Revoke** ends
+until the new one first posts an event (an installer only asking about it doesn't count). **Revoke** ends
 a device's token, and **Remove** also deletes everything it sent. A right token is taken before any lockout: its 32 random
 bytes can't be guessed, so wrong logins from the same address never stop it. A device token only posts events,
 always under its own device's name, and reads nothing; `token list` shows them and
