@@ -16,6 +16,12 @@ export function kindFor(agent) {
   return null;
 }
 
+// What comes after the download, in the words Windows, Android and the app have on screen.
+export const NEXT = {
+  Windows: ["Extract All", "windows › install.bat", "More info › Run anyway"],
+  Android: ["Install", "Open in app", "Save"],
+};
+
 // Opens the phone app with the hub and the token filled in, there to be saved. It names the app, so
 // the browser hands the token to no other one.
 export function appLink(hub, token) {

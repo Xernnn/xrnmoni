@@ -327,6 +327,7 @@ button.drow:hover { background: var(--surface-2); }
 .file .sum { overflow-wrap: anywhere; user-select: all; }
 .file .button { justify-self: start; margin-top: 4px; }
 .steps { display: flex; gap: 10px; flex-wrap: wrap; }
+.next { margin: 6px 0 0; padding-left: 20px; color: var(--ink-2); }
 .others summary { color: var(--ink-2); cursor: pointer; }
 .others .files { margin-top: 14px; }
 .signin .code { text-align: center; text-transform: uppercase; letter-spacing: 0.08em; }
