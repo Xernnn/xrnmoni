@@ -105,10 +105,19 @@ function ConvertTo-HubUri([string]$Url) {
     return $null
 }
 
+function ConvertTo-HubAddress([string]$Text) {
+    # The address as the phone app takes it (hubAddress in Sender.kt): typed without its https://, or
+    # copied from the browser on the Get page, with that page's own name and what follows a ? or #.
+    $v = ("$Text".Trim() -replace '[?#].*$', '').TrimEnd('/') -creplace '/get$', ''
+    if ($v -and $v -notmatch '://') { $v = "https://$v" }
+    return $v.TrimEnd('/')
+}
+
 function Read-HubUrl([string]$Default) {
     for ($i = 0; $i -lt 5; $i++) {
         $v = Read-Plain 'Hub address (the Get page shows it, e.g. https://hub.example.net/xrnmoni)' $Default
-        if (ConvertTo-HubUri $v) { return $v.Trim().TrimEnd('/') }
+        $address = ConvertTo-HubAddress $v
+        if (ConvertTo-HubUri $address) { return $address }
         Write-Host "'$v' is not an http:// or https:// address." -ForegroundColor Red
     }
     Fail 'No hub address given: the Get page on the hub shows it.'
@@ -130,7 +139,7 @@ $ask = $Reconfigure -or -not (Test-Path -LiteralPath $XrnConfig)
 $url = Read-XrnConfigValue 'server_url'
 $device = Read-XrnConfigValue 'device'
 $token = Read-XrnConfigSecret 'token'
-if ($HubUrl) { $url = $HubUrl.Trim() }
+if ($HubUrl) { $url = ConvertTo-HubAddress $HubUrl }
 elseif ($WithHub -and ($ask -or -not $url)) { $url = "http://127.0.0.1:${HubPort}" }
 elseif ($ask -or -not $url) { $url = Read-HubUrl $url }
 $uri = ConvertTo-HubUri $url

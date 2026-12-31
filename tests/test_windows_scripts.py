@@ -170,6 +170,20 @@ class PerUserInstallTest(unittest.TestCase):
         self.assertIn('Write-Host "  Device:  $device"', text)
         self.assertIn("$name = $d", read("common.ps1"))   # Test-XrnToken: the reply's "device"
 
+    def test_the_address_loses_what_the_browser_adds_to_it(self):
+        # The function's own two patterns, read here as well: PowerShell runs it only on CI (AsksAgainTest).
+        text = read("install.ps1")
+        body = text[text.index("function ConvertTo-HubAddress("):]
+        body = body[:body.index("\n}\n")]
+        after, page = re.search(r"-replace '(.+?)', ''\)\.TrimEnd\('/'\) -creplace '(.+?)', ''", body).groups()
+        for typed, kept in (("https://hub.example/xrnmoni/get#ABCD-2345", "https://hub.example/xrnmoni"),
+                            ("https://hub.example/xrnmoni/get/?a=b", "https://hub.example/xrnmoni"),
+                            ("https://hub.example/xrnmoni/", "https://hub.example/xrnmoni"),
+                            ("https://hub.example/widget", "https://hub.example/widget")):
+            self.assertEqual(kept, re.sub(page, "", re.sub(after, "", typed).rstrip("/")).rstrip("/"))
+        self.assertIn("""if ($v -and $v -notmatch '://') { $v = "https://$v" }""", body)
+        self.assertEqual(3, text.count("ConvertTo-HubAddress"))   # it, the question and -HubUrl
+
     def test_refuses_run_as_administrator_before_anything_else(self):
         # In a standard account "Run as administrator" runs the installer as the administrator
         # who typed the password, so everything went to that account and the child's recorded
@@ -372,6 +386,16 @@ class AsksAgainTest(unittest.TestCase):
         self.assertEqual((0, f"left: {self.HUB} {self.GOOD} den-pc; asked 5"), (code, out.strip().splitlines()[-1]))
         self.assertEqual(2, out.count("said: unreachable"))
         self.assertEqual(1, out.count("said: wrong address"))
+
+    def test_the_address_is_taken_as_it_is_copied_from_the_browser_or_typed(self):
+        # The Get page's own address was answered with "not an xrnmoni hub: the Get page shows its address".
+        for typed in (self.HUB + "/get", self.HUB + "/get#ABCD-2345", self.HUB + "/get/?x=1", self.HUB + "/",
+                      "good.example/xrnmoni", " good.example/xrnmoni/get "):
+            with self.subTest(typed=typed):
+                code, out = self.settle(typed, self.GOOD)
+                self.assertEqual((0, f"left: {self.HUB} {self.GOOD} den-pc; asked 2"), (code, out.strip().splitlines()[-1]))
+                code, out = self.settle(HubUrl=typed, DeviceToken=self.GOOD)
+                self.assertEqual((0, f"left: {self.HUB} {self.GOOD} den-pc; asked 0"), (code, out.strip().splitlines()[-1]))
 
     def test_a_refused_token_is_asked_for_again(self):
         code, out = self.settle(self.HUB, "xrnmoni_goo", self.GOOD)
